@@ -25,6 +25,7 @@ import {
   scrollAndClicks, sessionsFeed, sessionTimeline, revenueAnalytics,
   listAnnotations, createAnnotation, updateAnnotation, deleteAnnotation,
 } from './deep-queries';
+import { sitesStreetSummary, siteBriefing } from './street-queries';
 import { handleRevenueWebhook } from '../../../shared/revenue-webhook';
 import { verifySession } from './auth';
 import { bearerFrom, hashToken, looksLikeApiToken } from '../../../shared/tokens';
@@ -140,6 +141,19 @@ async function route(request: Request, env: Env): Promise<Response> {
     return json(await sitesSummary(env.DB, rows.results, url.searchParams.get('period')));
   }
 
+  // Concept C: batched street-view summary (metrics, friction, bots, hourly time-lapse, grade, level)
+  if (url.pathname === '/v1/sites/street-summary') {
+    const caller = await resolveCaller(request, env);
+    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'"];
+    const binds: unknown[] = [];
+    if (caller.ownerId) { where.push('owner_id = ?'); binds.push(caller.ownerId); }
+    if (caller.siteId) { where.push('site_id = ?'); binds.push(caller.siteId); }
+    const rows = await env.DB.prepare(
+      `SELECT site_id, name, allowed_domains, timezone FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
+    ).bind(...binds).all<{ site_id: string; name: string; allowed_domains: string | null; timezone: string | null }>();
+    return json(await sitesStreetSummary(env.DB, rows.results, url.searchParams.get('period')));
+  }
+
   const m = url.pathname.match(/^\/v1\/sites\/([A-Za-z0-9]{4,16})\/([a-z_]+)(?:\/([^/]+)\/([a-z_]+))?$/);
   if (!m) return json({ error: 'not found' }, 404);
   const [, siteId, resource, subId, subResource] = m;
@@ -154,6 +168,12 @@ async function route(request: Request, env: Env): Promise<Response> {
   const compare = q.get('compare') === '1' || q.get('compare') === 'true';
   if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
   if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters, compare));
+  if (resource === 'briefing') {
+    const meta = await env.DB.prepare('SELECT site_id, name, allowed_domains FROM sites WHERE site_id = ?')
+      .bind(siteId).first<{ site_id: string; name: string; allowed_domains: string | null }>();
+    if (!meta) throw new ApiError(404, 'not found');
+    return json(await siteBriefing(env.DB, meta, period));
+  }
   if (resource === 'timeseries') {
     return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters, compare));
   }
