@@ -1,22 +1,11 @@
 /**
- * pvuv.ai api worker — api.pvuv.ai (PROJECT_PLAN.md §10, §18.5).
+ * pvuv.ai api worker — api.pvuv.ai (PROJECT_PLAN.md §10, §18.5 + Phase 5 Agent Engine).
  *
- * M1 endpoints under /v1:
- *   GET /v1/sites/:id/overview?period=30d
- *   GET /v1/sites/:id/timeseries?metric=pv&interval=day&period=30d
- *   GET /v1/sites/:id/breakdown?dim=page|source|utm_campaign|country|device
- *   GET /v1/sites/:id/quality?period=30d
- *   GET /v1/sites/:id/vitals?period=30d
- *   GET /v1/sites/:id/traffic?verdict=bot&min_score=70&limit=50
- *   GET /v1/sites/:id/funnels                       — saved funnels
- *   GET /v1/sites/:id/funnel?funnel_id=…&breakdown=source
- *   GET /v1/sites/:id/funnel_dropoff?funnel_id=…&step=1
- *   GET /v1/sites/:id/visitors?path=/pay&limit=50
- *   GET /v1/sites/:id/visitors/:vid/profile
- *
- * Auth (§10): external systems send `Authorization: Bearer <API_TOKEN>`
- * (server-side token, full read access); owners use the console's signed
- * session cookie and can only read their own sites.
+ * Supports:
+ *   - Remote Streamable-HTTP MCP at `/mcp`
+ *   - Phase 1–5 analytics & Agent Collaboration REST API under `/v1/...`
+ *   - Unified Auth: Scoped Agent API Keys (`pvuv_ak_...`), legacy personal tokens
+ *     (`pvuv_...`), master `API_TOKEN`, and console session cookies.
  */
 
 import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, growth, trackingHealth, experiments, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep, type FunnelOptions } from './queries';
@@ -27,8 +16,13 @@ import {
 } from './deep-queries';
 import { sitesStreetSummary, siteBriefing } from './street-queries';
 import { handleRevenueWebhook } from '../../../shared/revenue-webhook';
-import { verifySession } from './auth';
-import { bearerFrom, hashToken, looksLikeApiToken } from '../../../shared/tokens';
+import {
+  authenticateRequest, assertScope, authorizeSiteCaller, callerSiteSqlFilter,
+  recordAgentAudit,
+} from './auth';
+import { handleMcpHttp } from './mcp-http';
+import { handleAgentRoutes } from './agent-routes';
+import { bearerFrom } from '../../../shared/tokens';
 import { hmacSign } from '../../../shared/ids';
 
 export interface Env {
@@ -36,6 +30,7 @@ export interface Env {
   /** Secrets via `wrangler secret put` — never in any file. */
   HMAC_KEY: string;
   API_TOKEN: string;
+  INGEST_HOST?: string;
 }
 
 export default {
@@ -52,6 +47,11 @@ export default {
 
 async function route(request: Request, env: Env): Promise<Response> {
   const url = new URL(request.url);
+
+  // Remote Streamable-HTTP MCP server
+  if (url.pathname === '/mcp' || url.pathname === '/mcp/') {
+    return handleMcpHttp(request, env);
+  }
 
   // Payment webhook endpoint (signature-verified per site; no bearer API token required)
   const wh = url.pathname.match(/^\/v1\/webhooks\/revenue\/([A-Za-z0-9]{4,16})$/);
@@ -70,37 +70,47 @@ async function route(request: Request, env: Env): Promise<Response> {
     return json({ error: 'method not allowed' }, 405);
   }
 
-  // Timeline annotations CRUD (authenticated via API token or owner session cookie)
-  const annMatch = url.pathname.match(/^\/v1\/sites\/([A-Za-z0-9]{4,16})\/annotations(?:\/(\d+))?$/);
+  // Phase 5 Agent Collaboration routes under `/v1/...`
+  const agentResp = await handleAgentRoutes(request, env, '/v1', url);
+  if (agentResp) return agentResp;
+
+  // Timeline annotations CRUD (authenticated via scoped key, legacy token, master token, or session)
+  const annMatch = url.pathname.match(/^\/v1\/sites\/([A-Za-z0-9_-]{3,24})\/annotations(?:\/(\d+))?$/);
   if (annMatch) {
     const [, siteId, annId] = annMatch;
-    await authorize(request, env, siteId);
+    const caller = await authenticateRequest(request, env);
     if (request.method === 'GET' && !annId) {
+      await authorizeSiteCaller(env.DB, caller, siteId, 'read');
       return json(await listAnnotations(env.DB, siteId, url.searchParams.get('start'), url.searchParams.get('end')));
     }
+    await authorizeSiteCaller(env.DB, caller, siteId, 'annotate');
     if (request.method === 'POST' && !annId) {
       let body: Record<string, unknown>;
       try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
-      return json(await createAnnotation(env.DB, siteId, body), 201);
+      const created = await createAnnotation(env.DB, siteId, body);
+      await recordAgentAudit(env.DB, caller, 'api:create_annotation', siteId, `${created.event_date} [${created.category}] ${created.title}`);
+      return json(created, 201);
     }
     if ((request.method === 'PUT' || request.method === 'PATCH') && annId) {
       let body: Record<string, unknown>;
       try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
-      return json(await updateAnnotation(env.DB, siteId, parseInt(annId, 10), body));
+      const updated = await updateAnnotation(env.DB, siteId, parseInt(annId, 10), body);
+      await recordAgentAudit(env.DB, caller, 'api:update_annotation', siteId, `id=${annId} ${updated.title}`);
+      return json(updated);
     }
     if (request.method === 'DELETE' && annId) {
-      return json(await deleteAnnotation(env.DB, siteId, parseInt(annId, 10)));
+      const deleted = await deleteAnnotation(env.DB, siteId, parseInt(annId, 10));
+      await recordAgentAudit(env.DB, caller, 'api:delete_annotation', siteId, `id=${annId}`);
+      return json(deleted);
     }
     return json({ error: 'method not allowed' }, 405);
   }
 
   if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
 
-  // cross-site ranking (§14) — not site-scoped; server-side token only. Placed
-  // before the site-scoped matcher since it has no site id in the path.
+  // cross-site ranking (§14) — not site-scoped; server-side token only.
   if (url.pathname === '/v1/ranking') {
     await authorizeToken(request, env);
-    // cross-site: no single site timezone, so resolve the period in UTC
     const period = parsePeriod(url.searchParams.get('period'), 'UTC');
     const limit = parseInt(url.searchParams.get('limit') ?? '100', 10);
     return json(await ranking(env.DB, period, limit));
@@ -109,14 +119,13 @@ async function route(request: Request, env: Env): Promise<Response> {
   // site discovery — every programmatic client (MCP, CLI, integrations) needs
   // this before it can query anything, since site ids aren't guessable.
   if (url.pathname === '/v1/sites') {
-    const caller = await resolveCaller(request, env);
-    const where: string[] = ["status = 'active'", 'deleted_at IS NULL'];
-    const binds: unknown[] = [];
-    if (caller.ownerId) { where.push('owner_id = ?'); binds.push(caller.ownerId); }
-    if (caller.siteId) { where.push('site_id = ?'); binds.push(caller.siteId); }
+    const caller = await authenticateRequest(request, env);
+    assertScope(caller, 'read');
+    const f = callerSiteSqlFilter(caller);
+    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', ...f.clauses];
     const rows = await env.DB.prepare(
       `SELECT site_id, name, allowed_domains, timezone, created_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at`,
-    ).bind(...binds).all<{ site_id: string; name: string; allowed_domains: string; timezone: string; created_at: number }>();
+    ).bind(...f.binds).all<{ site_id: string; name: string; allowed_domains: string; timezone: string; created_at: number }>();
     return json({
       sites: rows.results.map((r) => {
         let domains: string[] = [];
@@ -126,39 +135,36 @@ async function route(request: Request, env: Env): Promise<Response> {
     });
   }
 
-  // batched per-site totals for a site LIST — one pass over the rollups (and,
-  // for the current day, one pass per partition) instead of one whole-period
-  // raw scan per site. See sitesSummary.
+  // batched per-site totals for a site LIST
   if (url.pathname === '/v1/sites/summary') {
-    const caller = await resolveCaller(request, env);
-    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'"];
-    const binds: unknown[] = [];
-    if (caller.ownerId) { where.push('owner_id = ?'); binds.push(caller.ownerId); }
-    if (caller.siteId) { where.push('site_id = ?'); binds.push(caller.siteId); }
+    const caller = await authenticateRequest(request, env);
+    assertScope(caller, 'read');
+    const f = callerSiteSqlFilter(caller);
+    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
     const rows = await env.DB.prepare(
       `SELECT site_id, timezone FROM sites WHERE ${where.join(' AND ')}`,
-    ).bind(...binds).all<{ site_id: string; timezone: string | null }>();
+    ).bind(...f.binds).all<{ site_id: string; timezone: string | null }>();
     return json(await sitesSummary(env.DB, rows.results, url.searchParams.get('period')));
   }
 
-  // Concept C: batched street-view summary (metrics, friction, bots, hourly time-lapse, grade, level)
+  // Concept C: batched street-view summary
   if (url.pathname === '/v1/sites/street-summary') {
-    const caller = await resolveCaller(request, env);
-    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'"];
-    const binds: unknown[] = [];
-    if (caller.ownerId) { where.push('owner_id = ?'); binds.push(caller.ownerId); }
-    if (caller.siteId) { where.push('site_id = ?'); binds.push(caller.siteId); }
+    const caller = await authenticateRequest(request, env);
+    assertScope(caller, 'read');
+    const f = callerSiteSqlFilter(caller);
+    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
     const rows = await env.DB.prepare(
       `SELECT site_id, name, allowed_domains, timezone FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
-    ).bind(...binds).all<{ site_id: string; name: string; allowed_domains: string | null; timezone: string | null }>();
+    ).bind(...f.binds).all<{ site_id: string; name: string; allowed_domains: string | null; timezone: string | null }>();
     return json(await sitesStreetSummary(env.DB, rows.results, url.searchParams.get('period')));
   }
 
-  const m = url.pathname.match(/^\/v1\/sites\/([A-Za-z0-9]{4,16})\/([a-z_]+)(?:\/([^/]+)\/([a-z_]+))?$/);
+  const m = url.pathname.match(/^\/v1\/sites\/([A-Za-z0-9_-]{3,24})\/([a-z_]+)(?:\/([^/]+)\/([a-z_]+))?$/);
   if (!m) return json({ error: 'not found' }, 404);
   const [, siteId, resource, subId, subResource] = m;
 
-  await authorize(request, env, siteId);
+  const caller = await authenticateRequest(request, env);
+  await authorizeSiteCaller(env.DB, caller, siteId, 'read');
 
   // period is resolved in the site's own timezone (rollups are keyed on it)
   const period = parsePeriod(url.searchParams.get('period'), await siteTimezone(env.DB, siteId));
@@ -233,8 +239,6 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (resource === 'edge') return json(await edge(env.DB, siteId, period));
   if (resource === 'alerts') return json(await alerts(env.DB, siteId, period, filters));
   if (resource === 'anomalies') return json(await anomalies(env.DB, siteId));
-  // funnel: ad-hoc `steps`, or a saved funnel by `funnel_id` (so an agent can
-  // ask about "the checkout funnel" without being told its steps)
   if (resource === 'funnels') {
     const rows = await env.DB.prepare(
       'SELECT funnel_id, name, steps, created_at, updated_at FROM funnels WHERE site_id = ? ORDER BY created_at',
@@ -302,12 +306,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   return json({ error: 'not found' }, 404);
 }
 
-// ---------------------------------------------------------------------------
-// auth
-// ---------------------------------------------------------------------------
-
-/** Require the server-side API token (external ranking / AI systems, §10, §14).
- *  Owner sessions are per-site and can't authorize a cross-site query. */
+/** Require the server-side API token (external ranking / AI systems, §10, §14). */
 async function authorizeToken(request: Request, env: Env): Promise<void> {
   const token = bearerFrom(request);
   if (token && env.API_TOKEN) {
@@ -317,77 +316,6 @@ async function authorizeToken(request: Request, env: Env): Promise<void> {
   throw new ApiError(401, 'auth required');
 }
 
-/** Look up a personal API token (§10) by its stored HMAC. Returns the owner and
- *  the token's site restriction, or null when it is unknown or revoked.
- *  `last_used_at` is refreshed opportunistically so an owner can spot tokens
- *  that are no longer in use; a failed refresh never fails the request. */
-async function resolveApiToken(env: Env, plaintext: string): Promise<{ owner_id: string; site_id: string | null } | null> {
-  const hash = await hashToken(env.HMAC_KEY, plaintext);
-  const row = await env.DB
-    .prepare('SELECT token_id, owner_id, site_id, revoked_at FROM api_tokens WHERE token_hash = ?')
-    .bind(hash).first<{ token_id: string; owner_id: string; site_id: string | null; revoked_at: number | null }>();
-  if (!row || row.revoked_at) return null;
-  try {
-    await env.DB.prepare('UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?').bind(Date.now(), row.token_id).run();
-  } catch { /* telemetry only */ }
-  return { owner_id: row.owner_id, site_id: row.site_id };
-}
-
-async function authorize(request: Request, env: Env, siteId: string): Promise<void> {
-  const token = bearerFrom(request);
-  if (token) {
-    // personal API token (§10): scoped to its owner's sites, individually
-    // revocable. Checked first — it is the credential MCP/CLI clients use.
-    if (looksLikeApiToken(token)) {
-      const t = await resolveApiToken(env, token);
-      if (!t) throw new ApiError(401, 'bad token');
-      if (t.site_id && t.site_id !== siteId) throw new ApiError(403, 'token not valid for this site');
-      await requireOwner(env, siteId, t.owner_id);
-      return;
-    }
-    // legacy deployment-wide server token (external ranking / AI systems, §14)
-    if (env.API_TOKEN) {
-      const [a, b] = await Promise.all([hmacSign(env.HMAC_KEY, token), hmacSign(env.HMAC_KEY, env.API_TOKEN)]);
-      if (a === b) return;
-    }
-    throw new ApiError(401, 'bad token');
-  }
-
-  // console owner session
-  const user = await verifySession(env.HMAC_KEY, request.headers.get('cookie'));
-  if (!user) throw new ApiError(401, 'auth required');
-  await requireOwner(env, siteId, user);
-}
-
-/** Identify the caller for non-site-scoped routes. `ownerId` null means the
- *  deployment-wide server token (sees everything); `siteId` non-null means a
- *  personal token that was restricted to a single site. */
-async function resolveCaller(request: Request, env: Env): Promise<{ ownerId: string | null; siteId: string | null }> {
-  const token = bearerFrom(request);
-  if (token) {
-    if (looksLikeApiToken(token)) {
-      const t = await resolveApiToken(env, token);
-      if (!t) throw new ApiError(401, 'bad token');
-      return { ownerId: t.owner_id, siteId: t.site_id };
-    }
-    if (env.API_TOKEN) {
-      const [a, b] = await Promise.all([hmacSign(env.HMAC_KEY, token), hmacSign(env.HMAC_KEY, env.API_TOKEN)]);
-      if (a === b) return { ownerId: null, siteId: null };
-    }
-    throw new ApiError(401, 'bad token');
-  }
-  const user = await verifySession(env.HMAC_KEY, request.headers.get('cookie'));
-  if (!user) throw new ApiError(401, 'auth required');
-  return { ownerId: user, siteId: null };
-}
-
-async function requireOwner(env: Env, siteId: string, ownerId: string): Promise<void> {
-  const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
-  if (!site || site.owner_id !== ownerId) throw new ApiError(403, 'not your site');
-}
-
-/** Parse the `filters` query param: a JSON array of {dim,value}, capped and
- *  validated against the filterable-dim allowlist. Malformed → no filters. */
 function parseFilters(raw: string | null): Filter[] {
   if (!raw) return [];
   try {
@@ -405,7 +333,6 @@ function parseFilters(raw: string | null): Filter[] {
   } catch { return []; }
 }
 
-/** Parse the funnel `steps` param: JSON [{type,value}], capped and validated. */
 function parseFunnelSteps(raw: string | null): FunnelStep[] {
   if (!raw) return [];
   try {

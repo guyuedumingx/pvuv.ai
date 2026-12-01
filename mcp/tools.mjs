@@ -1,44 +1,61 @@
 /**
- * Tool definitions + the shared API client for the MCP server and the CLI.
+ * Tool definitions + the shared API client for the local stdio MCP server and
+ * the CLI (`cli/pvuv.mjs`), aligned 1-to-1 with Remote Streamable-HTTP `/mcp`.
  *
- * Both surfaces expose the same read-only endpoints, so the schemas, the
- * period/dimension vocabularies and the result formatting live here once. The
- * CLI imports `api()` and the same constants rather than restating them.
+ * Dependency-free (Node 22+ native fetch). Supports scoped `pvuv_ak_...` keys,
+ * legacy `pvuv_...` tokens, and master `API_TOKEN`.
  */
 
-export const PROTOCOL_VERSION = '2024-11-05';
-export const SERVER_INFO = { name: 'pvuv.ai', version: '0.1.0' };
+export const PROTOCOL_VERSION = '2025-03-26';
+export const SERVER_INFO = { name: 'pvuv.ai', version: '0.5.0' };
 
 export const PERIODS = [
   '24h', 'today', 'yesterday', '7d', '30d', '90d',
   'this_week', 'last_week', 'this_month', 'last_month', 'this_year',
 ];
 export const DIMENSIONS = [
-  'page', 'entry_page', 'exit_page', 'source', 'referrer', 'country', 'region', 'city',
-  'browser', 'os', 'device', 'size', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
-  'ft_source', 'ft_medium', 'ft_campaign', 'goal', 'bot_category',
+  'page', 'page_404', 'entry_page', 'exit_page', 'source', 'channel', 'referrer',
+  'country', 'region', 'city', 'browser', 'os', 'device', 'size',
+  'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
+  'ft_source', 'ft_medium', 'ft_campaign', 'goal', 'ai_assistant', 'ai_crawler', 'bot_category',
 ];
 export const METRICS = [
-  'pv', 'uv', 'sessions', 'bounce_rate', 'bounce_rate_single', 'avg_duration_ms', 'visit_duration_ms',
+  'pv', 'uv', 'sessions', 'bounce_rate', 'bounce_rate_single',
+  'avg_duration_ms', 'visit_duration_ms', 'human_share', 'pv_per_visitor',
 ];
+export const ALERT_RULE_TYPES = [
+  'traffic_drop', 'traffic_zero', 'traffic_spike', 'js_error_spike',
+  '404_spike', 'human_share_drop', 'revenue_received', 'milestone_reached',
+];
+
+function getToken() {
+  return process.env.PVUV_TOKEN || process.env.PVUV_API_TOKEN || '';
+}
 
 export function requireConfig() {
   if (!process.env.PVUV_API_URL) throw new Error('PVUV_API_URL is not set (e.g. https://api.example.com)');
-  if (!process.env.PVUV_TOKEN) throw new Error('PVUV_TOKEN is not set (create one in the console → API tokens)');
+  if (!getToken()) throw new Error('PVUV_TOKEN (or PVUV_API_TOKEN) is not set (create a scoped key in Agent Collaboration Hub)');
 }
 
-/** GET a v1 endpoint and return parsed JSON. Errors carry the server's message
- *  so a wrong token or site id explains itself instead of surfacing as a 401. */
-export async function api(path, params = {}) {
+/** Call a v1 endpoint (GET / POST / PATCH / DELETE) and return parsed JSON. */
+export async function api(path, params = {}, opts = {}) {
   requireConfig();
   const base = process.env.PVUV_API_URL.replace(/\/+$/, '');
   const url = new URL(base + path);
-  for (const [k, v] of Object.entries(params)) {
+  for (const [k, v] of Object.entries(params || {})) {
     if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v));
   }
-  const res = await fetch(url, {
-    headers: { authorization: `Bearer ${process.env.PVUV_TOKEN}`, accept: 'application/json' },
-  });
+  const method = opts.method || 'GET';
+  const headers = {
+    authorization: `Bearer ${getToken()}`,
+    accept: 'application/json',
+  };
+  let bodyStr;
+  if (opts.body !== undefined) {
+    headers['content-type'] = 'application/json';
+    bodyStr = JSON.stringify(opts.body);
+  }
+  const res = await fetch(url, { method, headers, body: bodyStr });
   const body = await res.text();
   let data;
   try { data = JSON.parse(body); } catch { data = null; }
@@ -51,110 +68,386 @@ export async function api(path, params = {}) {
 
 const siteArg = { site_id: { type: 'string', description: 'Site id from list_sites' } };
 const periodArg = {
-  period: { type: 'string', enum: PERIODS, description: 'Date range (default 7d)' },
+  period: { type: 'string', description: `Date range (default 7d). Presets: ${PERIODS.join(', ')} or YYYY-MM-DD..YYYY-MM-DD` },
 };
 
 export const TOOLS = [
   {
-    name: 'list_sites',
-    description: 'List the sites this token can read, with their ids, domains and timezone. Call this first — every other tool needs a site_id.',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
-    name: 'get_overview',
-    description: 'Headline metrics for a period: pageviews, visitors, sessions, both bounce-rate definitions, engaged time, visit duration, and the split of pageviews across clean / suspect / bot / crawler verdicts.',
+    name: 'get_site_diagnosis_bundle',
+    description: 'High-leverage 1-call aggregator: KPIs + period deltas, Business Grade & sub-scores, Top 5 friction pages & JS errors, biggest Funnel drop-off, worst Web Vitals routes, Tracking Health gaps, top 404 URLs, recent Release Annotations, active optimization items, and ranked recommended actions.',
     inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
   },
   {
+    name: 'list_sites',
+    description: 'List sites accessible to this key (ids, domains, timezone). Call this first.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'get_street_summary',
+    description: 'Portfolio-wide batched summary across all sites (visitors, pageviews, human share, blocked bots, friction, revenue, Business Grade, Tycoon Level).',
+    inputSchema: { type: 'object', properties: { ...periodArg } },
+  },
+  {
+    name: 'get_site_briefing',
+    description: 'Single-site Executive Daily Briefing: Business Grade (S–D), 4 sub-scores, highlight, top priority fix, PoP delta, milestone progress.',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
+  },
+  {
+    name: 'get_overview',
+    description: 'Headline KPIs (PV, UV, clean UV, sessions, bounce rate, visit duration, human share, bots, conversions, revenue, RPV) with optional previous-period comparison.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, ...periodArg, compare: { type: 'boolean', description: 'Include period-over-period deltas (default true)' } },
+      required: ['site_id'],
+    },
+  },
+  {
     name: 'get_realtime',
-    description: 'Visitors active in the last 30 minutes, with pageviews and a per-minute sparkline. Always live, independent of any period.',
+    description: 'Visitors active in the last 5m and 30m with per-minute sparkline.',
     inputSchema: { type: 'object', properties: { ...siteArg }, required: ['site_id'] },
   },
   {
     name: 'get_timeseries',
-    description: 'A metric over time, bucketed by minute/hour/day/week/month. Each bucket also reports its pageviews and how many were invalid (bot or suspect), which shows whether bad traffic was a short burst or spread across the period.',
+    description: 'Metric trend over time (minute/hour/day/week/month) with invalid traffic overlay and optional compare series.',
     inputSchema: {
       type: 'object',
       properties: {
         ...siteArg, ...periodArg,
         metric: { type: 'string', enum: METRICS, description: 'Default pv' },
-        interval: { type: 'string', enum: ['minute', 'hour', 'day', 'week', 'month'], description: 'Bucket size' },
+        interval: { type: 'string', enum: ['minute', 'hour', 'day', 'week', 'month'] },
+        compare: { type: 'boolean' },
       },
       required: ['site_id'],
     },
   },
   {
     name: 'get_breakdown',
-    description: 'Top values for one dimension (pages, sources, countries, browsers, crawler categories, …) with pageviews, clean pageviews and visitors.',
+    description: 'Top rows for any dimension (page, page_404, source, channel, country, browser, goal, ai_assistant, ai_crawler, bot_category, …).',
     inputSchema: {
       type: 'object',
       properties: {
         ...siteArg, ...periodArg,
-        dimension: { type: 'string', enum: DIMENSIONS, description: 'Which dimension to group by' },
-        limit: { type: 'number', description: 'Rows to return (default 20, max 1000)' },
+        dimension: { type: 'string', enum: DIMENSIONS },
+        limit: { type: 'number', description: 'Max rows (default 20)' },
       },
       required: ['site_id', 'dimension'],
     },
   },
   {
-    name: 'get_traffic_quality',
-    description: 'Invalid-traffic breakdown: verdict totals plus which bot-detection signals fired and how often. Use this to explain WHY traffic was judged invalid.',
-    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
-  },
-  {
-    name: 'get_alerts',
-    description: 'Rule-based "this data looks wrong" checks (invalid-traffic share, datacenter share, no-interaction visits, forged search referrals), with each ratio and the threshold it is measured against.',
-    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
-  },
-  {
-    name: 'get_ad_protection',
-    description: 'Ad-protection impact estimate: for each tier (loose/balanced/strict) the pageviews it would block, the block rate and an estimated false-positive rate, plus the top block reasons and blocked sources.',
-    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
-  },
-  {
-    name: 'get_edge_requests',
-    description: 'Requests Cloudflare served for the site next to the pageviews the tracking script reported, plus the top user agents. The gap is HTML that was fetched without ever running JavaScript — AI crawlers, scrapers, feed readers — which no other tool here can see. Returns available:false when the deployer has not configured a Cloudflare API token.',
-    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
-  },
-  {
-    name: 'get_suspicious_visitors',
-    description: 'Individual high-scoring visitors with their bot score, verdict and the evidence flags that fired. Use for drill-down after get_traffic_quality.',
+    name: 'get_growth',
+    description: 'Channel growth curves, order of arrival, and traffic milestones.',
     inputSchema: {
       type: 'object',
       properties: {
         ...siteArg, ...periodArg,
-        min_score: { type: 'number', description: 'Minimum bot score (default 30)' },
-        limit: { type: 'number', description: 'Rows (default 50)' },
+        range: { type: 'string', enum: ['launch', '30d', '90d', '180d', 'period'] },
+        metric: { type: 'string', enum: ['uv', 'pv'] },
+        mode: { type: 'string', enum: ['daily', 'avg7', 'cumulative'] },
       },
       required: ['site_id'],
+    },
+  },
+  {
+    name: 'get_funnel',
+    description: 'Run a saved funnel by funnel_id or ad-hoc steps with per-step drop-off friction signals.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg, ...periodArg,
+        funnel_id: { type: 'string' },
+        steps: { type: 'array', items: { type: 'object', properties: { type: { type: 'string' }, value: { type: 'string' } } } },
+        breakdown: { type: 'string' },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'get_tracking_health',
+    description: 'Audit live custom events against the site tracking plan (healthy, stale, missing events & missing properties).',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
+  },
+  {
+    name: 'get_experiments',
+    description: 'A/B experiment analysis with variant conversion rates and statistical significance.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, ...periodArg, experiment: { type: 'string' }, goal: { type: 'string' }, window_days: { type: 'number' } },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'get_user_paths',
+    description: 'Forward/backward Sankey navigation flows across pages and key events.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg, ...periodArg,
+        direction: { type: 'string', enum: ['forward', 'backward'] },
+        mode: { type: 'string', enum: ['pages', 'pages_events'] },
+        anchor: { type: 'string' },
+        depth: { type: 'number' },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'get_friction_diagnostics',
+    description: 'UX friction leaderboard (rage clicks, dead clicks, quick backs, Page Friction Score) and grouped frontend JS errors.',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
+  },
+  {
+    name: 'get_retention_cohorts',
+    description: 'D1–D30 / W1–W4 retention cohorts plus New vs Returning vs Power visitor segments.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, ...periodArg, granularity: { type: 'string', enum: ['day', 'week'] }, channel: { type: 'string' }, entry_page: { type: 'string' } },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'get_scroll_and_clicks',
+    description: 'Scroll depth funnel (25/50/75/90% + median) and element click map.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, ...periodArg, path: { type: 'string' }, limit: { type: 'number' } },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'get_sessions_timeline',
+    description: 'Sessions ranked by Intent Score (presets: all, high_intent_unconverted, friction) or a single session timeline when session_id is supplied.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, ...periodArg, session_id: { type: 'string' }, preset: { type: 'string' }, path: { type: 'string' }, limit: { type: 'number' } },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'get_visitor_diary',
+    description: 'Visitor profile plus their latest session behavior diary.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, ...periodArg, visitor_id: { type: 'string' }, session_id: { type: 'string' } },
+      required: ['site_id', 'visitor_id'],
+    },
+  },
+  {
+    name: 'get_revenue_rpv',
+    description: 'Revenue attribution & RPV by source, channel, landing page, campaign, and product.',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
+  },
+  {
+    name: 'get_traffic_quality',
+    description: 'Invalid-traffic breakdown and fired bot-detection signals.',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
+  },
+  {
+    name: 'get_vitals',
+    description: 'Real-user Core Web Vitals (LCP, INP, CLS, FCP, TTFB p75) and slowest pages.',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
+  },
+  {
+    name: 'get_alerts',
+    description: 'Rule-based traffic-quality alerts (invalid share, datacenter share, forged search referrals).',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
+  },
+  {
+    name: 'get_ad_protection',
+    description: 'Ad-protection tier estimates (loose/balanced/strict), block reasons, and blocked sources.',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
+  },
+  {
+    name: 'get_edge_requests',
+    description: 'Cloudflare edge HTML requests vs JS pageviews gap and top crawler user agents.',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
+  },
+  {
+    name: 'get_suspicious_visitors',
+    description: 'High-scoring suspicious/bot visitors with scores, verdicts, and evidence flags.',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, ...periodArg, min_score: { type: 'number' }, limit: { type: 'number' } },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'list_annotations',
+    description: 'List timeline annotations (release, marketing, incident, note).',
+    inputSchema: { type: 'object', properties: { ...siteArg, start: { type: 'string' }, end: { type: 'string' } }, required: ['site_id'] },
+  },
+  {
+    name: 'create_annotation',
+    description: 'Create a release/marketing/incident/note annotation (requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, event_date: { type: 'string' }, title: { type: 'string' }, category: { type: 'string' }, url: { type: 'string' } },
+      required: ['site_id', 'title'],
+    },
+  },
+  {
+    name: 'create_optimization_item',
+    description: 'Create an optimization ledger item for 48h/7d post-release auto-verification (requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg, title: { type: 'string' }, source_type: { type: 'string' }, target_path: { type: 'string' },
+        metric_key: { type: 'string' }, baseline_value: { type: 'number' }, target_direction: { type: 'string' }, verify_window_hours: { type: 'number' },
+      },
+      required: ['site_id', 'title'],
+    },
+  },
+  {
+    name: 'update_optimization_item',
+    description: 'Update an optimization item status (e.g. deployed) or trigger verification (requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg, item_id: { type: 'string' }, status: { type: 'string' }, verify_window_hours: { type: 'number' },
+        release_url: { type: 'string' }, verify_now: { type: 'boolean' },
+      },
+      required: ['site_id', 'item_id'],
+    },
+  },
+  {
+    name: 'list_optimization_items',
+    description: 'List optimization items and post-release verification verdicts.',
+    inputSchema: { type: 'object', properties: { ...siteArg, status: { type: 'string' }, limit: { type: 'number' } }, required: ['site_id'] },
+  },
+  {
+    name: 'get_schema_catalog',
+    description: 'List queryable D1 analytics tables, columns, and sample SQL queries for query_readonly_sql.',
+    inputSchema: { type: 'object', properties: { ...siteArg }, required: ['site_id'] },
+  },
+  {
+    name: 'query_readonly_sql',
+    description: 'Run a site-isolated read-only SQLite SELECT / WITH...SELECT query (LIMIT <= 200; requires sql scope).',
+    inputSchema: { type: 'object', properties: { ...siteArg, sql: { type: 'string' }, limit: { type: 'number' } }, required: ['site_id', 'sql'] },
+  },
+  {
+    name: 'create_site_and_onboarding_spec',
+    description: 'Create/fetch a site and return embed snippet, recommended events, and coding-agent prompt (requires write_sites scope for creation).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        site_id: { type: 'string' }, name: { type: 'string' },
+        domains: { type: 'array', items: { type: 'string' } },
+        archetype: { type: 'string', enum: ['tool', 'game', 'content', 'saas'] },
+        timezone: { type: 'string' }, adguard_mode: { type: 'string' },
+      },
+    },
+  },
+  {
+    name: 'verify_site_ingestion',
+    description: 'Verify recent event ingestion for a site (ingest → queue → consumer → D1).',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, minutes: { type: 'number' }, path: { type: 'string' }, event_name: { type: 'string' }, test_tag: { type: 'string' } },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'list_alert_rules',
+    description: 'List proactive anomaly/crash alert rules.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'upsert_alert_rule',
+    description: 'Create or update a proactive alert rule (requires webhooks scope).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string' }, site_id: { type: 'string' }, name: { type: 'string' },
+        rule_type: { type: 'string', enum: ALERT_RULE_TYPES },
+        threshold: { type: 'object' }, webhook_url: { type: 'string' },
+        webhook_format: { type: 'string', enum: ['generic', 'orca', 'slack', 'feishu', 'telegram'] },
+        cooldown_minutes: { type: 'number' }, enabled: { type: 'boolean' },
+      },
+      required: ['rule_type', 'webhook_url'],
     },
   },
 ];
 
 const P = (a) => a.period || '7d';
 
-export async function callTool(name, a) {
+export async function callTool(name, a = {}) {
   switch (name) {
+    case 'get_site_diagnosis_bundle':
+      return fmt(await api(`/v1/sites/${sid(a)}/diagnosis-bundle`, { period: P(a) }));
     case 'list_sites': {
       const d = await api('/v1/sites');
-      if (!d.sites?.length) return 'No sites found for this token.';
+      if (!d.sites?.length) return 'No sites found for this key.';
       return d.sites.map((s) =>
         `${s.site_id}  ${s.name}  [${(s.domains || []).join(', ')}]  tz=${s.timezone}`).join('\n');
     }
+    case 'get_street_summary':
+      return fmt(await api('/v1/sites/street-summary', { period: a.period || 'today' }));
+    case 'get_site_briefing':
+      return fmt(await api(`/v1/sites/${sid(a)}/briefing`, { period: P(a) }));
     case 'get_overview':
-      return fmt(await api(`/v1/sites/${sid(a)}/overview`, { period: P(a) }));
+      return fmt(await api(`/v1/sites/${sid(a)}/overview`, { period: P(a), compare: a.compare === false ? undefined : '1' }));
     case 'get_realtime':
       return fmt(await api(`/v1/sites/${sid(a)}/realtime`));
     case 'get_timeseries':
       return fmt(await api(`/v1/sites/${sid(a)}/timeseries`, {
-        period: P(a), metric: a.metric || 'pv', interval: a.interval,
+        period: P(a), metric: a.metric || 'pv', interval: a.interval, compare: a.compare ? '1' : undefined,
       }));
     case 'get_breakdown':
-      return fmt(await api(`/v1/sites/${sid(a)}/breakdown`, {
-        period: P(a), dim: a.dimension, limit: a.limit,
+      return fmt(await api(`/v1/sites/${sid(a)}/breakdown`, { period: P(a), dim: a.dimension, limit: a.limit }));
+    case 'get_growth':
+      return fmt(await api(`/v1/sites/${sid(a)}/growth`, { period: P(a), range: a.range, metric: a.metric, mode: a.mode }));
+    case 'get_funnel': {
+      if (!a.funnel_id && !a.steps) {
+        const list = await api(`/v1/sites/${sid(a)}/funnels`);
+        if (!list.funnels?.length) return fmt(list);
+        const first = list.funnels[0];
+        const res = await api(`/v1/sites/${sid(a)}/funnel`, { period: P(a), funnel_id: first.funnel_id, breakdown: a.breakdown });
+        return fmt({ saved_funnels: list.funnels, ...res });
+      }
+      return fmt(await api(`/v1/sites/${sid(a)}/funnel`, {
+        period: P(a),
+        funnel_id: a.funnel_id,
+        steps: a.steps ? JSON.stringify(a.steps) : undefined,
+        breakdown: a.breakdown,
       }));
+    }
+    case 'get_tracking_health':
+      return fmt(await api(`/v1/sites/${sid(a)}/tracking_health`, { period: P(a) }));
+    case 'get_experiments':
+      return fmt(await api(`/v1/sites/${sid(a)}/experiments`, {
+        period: P(a), experiment: a.experiment, goal: a.goal, window_days: a.window_days,
+      }));
+    case 'get_user_paths':
+      return fmt(await api(`/v1/sites/${sid(a)}/paths`, {
+        period: P(a), direction: a.direction, mode: a.mode, anchor: a.anchor, depth: a.depth,
+      }));
+    case 'get_friction_diagnostics':
+      return fmt(await api(`/v1/sites/${sid(a)}/friction`, { period: P(a) }));
+    case 'get_retention_cohorts':
+      return fmt(await api(`/v1/sites/${sid(a)}/retention`, {
+        period: P(a), granularity: a.granularity, channel: a.channel, entry_page: a.entry_page,
+      }));
+    case 'get_scroll_and_clicks':
+      return fmt(await api(`/v1/sites/${sid(a)}/engagement`, { period: P(a), path: a.path, limit: a.limit }));
+    case 'get_sessions_timeline':
+      if (a.session_id) {
+        return fmt(await api(`/v1/sites/${sid(a)}/sessions/${encodeURIComponent(a.session_id)}/timeline`, { period: P(a) }));
+      }
+      return fmt(await api(`/v1/sites/${sid(a)}/sessions`, { period: P(a), preset: a.preset, path: a.path, limit: a.limit }));
+    case 'get_visitor_diary': {
+      if (!a.visitor_id) throw new Error('visitor_id is required');
+      const profile = await api(`/v1/sites/${sid(a)}/visitors/${encodeURIComponent(a.visitor_id)}/profile`, { period: P(a) });
+      const sessId = a.session_id || profile.sessions?.[0]?.session_id;
+      const diary = sessId
+        ? await api(`/v1/sites/${sid(a)}/sessions/${encodeURIComponent(sessId)}/timeline`, { period: P(a) }).catch(() => null)
+        : null;
+      return fmt({ profile, latest_session_diary: diary });
+    }
+    case 'get_revenue_rpv':
+      return fmt(await api(`/v1/sites/${sid(a)}/revenue`, { period: P(a) }));
     case 'get_traffic_quality':
       return fmt(await api(`/v1/sites/${sid(a)}/quality`, { period: P(a) }));
+    case 'get_vitals':
+      return fmt(await api(`/v1/sites/${sid(a)}/vitals`, { period: P(a) }));
     case 'get_alerts':
       return fmt(await api(`/v1/sites/${sid(a)}/alerts`, { period: P(a) }));
     case 'get_ad_protection':
@@ -162,9 +455,43 @@ export async function callTool(name, a) {
     case 'get_edge_requests':
       return fmt(await api(`/v1/sites/${sid(a)}/edge`, { period: P(a) }));
     case 'get_suspicious_visitors':
-      return fmt(await api(`/v1/sites/${sid(a)}/traffic`, {
-        period: P(a), min_score: a.min_score ?? 30, limit: a.limit,
+      return fmt(await api(`/v1/sites/${sid(a)}/traffic`, { period: P(a), min_score: a.min_score ?? 30, limit: a.limit }));
+    case 'list_annotations':
+      return fmt(await api(`/v1/sites/${sid(a)}/annotations`, { start: a.start, end: a.end }));
+    case 'create_annotation': {
+      const eventDate = a.event_date || new Date().toISOString().slice(0, 10);
+      return fmt(await api(`/v1/sites/${sid(a)}/annotations`, {}, {
+        method: 'POST',
+        body: { event_date: eventDate, title: a.title, category: a.category || 'release', url: a.url },
       }));
+    }
+    case 'create_optimization_item':
+      return fmt(await api(`/v1/sites/${sid(a)}/optimizations`, {}, { method: 'POST', body: a }));
+    case 'update_optimization_item': {
+      if (!a.item_id) throw new Error('item_id is required');
+      const res = await api(`/v1/sites/${sid(a)}/optimizations/${encodeURIComponent(a.item_id)}`, {}, { method: 'PATCH', body: a });
+      if (a.verify_now) {
+        return fmt(await api(`/v1/sites/${sid(a)}/optimizations/${encodeURIComponent(a.item_id)}/verify`, {}, { method: 'POST', body: {} }));
+      }
+      return fmt(res);
+    }
+    case 'list_optimization_items':
+      return fmt(await api(`/v1/sites/${sid(a)}/optimizations`, { status: a.status, limit: a.limit }));
+    case 'get_schema_catalog':
+      return fmt(await api(`/v1/sites/${sid(a)}/sql-schema`));
+    case 'query_readonly_sql':
+      return fmt(await api(`/v1/sites/${sid(a)}/query-sql`, {}, { method: 'POST', body: { sql: a.sql, limit: a.limit } }));
+    case 'create_site_and_onboarding_spec':
+      return fmt(await api('/v1/agent/onboard-site', {}, { method: 'POST', body: a }));
+    case 'verify_site_ingestion':
+      return fmt(await api(`/v1/sites/${sid(a)}/verify-ingestion`, {}, {
+        method: 'POST',
+        body: { minutes: a.minutes, path: a.path, event_name: a.event_name, test_tag: a.test_tag },
+      }));
+    case 'list_alert_rules':
+      return fmt(await api('/v1/alert-rules'));
+    case 'upsert_alert_rule':
+      return fmt(await api('/v1/alert-rules', {}, { method: 'POST', body: a }));
     default:
       throw new Error(`unknown tool: ${name}`);
   }
@@ -175,8 +502,6 @@ function sid(a) {
   return encodeURIComponent(a.site_id);
 }
 
-/** JSON is the most faithful thing to hand a model: it keeps field names and
- *  exact numbers, which a prose summary would blur. */
 function fmt(data) {
   return JSON.stringify(data, null, 2);
 }

@@ -25,6 +25,7 @@ import { runDailyBatch, isDailyBatchStale } from './batch';
 import { runRetentionPurge } from './retention';
 import { runAnomalyDetection } from './anomaly';
 import { runEdgePull } from './edge';
+import { runOptimizationVerifications, evaluateAlertRules } from '../../api/src/agent-collab';
 
 // NOT exported: a Workers entry module treats every named export as a handler
 // or binding, so exporting a plain string here makes the whole worker fail to
@@ -43,6 +44,20 @@ export default {
     switch (event.cron) {
       case CRON_HOURLY:
         await runHourlyRollup(env);
+        // Phase 5: 48h/7d post-release optimization verification & proactive alert evaluation.
+        // Guarded independently so outbound webhooks never disrupt rollup or batch jobs.
+        try {
+          const v = await runOptimizationVerifications(env.DB);
+          if (v.checked > 0) console.log(`cron: verified ${v.verified}/${v.checked} optimization item(s)`);
+        } catch (err) {
+          console.error('optimization verification failed', err);
+        }
+        try {
+          const a = await evaluateAlertRules(env.DB);
+          if (a.rules_checked > 0) console.log(`cron: alert rules checked=${a.rules_checked} sent=${a.alerts_sent} cooldown=${a.skipped_cooldown}`);
+        } catch (err) {
+          console.error('proactive alert evaluation failed', err);
+        }
         // Self-heal. The rollup above has already committed, so this can only
         // ever add work, never put the hourly job at risk. It fires only when
         // the daily batch's watermark has not moved for over a day, which in a

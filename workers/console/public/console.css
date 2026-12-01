@@ -325,6 +325,31 @@ td.lead .lead-in > .txt { overflow: hidden; text-overflow: ellipsis; white-space
 .modal { position: fixed; inset: 0; background: var(--overlay); display: flex; align-items: center; justify-content: center; z-index: 80; padding: 20px; }
 .modal[hidden] { display: none; }
 .modal-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); width: 660px; max-width: 100%; max-height: 84vh; display: flex; flex-direction: column; box-shadow: var(--shadow-pop); }
+.modal-box.wide { width: 840px; }
+
+/* Phase 5: Agent Collaboration Hub, Handoff buttons & Verification Ledger */
+.hub-tabs { display: flex; gap: 4px; flex-wrap: wrap; border-bottom: 1px solid var(--border); padding-bottom: 10px; margin-bottom: 14px; }
+.hub-tabs button { background: none; border: 1px solid transparent; color: var(--muted); font-size: 13px; font-weight: 500; padding: 6px 12px; border-radius: 7px; }
+.hub-tabs button:hover { color: var(--text); background: var(--surface-2); }
+.hub-tabs button.active { color: var(--link); background: var(--info-bg); border-color: var(--info-border); font-weight: 600; }
+.hub-card { background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; }
+.hub-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.hub-grid label { display: block; font-size: 12px; color: var(--muted); }
+.hub-grid label input, .hub-grid label select { width: 100%; margin-top: 4px; background: var(--surface); }
+.hub-grid .full-span { grid-column: span 2; }
+@media (max-width: 600px) { .hub-grid { grid-template-columns: 1fr; } .hub-grid .full-span { grid-column: span 1; } }
+.scope-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.scope-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border-2); background: var(--surface); font-size: 12px; cursor: pointer; }
+.scope-chip input { width: auto; margin: 0; }
+.agent-btn {
+  display: inline-flex; align-items: center; gap: 3px;
+  padding: 2px 7px; border-radius: 6px; border: 1px solid var(--info-border);
+  background: var(--info-bg); color: var(--info); font-size: 11.5px; font-weight: 600;
+  white-space: nowrap; transition: filter .12s;
+}
+.agent-btn:hover { filter: brightness(0.95); }
+.verify-checks { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.verify-check { line-height: 1.45; }
 .modal-head { display: flex; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--border); }
 .modal-head b { font-size: 15px; font-weight: 600; }
 .modal-x { margin-left: auto; background: none; border: 0; color: var(--muted); font-size: 22px; line-height: 1; width: 28px; height: 28px; border-radius: 6px; }
