@@ -434,4 +434,22 @@ export async function rollupSiteDay(
     `).bind(startTs, endTs, siteId, day);
     await db.batch(stmts);
   }
+
+  // --- visitor_daily (migration 0023): clean daily visitor activity for fast retention ---
+  try {
+    await db.prepare(`
+      INSERT OR REPLACE INTO visitor_daily
+        (site_id, day, visitor_id, channel, entry_page, sessions, pageviews, conversions)
+      SELECT site_id, ?, visitor_id,
+        MIN(channel),
+        MIN(entry_page),
+        COUNT(*),
+        COALESCE(SUM(pageviews), 0),
+        0
+      FROM sessions
+      WHERE site_id = ? AND started_at >= ? AND started_at < ?
+        AND verdict NOT IN ('bot','crawler')
+      GROUP BY site_id, visitor_id
+    `).bind(day, siteId, startTs, endTs).run();
+  } catch { /* table optional prior to migration 0023 */ }
 }

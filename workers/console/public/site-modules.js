@@ -149,11 +149,13 @@
       crawlerTrack += '<polygon points="' + cx.toFixed(1) + ',' + (CY - 4.5) + ' ' + (cx + 4.5).toFixed(1) + ',' + CY + ' ' + cx.toFixed(1) + ',' + (CY + 4.5) + ' ' + (cx - 4.5).toFixed(1) + ',' + CY + '" fill="#6b7280"><title>' + C.esc(tipTxt) + '</title></polygon>';
     });
 
+    var annSvg = window.PVDeep ? window.PVDeep.buildAnnotationSvg(days, xs, PT, PT + plotH) : '';
+
     var VH = H + 12;
     host.innerHTML = pillsHtml
       + '<div class="svg-host" id="grSvgHost">'
       + '<svg viewBox="0 0 ' + W + ' ' + VH + '" style="width:100%;display:block">'
-      + grid.join('') + linesSvg + xLabels + crawlerTrack
+      + grid.join('') + linesSvg + annSvg + xLabels + crawlerTrack
       + '<line id="grHair" y1="' + PT + '" y2="' + (PT + plotH) + '" stroke="#9ca3af" stroke-width="1" stroke-dasharray="3 3" opacity="0"/>'
       + '<rect id="grHit" x="' + P + '" y="' + PT + '" width="' + plotW + '" height="' + plotH + '" fill="transparent" style="cursor:crosshair"/>'
       + '</svg>'
@@ -201,6 +203,16 @@
         var crs = crawlersByDay.get(day);
         if (crs && crs.length) {
           rows.push('<div class="tl" style="margin-top:3px">◆ ' + C.esc(crs.map(function (c) { return C.t(C.CRAWLER_CAT[c.name] || c.name); }).join(', ')) + '</div>');
+        }
+        if (window.PVDeep) {
+          var anns = window.PVDeep.annotationsForBucket(day);
+          if (anns.length) {
+            var am = window.PVDeep.ANN_META || {};
+            anns.forEach(function (a) {
+              var ico = (am[a.category] || { icon: '📝' }).icon;
+              rows.push('<div class="tl" style="color:#93c5fd;margin-top:2px">' + ico + ' ' + C.esc(a.title) + '</div>');
+            });
+          }
         }
         tip.innerHTML = rows.join('');
         tip.hidden = false;
@@ -293,12 +305,30 @@
         }).join('') + '</table>'
       : '<p class="muted">' + C.te('no data yet') + '</p>';
 
+    function trMilestoneText(str) {
+      if (!str) return '';
+      var m;
+      if ((m = str.match(/^([\d,]+)\s+cumulative visitors$/i))) {
+        return C.t('{n} cumulative visitors').replace('{n}', m[1]);
+      }
+      if ((m = str.match(/^(\d+)d\s+after launch$/i))) {
+        return C.t('{n}d after launch').replace('{n}', m[1]);
+      }
+      if ((m = str.match(/^([\d,]+)\s+clean visitors$/i))) {
+        return C.t('{n} clean visitors').replace('{n}', m[1]);
+      }
+      if (C.CRAWLER_CAT && C.CRAWLER_CAT[str]) return C.t(C.CRAWLER_CAT[str]);
+      var direct = C.t(str);
+      if (direct !== str) return direct;
+      return C.sourceLabel(str);
+    }
+
     var ms = growthData.milestones || [];
     msBox.innerHTML = ms.length
       ? '<div class="milestone-grid">' + ms.map(function (m) {
-        return '<div class="mstone"><div class="mt">' + C.esc(C.t(m.title)) + '</div>'
+        return '<div class="mstone"><div class="mt">' + C.esc(trMilestoneText(m.title)) + '</div>'
           + '<div class="md">' + C.esc(m.day) + '</div>'
-          + '<div class="ms">' + C.esc(C.sourceLabel(m.detail)) + '</div></div>';
+          + '<div class="ms">' + C.esc(trMilestoneText(m.detail)) + '</div></div>';
       }).join('') + '</div>'
       : '<p class="muted">' + C.te('no milestones yet') + '</p>';
   }
@@ -476,9 +506,16 @@
       var share = function (n) { return Math.round((n / f.droppers) * 100); };
       if (f.avg_dwell_ms) bits.push('<span class="fchip">' + C.te('stayed') + ' ' + C.dur(f.avg_dwell_ms) + '</span>');
       if (f.avg_scroll != null) bits.push('<span class="fchip">' + C.te('scrolled') + ' ' + f.avg_scroll + '%</span>');
-      if (f.rage_visitors) bits.push('<span class="fchip bad">' + share(f.rage_visitors) + '% ' + C.te('rage-clicked') + '</span>');
-      if (f.dead_visitors) bits.push('<span class="fchip warn">' + share(f.dead_visitors) + '% ' + C.te('clicked something dead') + '</span>');
-      if (f.err_visitors) bits.push('<span class="fchip bad">' + share(f.err_visitors) + '% ' + C.te('hit a JS error') + '</span>');
+      if (f.rage_visitors) bits.push('<span class="fchip bad">💢 ' + C.fmt(f.rage || f.rage_visitors) + ' · ' + share(f.rage_visitors) + '% ' + C.te('rage-clicked') + '</span>');
+      if (f.dead_visitors) {
+        var deadTitle = f.top_dead_el ? ' title="' + C.esc(C.t('Top dead element') + ': ' + f.top_dead_el) + '"' : '';
+        bits.push('<span class="fchip warn"' + deadTitle + '>🖱 ' + C.fmt(f.dead || f.dead_visitors) + ' · ' + share(f.dead_visitors) + '% ' + C.te('clicked something dead') + (f.top_dead_el ? ' (<code>' + C.esc(f.top_dead_el.slice(0, 24)) + '</code>)' : '') + '</span>');
+      }
+      if (f.quick_back_visitors) bits.push('<span class="fchip warn">↩ ' + C.fmt(f.quick_backs || f.quick_back_visitors) + ' · ' + share(f.quick_back_visitors) + '% ' + C.te('quick-backed') + '</span>');
+      if (f.err_visitors) {
+        var errTitle = f.top_error ? ' title="' + C.esc(f.top_error) + '"' : '';
+        bits.push('<span class="fchip bad"' + errTitle + '>⚠ ' + C.fmt(f.errors || f.err_visitors) + ' · ' + share(f.err_visitors) + '% ' + C.te('hit a JS error') + (f.top_error ? ' (' + C.esc(f.top_error.slice(0, 32)) + ')' : '') + '</span>');
+      }
     }
     bits.push('<button type="button" class="all-btn" data-drop="' + i + '">' + C.te('see who →') + '</button>');
     return '<div class="fdrop">' + bits.join(' ') + '</div>';
@@ -567,6 +604,14 @@
         if (i < steps.length - 1 && s.dropped > 0) html += funnelDropRow(s, i, v);
       });
       html += '</div>';
+      if (d.revenue_summary && d.revenue_summary.revenue > 0) {
+        var rs = d.revenue_summary;
+        html += '<div class="rev-strip" style="margin-top:12px">'
+          + '<div class="rev-item"><span class="rl">💰 ' + C.te('Funnel revenue') + '</span><span class="rv">' + C.money(rs.revenue) + '</span></div>'
+          + '<div class="rev-item"><span class="rl">' + C.te('Paying converters') + '</span><span class="rv">' + C.fmt(rs.paying_visitors) + '</span></div>'
+          + '<div class="rev-item"><span class="rl">' + C.te('RPV (entered)') + '</span><span class="rv">' + C.money(rs.rpv) + '</span></div>'
+          + '</div>';
+      }
       if (d.breakdown) html += funnelSegTable(d.breakdown, steps);
       out.innerHTML = html;
       out.querySelectorAll('[data-drop]').forEach(function (b) {
@@ -596,16 +641,30 @@
       };
       var srcLabel = { plan: 'Tracking plan', funnel: 'Funnel step', detected: 'Live event' };
 
+      var trDesc = function (desc) {
+        if (!desc) return '';
+        if (desc === 'Auto-detected custom event') return C.t('Auto-detected custom event');
+        var m = desc.match(/^Used in funnel:\s*(.+)$/);
+        if (m) return C.t('Used in funnel: {name}').replace('{name}', m[1]);
+        return C.t(desc);
+      };
+      var trIssue = function (iss) {
+        if (!iss) return '';
+        var m = iss.match(/^Missing properties:\s*(.+)$/);
+        if (m) return C.t('Missing properties: {props}').replace('{props}', m[1]);
+        return C.t(iss);
+      };
+
       var evs = d.events || [];
       var tableHtml = evs.length
         ? '<table><tr><th>' + C.te('Event') + '</th><th>' + C.te('Source') + '</th><th>' + C.te('Status') + '</th><th class="num">' + C.te('Period') + '</th><th class="num">' + C.te('Visitors') + '</th><th>' + C.te('Last seen') + '</th><th>' + C.te('Properties') + '</th><th></th></tr>'
           + evs.map(function (ev) {
             var last = ev.last_seen ? new Date(ev.last_seen).toISOString().slice(5, 16).replace('T', ' ') : '–';
             var propsTxt = ev.props_seen && ev.props_seen.length ? ev.props_seen.slice(0, 4).map(function (k) { return '<code>' + C.esc(k) + '</code>'; }).join(' ') : '<span class="muted">–</span>';
-            var issueNote = ev.issues && ev.issues.length ? '<div style="font-size:11.5px;color:var(--warn-text)">' + C.esc(ev.issues.join(' · ')) + '</div>' : '';
+            var issueNote = ev.issues && ev.issues.length ? '<div style="font-size:11.5px;color:var(--warn-text)">' + C.esc(ev.issues.map(trIssue).join(' · ')) + '</div>' : '';
             var delBtn = ev.source === 'plan'
               ? '<button type="button" class="btn sm danger" data-tp-del="' + C.esc(ev.event_name) + '">×</button>' : '';
-            return '<tr><td><b>' + C.esc(ev.event_name) + '</b>' + (ev.description ? '<div class="muted" style="font-size:11.5px">' + C.esc(ev.description) + '</div>' : '') + issueNote + '</td>'
+            return '<tr><td><b>' + C.esc(ev.event_name) + '</b>' + (ev.description ? '<div class="muted" style="font-size:11.5px">' + C.esc(trDesc(ev.description)) + '</div>' : '') + issueNote + '</td>'
               + '<td class="muted nowrap">' + C.te(srcLabel[ev.source] || ev.source) + '</td>'
               + '<td>' + statusBadge(ev.status) + '</td>'
               + '<td class="num">' + C.fmt(ev.count_period) + '</td>'

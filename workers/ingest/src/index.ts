@@ -16,6 +16,7 @@ import type { XPayload, Verdict } from '../../../shared/flags';
 import {
   MAX_REQUEST_EVENTS, type IncomingEvent, type EventRow,
 } from '../../../shared/events';
+import { handleRevenueWebhook } from '../../../shared/revenue-webhook';
 
 /**
  * Owner-imported crawler directory (§6.6), cached per isolate. Stored in KV by
@@ -123,6 +124,11 @@ export default {
 
     if (request.method === 'POST' && url.pathname === '/v') {
       return handleVerdict(request, env);
+    }
+
+    const wh = url.pathname.match(/^\/v1\/webhooks\/revenue\/([A-Za-z0-9]{4,16})$/);
+    if (request.method === 'POST' && wh) {
+      return handleRevenueWebhook(request, env.DB, wh[1]);
     }
 
     return respond(404, 'not found');

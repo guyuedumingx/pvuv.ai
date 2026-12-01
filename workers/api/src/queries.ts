@@ -131,6 +131,38 @@ export function parsePeriod(raw: string | null, tz = 'UTC', now: number = Date.n
   };
 }
 
+/** Compute the immediately preceding period of equal length (for Period-over-Period comparison). */
+export function previousPeriod(period: Period): Period {
+  if (period.subDay) {
+    const span = Math.max(3_600_000, period.endTs - period.startTs);
+    const endTs = period.startTs;
+    const startTs = endTs - span;
+    const s = localYMD(startTs, period.tz);
+    const e = localYMD(endTs - 1, period.tz);
+    return {
+      start: dayStr(s.y, s.m0, s.d),
+      end: dayStr(e.y, e.m0, e.d),
+      startTs,
+      endTs,
+      tz: period.tz,
+      now: period.now,
+      subDay: true,
+    };
+  }
+  const [sy, sm, sd] = period.start.split('-').map(Number);
+  const days = Math.max(1, Math.round((Date.parse(`${period.end}T00:00:00Z`) - Date.parse(`${period.start}T00:00:00Z`)) / 86_400_000) + 1);
+  const prevStart = addDays(sy, sm - 1, sd, -days);
+  const prevEnd = addDays(sy, sm - 1, sd, -1);
+  return {
+    start: dayStr(prevStart.y, prevStart.m0, prevStart.d),
+    end: dayStr(prevEnd.y, prevEnd.m0, prevEnd.d),
+    startTs: localMidnightUtc(period.tz, prevStart.y, prevStart.m0, prevStart.d),
+    endTs: localMidnightUtc(period.tz, sy, sm - 1, sd),
+    tz: period.tz,
+    now: period.now,
+  };
+}
+
 /** A site's fixed display/aggregation timezone (defaults to UTC). */
 export async function siteTimezone(db: D1Database, siteId: string): Promise<string> {
   const row = await db.prepare('SELECT timezone FROM sites WHERE site_id = ?').bind(siteId).first<{ timezone: string }>();
@@ -158,7 +190,7 @@ const PARTITION_TTL_MS = 60_000;
 const ensuredPartitions = new Set<string>();
 
 /** Existing events_YYYYMM tables overlapping a UTC [startTs, endTs) span. */
-async function eventTables(db: D1Database, startTs: number, endTs: number): Promise<string[]> {
+export async function eventTables(db: D1Database, startTs: number, endTs: number): Promise<string[]> {
   const now = Date.now();
   const fresh = partitionCache
     && now - partitionCache.at < PARTITION_TTL_MS
@@ -187,7 +219,7 @@ async function eventTables(db: D1Database, startTs: number, endTs: number): Prom
 /** A UNION-ALL over month partitions scoped to one site + UTC span, so a
  *  COUNT(DISTINCT …) runs ONCE across all months (exact, no cross-month
  *  double-count) without streaming rows into the isolate. */
-function unionOver(tables: string[], cols: string, siteId: string, startTs: number, endTs: number, extra = '', extraBinds: unknown[] = []):
+export function unionOver(tables: string[], cols: string, siteId: string, startTs: number, endTs: number, extra = '', extraBinds: unknown[] = []):
   { sql: string; binds: unknown[] } {
   const parts = tables.map((t) => `SELECT ${cols} FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ?${extra ? ` AND ${extra}` : ''}`);
   return { sql: parts.join(' UNION ALL '), binds: tables.flatMap(() => [siteId, startTs, endTs, ...extraBinds]) };
@@ -278,8 +310,8 @@ function buildWhere(
   return { sql: parts.join(' AND '), binds };
 }
 
-const evFilter = (filters: Filter[], skipDim?: string, ctx?: FilterCtx) => buildWhere(EVENT_FILTER, filters, skipDim, ctx);
-const seFilter = (filters: Filter[], skipDim?: string, ctx?: FilterCtx) => buildWhere(SESSION_FILTER, filters, skipDim, ctx);
+export const evFilter = (filters: Filter[], skipDim?: string, ctx?: FilterCtx) => buildWhere(EVENT_FILTER, filters, skipDim, ctx);
+export const seFilter = (filters: Filter[], skipDim?: string, ctx?: FilterCtx) => buildWhere(SESSION_FILTER, filters, skipDim, ctx);
 
 /** Site-level pageview aggregates over a UTC span, live from raw events.
  *  Mirrors the rollup's definitions exactly (clean = verdict NOT bot/crawler). */
@@ -531,9 +563,50 @@ function addSummary(out: Map<string, SiteSummary>, r: SiteSummary): void {
 // GET /sites/:id/overview  — real-time totals over the whole span
 // ---------------------------------------------------------------------------
 
-export async function overview(db: D1Database, siteId: string, period: Period, filters: Filter[] = []) {
-  const ev = await eventsSiteAgg(db, siteId, period.startTs, period.endTs, filters);
-  const s = await sessionAgg(db, siteId, period.startTs, period.endTs, filters);
+async function revenueSiteSummary(db: D1Database, siteId: string, startTs: number, endTs: number): Promise<{ revenue: number; orders: number; paying_visitors: number }> {
+  try {
+    const r = await db.prepare(`
+      SELECT COALESCE(SUM(amount_usd), 0) AS revenue,
+             COUNT(*) AS orders,
+             COUNT(DISTINCT COALESCE(visitor_id, user_id, order_id)) AS paying_visitors
+      FROM revenue_events
+      WHERE site_id = ? AND ts >= ? AND ts < ?
+    `).bind(siteId, startTs, endTs).first<{ revenue: number; orders: number; paying_visitors: number }>();
+    return {
+      revenue: Math.round((r?.revenue ?? 0) * 100) / 100,
+      orders: r?.orders ?? 0,
+      paying_visitors: r?.paying_visitors ?? 0,
+    };
+  } catch {
+    return { revenue: 0, orders: 0, paying_visitors: 0 };
+  }
+}
+
+function pctDelta(cur: number | null, prev: number | null): number | null {
+  if (cur == null || prev == null || prev === 0) return null;
+  return Math.round(((cur - prev) / Math.abs(prev)) * 1000) / 10; // percent e.g. +18.4
+}
+
+async function overviewBase(db: D1Database, siteId: string, period: Period, filters: Filter[] = []) {
+  const [ev, s, revLedger] = await Promise.all([
+    eventsSiteAgg(db, siteId, period.startTs, period.endTs, filters),
+    sessionAgg(db, siteId, period.startTs, period.endTs, filters),
+    filters.length ? Promise.resolve({ revenue: 0, orders: 0, paying_visitors: 0 }) : revenueSiteSummary(db, siteId, period.startTs, period.endTs),
+  ]);
+  // Merge revenue_events ledger (SDK + server webhooks) with raw event fallback without double-counting
+  const revenue = Math.round(Math.max(revLedger.revenue, ev.revenue) * 100) / 100;
+  const payingVisitors = revLedger.paying_visitors || (ev.revenue > 0 ? Math.min(ev.conversions || 1, ev.uv_clean || ev.uv || 1) : 0);
+  const orders = revLedger.orders || (ev.revenue > 0 ? Math.max(1, ev.conversions) : 0);
+  const humanUv = (ev.uv_clean != null ? ev.uv_clean : ev.uv) || 0;
+  const rpv = humanUv > 0 ? Math.round((revenue / humanUv) * 100) / 100 : 0;
+  const revenueConversionRate = humanUv > 0 ? Math.round((payingVisitors / humanUv) * 10000) / 10000 : 0;
+
+  let hasWebhookSecret = false;
+  try {
+    const wh = await db.prepare('SELECT webhook_secret IS NOT NULL AS has_wh FROM sites WHERE site_id = ?').bind(siteId).first<{ has_wh: number }>();
+    hasWebhookSecret = !!wh?.has_wh;
+  } catch { /* pre-0023 */ }
+
   return {
     period: { start: period.start, end: period.end },
     pv: ev.pv, uv: ev.uv, sessions: ev.sessions,
@@ -543,7 +616,47 @@ export async function overview(db: D1Database, siteId: string, period: Period, f
     avg_duration_ms: s.avg_duration_ms, visit_duration_ms: s.visit_duration_ms,
     clean_count: ev.clean_count, suspect_count: ev.suspect_count,
     bot_count: ev.bot_count, crawler_count: ev.crawler_count,
-    conversions: ev.conversions, revenue: ev.revenue,
+    conversions: ev.conversions,
+    revenue,
+    orders,
+    paying_visitors: payingVisitors,
+    rpv,
+    revenue_conversion_rate: revenueConversionRate,
+    has_webhook_secret: hasWebhookSecret,
+  };
+}
+
+export async function overview(db: D1Database, siteId: string, period: Period, filters: Filter[] = [], compare = false) {
+  const base = await overviewBase(db, siteId, period, filters);
+  if (!compare) return base;
+
+  const humanUv = (base.uv_clean != null ? base.uv_clean : base.uv) || 0;
+  const humanShare = base.pv ? (base.clean_count + base.suspect_count) / base.pv : null;
+  const prevP = previousPeriod(period);
+  const prev = await overviewBase(db, siteId, prevP, filters);
+  const prevHumanUv = (prev.uv_clean != null ? prev.uv_clean : prev.uv) || 0;
+  const prevHumanShare = prev.pv ? (prev.clean_count + prev.suspect_count) / prev.pv : null;
+
+  return {
+    ...base,
+    previous: {
+      period: prev.period,
+      pv: prev.pv, uv: prev.uv, uv_clean: prev.uv_clean, sessions: prev.sessions,
+      bounce_rate: prev.bounce_rate, bounce_rate_single: prev.bounce_rate_single,
+      avg_duration_ms: prev.avg_duration_ms, visit_duration_ms: prev.visit_duration_ms,
+      human_share: prevHumanShare,
+      conversions: prev.conversions, revenue: prev.revenue, rpv: prev.rpv,
+    },
+    deltas: {
+      uv: pctDelta(humanUv, prevHumanUv),
+      sessions: pctDelta(base.sessions, prev.sessions),
+      pv: pctDelta(base.pv, prev.pv),
+      bounce_rate: pctDelta(base.bounce_rate, prev.bounce_rate),
+      visit_duration_ms: pctDelta(base.visit_duration_ms, prev.visit_duration_ms),
+      human_share: pctDelta(humanShare, prevHumanShare),
+      revenue: pctDelta(base.revenue, prev.revenue),
+      rpv: pctDelta(base.rpv, prev.rpv),
+    },
   };
 }
 
@@ -674,7 +787,7 @@ async function sessionRaw(db: D1Database, siteId: string, startTs: number, endTs
  * day/week/month are built from the daily rollup (past) + live today, then
  * regrouped. Every metric (incl. derived pv_per_visitor) is supported.
  */
-export async function timeseries(db: D1Database, siteId: string, metric: string, period: Period, interval = 'day', filters: Filter[] = []) {
+export async function timeseries(db: D1Database, siteId: string, metric: string, period: Period, interval = 'day', filters: Filter[] = [], compare = false) {
   if (!TS_METRICS.has(metric)) throw new ApiError(400, `unknown metric: ${metric}`);
   if (!TS_INTERVALS.has(interval)) throw new ApiError(400, `unknown interval: ${interval}`);
   // a rolling intraday window (last 24h) can't use day/week/month rollup buckets
@@ -683,7 +796,15 @@ export async function timeseries(db: D1Database, siteId: string, metric: string,
   const points = interval === 'minute' || interval === 'hour'
     ? await subDaySeries(db, siteId, period, interval, metric, filters)
     : await calendarSeries(db, siteId, period, interval, metric, filters);
-  return { metric, interval, points };
+  if (!compare) return { metric, interval, points };
+  const prevP = previousPeriod(period);
+  const prevPoints = interval === 'minute' || interval === 'hour'
+    ? await subDaySeries(db, siteId, prevP, interval, metric, filters)
+    : await calendarSeries(db, siteId, prevP, interval, metric, filters);
+  return {
+    metric, interval, points,
+    previous: { period: { start: prevP.start, end: prevP.end }, points: prevPoints },
+  };
 }
 
 /** minute/hour buckets, live from raw events (+ sessions for rate metrics). */
@@ -739,6 +860,8 @@ async function subDaySeries(db: D1Database, siteId: string, period: Period, inte
   const multiDay = period.endTs - period.startTs > 86400e3;
   return accs.map((a, i) => {
     const start = period.startTs + i * step;
+    const dYmd = localYMD(start, period.tz);
+    const day = dayStr(dYmd.y, dYmd.m0, dYmd.d);
     // 'future' = bucket hasn't begun; 'partial' = in progress (contains now);
     // 'complete' = fully elapsed. Lets the chart dash/omit non-final buckets.
     const status = start >= period.now ? 'future' : (start + step > period.now ? 'partial' : 'complete');
@@ -746,7 +869,7 @@ async function subDaySeries(db: D1Database, siteId: string, period: Period, inte
     // query) so the chart can show WHEN bad traffic happened — a short burst vs
     // spread across the day — independently of the selected metric's unit.
     return {
-      label: subDayLabel(start, period.tz, interval, multiDay), value: metricOf(a, metric), status,
+      label: subDayLabel(start, period.tz, interval, multiDay), day, value: metricOf(a, metric), status,
       pv: a.pv, invalid: a.suspect + a.bot,
     };
   });
@@ -779,7 +902,7 @@ async function calendarSeries(db: D1Database, siteId: string, period: Period, in
       const a = daily.get(b.min) ?? emptyAcc();
       // pv/invalid must ride along here too — this fast path returns early, and
       // omitting them made the chart's invalid strip vanish on the day interval
-      return { label: b.label, value: metricOf(a, metric), status: statusOf(b), pv: a.pv, invalid: a.suspect + a.bot };
+      return { label: b.label, day: b.min, day_end: b.max, value: metricOf(a, metric), status: statusOf(b), pv: a.pv, invalid: a.suspect + a.bot };
     });
   }
 
@@ -787,7 +910,7 @@ async function calendarSeries(db: D1Database, siteId: string, period: Period, in
   // metrics) per bucket, because distinct visitor counts don't decompose.
   const needSess = metric === 'bounce_rate' || metric === 'bounce_rate_single'
     || metric === 'avg_duration_ms' || metric === 'visit_duration_ms';
-  const out: Array<{ label: string; value: number | null; status: string; pv: number; invalid: number }> = [];
+  const out: Array<{ label: string; day: string; day_end: string; value: number | null; status: string; pv: number; invalid: number }> = [];
   for (const b of order) {
     const [y1, m1, d1] = b.min.split('-').map(Number);
     const [y2, m2, d2] = b.max.split('-').map(Number);
@@ -806,7 +929,7 @@ async function calendarSeries(db: D1Database, siteId: string, period: Period, in
       a.vdur_num = sr.visit_duration_sum; a.vdur_den = sr.visit_duration_n;
     }
     out.push({
-      label: b.label, value: metricOf(a, metric), status: statusOf(b),
+      label: b.label, day: b.min, day_end: b.max, value: metricOf(a, metric), status: statusOf(b),
       pv: a.pv, invalid: a.suspect + a.bot,
     });
   }
@@ -882,6 +1005,28 @@ function subDayLabel(instant: number, tz: string, interval: string, withDate: bo
 // and every filter the dashboard can stack.
 const BOUNCE_IN_MAX = 60;
 
+async function revenueMapByCol(
+  db: D1Database, siteId: string, period: Period, col: 'source' | 'channel' | 'campaign' | 'landing_page',
+): Promise<Map<string, { revenue: number; paying_visitors: number }>> {
+  const out = new Map<string, { revenue: number; paying_visitors: number }>();
+  try {
+    const expr = col === 'source' ? "COALESCE(NULLIF(source, ''), '(direct)')"
+      : col === 'channel' ? "COALESCE(NULLIF(channel, ''), '(unknown)')"
+      : col === 'landing_page' ? "COALESCE(NULLIF(landing_page, ''), '/')"
+      : "COALESCE(campaign, '')";
+    const rows = await db.prepare(`
+      SELECT ${expr} AS k,
+             ROUND(COALESCE(SUM(amount_usd), 0), 2) AS revenue,
+             COUNT(DISTINCT COALESCE(visitor_id, user_id, order_id)) AS paying_visitors
+      FROM revenue_events
+      WHERE site_id = ? AND ts >= ? AND ts < ?
+      GROUP BY k
+    `).bind(siteId, period.startTs, period.endTs).all<{ k: string; revenue: number; paying_visitors: number }>();
+    for (const r of rows.results) out.set(r.k, { revenue: r.revenue ?? 0, paying_visitors: r.paying_visitors ?? 0 });
+  } catch { /* revenue_events table optional pre-0023 */ }
+  return out;
+}
+
 export async function breakdown(db: D1Database, siteId: string, dim: string, period: Period, limit: number, key: string | null = null, filters: Filter[] = []) {
   limit = Math.min(Math.max(Number.isFinite(limit) ? limit : 20, 1), 1000); // NaN → default; cap high so full-data exports aren't truncated
   // active filters narrow every row; the grouped dim itself is excluded so the
@@ -952,7 +1097,18 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
       GROUP BY entry_host, entry_page
     `).bind(siteId, period.startTs, period.endTs, ...narrow.binds, ...sf.binds).all<{ hostname: string; path: string; bounces: number }>();
     const bmap = new Map(bounceRows.results.map((r) => [`${r.hostname}\0${r.path}`, r.bounces]));
-    const rows = res.results.map((r) => ({ ...r, bounces: bmap.get(`${r.hostname}\0${r.path}`) ?? 0 }));
+    const revMap = await revenueMapByCol(db, siteId, period, 'landing_page');
+    const rows = res.results.map((r) => {
+      const rv = revMap.get(r.path);
+      const uv = Number(r.uv_clean ?? r.uv ?? 0);
+      return {
+        ...r,
+        bounces: bmap.get(`${r.hostname}\0${r.path}`) ?? 0,
+        revenue: rv?.revenue ?? 0,
+        paying_visitors: rv?.paying_visitors ?? 0,
+        rpv: rv && uv > 0 ? Math.round((rv.revenue / uv) * 100) / 100 : 0,
+      };
+    });
     return { dim, rows };
   }
 
@@ -962,19 +1118,32 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
     const keyExpr = dim === 'source' ? "COALESCE(source, '(direct)')"
       : dim === 'channel' ? "COALESCE(channel, '(unknown)')"
       : "COALESCE(campaign, '')";
-    const rows = await db.prepare(`
-      SELECT ${keyExpr} AS key,
-        COALESCE(SUM(pageviews), 0) AS pv,
-        COUNT(DISTINCT visitor_id) AS uv,
-        COUNT(*) AS sessions,
-        COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN pageviews ELSE 0 END), 0) AS pv_clean,
-        COUNT(DISTINCT CASE WHEN verdict NOT IN ('bot','crawler') THEN visitor_id END) AS uv_clean
-      FROM sessions
-      WHERE site_id = ? AND started_at >= ? AND started_at < ?
-        ${dim === 'utm_campaign' ? "AND campaign IS NOT NULL AND campaign != ''" : ''}${sf.sql ? ` AND ${sf.sql}` : ''}
-      GROUP BY key ORDER BY pv DESC LIMIT ?
-    `).bind(siteId, period.startTs, period.endTs, ...sf.binds, limit).all();
-    return { dim, rows: rows.results };
+    const [rows, revMap] = await Promise.all([
+      db.prepare(`
+        SELECT ${keyExpr} AS key,
+          COALESCE(SUM(pageviews), 0) AS pv,
+          COUNT(DISTINCT visitor_id) AS uv,
+          COUNT(*) AS sessions,
+          COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN pageviews ELSE 0 END), 0) AS pv_clean,
+          COUNT(DISTINCT CASE WHEN verdict NOT IN ('bot','crawler') THEN visitor_id END) AS uv_clean
+        FROM sessions
+        WHERE site_id = ? AND started_at >= ? AND started_at < ?
+          ${dim === 'utm_campaign' ? "AND campaign IS NOT NULL AND campaign != ''" : ''}${sf.sql ? ` AND ${sf.sql}` : ''}
+        GROUP BY key ORDER BY pv DESC LIMIT ?
+      `).bind(siteId, period.startTs, period.endTs, ...sf.binds, limit).all<Record<string, unknown> & { key: string }>(),
+      revenueMapByCol(db, siteId, period, dim === 'source' ? 'source' : dim === 'channel' ? 'channel' : 'campaign'),
+    ]);
+    const out = rows.results.map((r) => {
+      const rv = revMap.get(r.key);
+      const uv = Number(r.uv_clean ?? r.uv ?? 0);
+      return {
+        ...r,
+        revenue: rv?.revenue ?? 0,
+        paying_visitors: rv?.paying_visitors ?? 0,
+        rpv: rv && uv > 0 ? Math.round((rv.revenue / uv) * 100) / 100 : 0,
+      };
+    });
+    return { dim, rows: out };
   }
 
   // UTM detail + first-touch dimensions, straight from the pageview events
@@ -1399,7 +1568,7 @@ const FUNNEL_WINDOW_MS: Record<string, number> = {
  *  explain a drop, and the dimensions a segment breakdown can group by. */
 const FUNNEL_EV_COLS = [
   'visitor_id', 'ts', 'event', 'path', 'duration_ms', 'scroll_depth',
-  'err_count', 'rage_count', 'dead_count',
+  'err_count', 'rage_count', 'dead_count', 'quick_back_count',
   'country', 'device_type', 'browser', 'os',
   'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'ref_domain',
   'release', 'props',
@@ -1501,8 +1670,10 @@ export interface FunnelFriction {
   droppers: number;
   avg_dwell_ms: number | null;
   avg_scroll: number | null;
-  rage_visitors: number; dead_visitors: number; err_visitors: number;
-  rage: number; dead: number; err: number;
+  rage_visitors: number; dead_visitors: number; err_visitors: number; quick_back_visitors: number;
+  rage: number; dead: number; err: number; quick_backs: number;
+  top_error?: string | null;
+  top_dead_el?: string | null;
 }
 
 export async function funnel(
@@ -1519,6 +1690,7 @@ export async function funnel(
   const empty = {
     steps: clean.map((s) => ({ ...s, visitors: 0, dropped: 0, median_gap_ms: null, friction: null })),
     breakdown: null,
+    revenue_summary: { revenue: 0, orders: 0, paying_visitors: 0, rpv: 0 },
     clean_only: norm.traffic === 'clean',
     options: { order: norm.order, window: norm.windowKey, traffic: norm.traffic, visitors: norm.visitors },
   };
@@ -1565,7 +1737,8 @@ export async function funnel(
                MAX(COALESCE(e.scroll_depth, 0)) AS scr,
                SUM(COALESCE(e.rage_count, 0)) AS rage,
                SUM(COALESCE(e.dead_count, 0)) AS dead,
-               SUM(COALESCE(e.err_count, 0)) AS err
+               SUM(COALESCE(e.err_count, 0)) AS err,
+               MAX(COALESCE(e.quick_back_count, 0), CASE WHEN SUM(COALESCE(e.duration_ms, 0)) > 0 AND SUM(COALESCE(e.duration_ms, 0)) < 3000 THEN 1 ELSE 0 END) AS qb
         FROM reach r JOIN ev e ON e.visitor_id = r.visitor_id
         WHERE r.last_step >= 0
           AND e.path = CASE r.last_step ${pathCase} END
@@ -1573,8 +1746,8 @@ export async function funnel(
         GROUP BY r.last_step, r.visitor_id
       )
       SELECT i, COUNT(*) AS n, AVG(dwell) AS avg_dwell, AVG(NULLIF(scr, 0)) AS avg_scroll,
-             SUM(rage > 0) AS nr, SUM(dead > 0) AS nd, SUM(err > 0) AS ne,
-             SUM(rage) AS rage, SUM(dead) AS dead, SUM(err) AS err
+             SUM(rage > 0) AS nr, SUM(dead > 0) AS nd, SUM(err > 0) AS ne, SUM(qb > 0) AS nq,
+             SUM(rage) AS rage, SUM(dead) AS dead, SUM(err) AS err, SUM(qb) AS qb
       FROM fr GROUP BY i
     `).bind(...cte.binds).all<Record<string, number>>();
     for (const r of fr.results) {
@@ -1582,13 +1755,69 @@ export async function funnel(
         droppers: r.n ?? 0,
         avg_dwell_ms: r.avg_dwell != null ? Math.round(r.avg_dwell) : null,
         avg_scroll: r.avg_scroll != null ? Math.round(r.avg_scroll) : null,
-        rage_visitors: r.nr ?? 0, dead_visitors: r.nd ?? 0, err_visitors: r.ne ?? 0,
-        rage: r.rage ?? 0, dead: r.dead ?? 0, err: r.err ?? 0,
+        rage_visitors: r.nr ?? 0, dead_visitors: r.nd ?? 0, err_visitors: r.ne ?? 0, quick_back_visitors: r.nq ?? 0,
+        rage: r.rage ?? 0, dead: r.dead ?? 0, err: r.err ?? 0, quick_backs: r.qb ?? 0,
+        top_error: null, top_dead_el: null,
       });
+    }
+    // Sample top JS error message and dead-clicked element for steps with errors/dead clicks
+    const detailRows = await db.prepare(`${cte.sql}
+      SELECT r.last_step AS i, e.props AS props
+      FROM reach r JOIN ev e ON e.visitor_id = r.visitor_id
+      WHERE r.last_step >= 0 AND r.last_step < ${N - 1}
+        AND e.path = CASE r.last_step ${pathCase} END
+        AND e.ts >= CASE r.last_step ${tsCase} END
+        AND (COALESCE(e.err_count, 0) > 0 OR COALESCE(e.dead_count, 0) > 0)
+        AND e.props IS NOT NULL
+      LIMIT 120
+    `).bind(...cte.binds).all<{ i: number; props: string }>();
+    const errCounts = new Map<number, Map<string, number>>();
+    const deadCounts = new Map<number, Map<string, number>>();
+    for (const d of detailRows.results) {
+      try {
+        const p = JSON.parse(d.props) as { err?: Array<{ m?: string; n?: number }>; ck?: Array<{ s?: string; d?: number }> };
+        if (Array.isArray(p.err)) {
+          let em = errCounts.get(d.i); if (!em) { em = new Map(); errCounts.set(d.i, em); }
+          for (const item of p.err) if (item?.m) em.set(item.m, (em.get(item.m) || 0) + (item.n || 1));
+        }
+        if (Array.isArray(p.ck)) {
+          let dm = deadCounts.get(d.i); if (!dm) { dm = new Map(); deadCounts.set(d.i, dm); }
+          for (const item of p.ck) if (item?.s && item.d) dm.set(item.s, (dm.get(item.s) || 0) + item.d);
+        }
+      } catch { /* ignore malformed props */ }
+    }
+    for (const [stepIdx, f] of frictionByStep.entries()) {
+      const em = errCounts.get(stepIdx);
+      if (em && em.size) f.top_error = [...em.entries()].sort((a, b) => b[1] - a[1])[0][0].slice(0, 120);
+      const dm = deadCounts.get(stepIdx);
+      if (dm && dm.size) f.top_dead_el = [...dm.entries()].sort((a, b) => b[1] - a[1])[0][0].slice(0, 64);
     }
   } catch (err) {
     console.error('funnel friction unavailable', err);
   }
+
+  // Revenue attributed to visitors who completed the funnel
+  let revenueSummary = { revenue: 0, orders: 0, paying_visitors: 0, rpv: 0 };
+  try {
+    const revRow = await db.prepare(`${cte.sql}
+      SELECT ROUND(COALESCE(SUM(rv.amount_usd), 0), 2) AS revenue,
+             COUNT(rv.id) AS orders,
+             COUNT(DISTINCT rv.visitor_id) AS paying_visitors
+      FROM reach r
+      JOIN revenue_events rv ON rv.site_id = ? AND rv.visitor_id = r.visitor_id
+        AND rv.ts >= ? AND rv.ts < ?
+      WHERE r.last_step >= ${N - 1}
+    `).bind(...cte.binds, siteId, period.startTs, period.endTs).first<{ revenue: number; orders: number; paying_visitors: number }>();
+    if (revRow) {
+      const entered = counts[0] || 0;
+      revenueSummary = {
+        revenue: revRow.revenue ?? 0,
+        orders: revRow.orders ?? 0,
+        paying_visitors: revRow.paying_visitors ?? 0,
+        rpv: entered > 0 ? Math.round(((revRow.revenue ?? 0) / entered) * 100) / 100 : 0,
+      };
+    }
+  } catch { /* revenue_events optional pre-0023 */ }
 
   const stepsOut = clean.map((s, i) => ({
     type: s.type, value: s.value,
@@ -1619,6 +1848,7 @@ export async function funnel(
   return {
     steps: stepsOut,
     breakdown,
+    revenue_summary: revenueSummary,
     clean_only: norm.traffic === 'clean',
     options: { order: norm.order, window: norm.windowKey, traffic: norm.traffic, visitors: norm.visitors },
   };

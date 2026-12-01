@@ -61,7 +61,8 @@ CREATE TABLE sites (
   engaged_seconds INTEGER NOT NULL DEFAULT 15, -- GA4 engagement dwell threshold, set at creation (added by 0006)
   shadow_until    INTEGER,                   -- record-only until this instant, then enforce ads (added by 0008)
   public_token    TEXT,                      -- non-NULL = read-only public dashboard enabled (added by 0016)
-  deleted_at      INTEGER                    -- non-NULL = soft-deleted into recycle bin (added by 0022)
+  deleted_at      INTEGER,                   -- non-NULL = soft-deleted into recycle bin (added by 0022)
+  webhook_secret  TEXT                       -- per-site signing secret for revenue webhooks (added by 0023)
 );
 
 -- raw events (monthly-partitioned; initial month 202607)
@@ -100,8 +101,8 @@ CREATE TABLE events_202607 (
   bot_category TEXT,             -- crawler category from the imported bot directory (0013); descriptive only
   -- Core Web Vitals, reported once per page load on the first behavior carrier (0016)
   lcp_ms INTEGER, cls REAL, inp_ms INTEGER, fcp_ms INTEGER, ttfb_ms INTEGER,
-  -- frustration/error deltas on page_pulse / page_leave carriers (0017)
-  err_count INTEGER, rage_count INTEGER, dead_count INTEGER,
+  -- frustration/error deltas on page_pulse / page_leave carriers (0017, 0023)
+  err_count INTEGER, rage_count INTEGER, dead_count INTEGER, quick_back_count INTEGER,
   -- transport fingerprint: JA4-inspired own-implementation hash + RTT + protocol (0018)
   tls_fp TEXT, tcp_rtt INTEGER, http_protocol TEXT,
   -- 404 tracking, app release tag, and A/B experiment exposure fields (0022)
@@ -266,3 +267,57 @@ CREATE TABLE tracking_plans (
   PRIMARY KEY (site_id, event_name)
 );
 CREATE INDEX idx_tracking_plans_site ON tracking_plans(site_id, updated_at);
+
+-- timeline annotations (migration 0023)
+CREATE TABLE annotations (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  site_id     TEXT NOT NULL,
+  event_date  TEXT NOT NULL,
+  title       TEXT NOT NULL,
+  category    TEXT NOT NULL DEFAULT 'release',
+  url         TEXT,
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX idx_annotations_site_date ON annotations(site_id, event_date);
+
+-- revenue attribution ledger (migration 0023)
+CREATE TABLE revenue_events (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  site_id       TEXT NOT NULL,
+  order_id      TEXT NOT NULL,
+  visitor_id    TEXT,
+  session_id    TEXT,
+  user_id       TEXT,
+  amount        REAL NOT NULL,
+  currency      TEXT NOT NULL DEFAULT 'USD',
+  amount_usd    REAL NOT NULL,
+  product       TEXT,
+  source        TEXT,
+  channel       TEXT,
+  campaign      TEXT,
+  landing_page  TEXT,
+  provider      TEXT NOT NULL DEFAULT 'sdk',
+  metadata      TEXT,
+  ts            INTEGER NOT NULL,
+  created_at    INTEGER NOT NULL,
+  UNIQUE(site_id, order_id)
+);
+CREATE INDEX idx_rev_site_ts  ON revenue_events(site_id, ts);
+CREATE INDEX idx_rev_site_vid ON revenue_events(site_id, visitor_id);
+CREATE INDEX idx_rev_site_sid ON revenue_events(site_id, session_id);
+
+-- daily clean-visitor activity rollup (migration 0023)
+CREATE TABLE visitor_daily (
+  site_id     TEXT NOT NULL,
+  day         TEXT NOT NULL,
+  visitor_id  TEXT NOT NULL,
+  channel     TEXT,
+  entry_page  TEXT,
+  sessions    INTEGER DEFAULT 1,
+  pageviews   INTEGER DEFAULT 0,
+  conversions INTEGER DEFAULT 0,
+  PRIMARY KEY (site_id, day, visitor_id)
+);
+CREATE INDEX idx_vd_site_vid ON visitor_daily(site_id, visitor_id, day);
+CREATE INDEX idx_sess_site_verdict ON sessions(site_id, verdict, started_at);
+CREATE INDEX idx_vp_site_first     ON visitor_profiles(site_id, first_seen);

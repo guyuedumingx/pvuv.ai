@@ -20,6 +20,12 @@
  */
 
 import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, growth, trackingHealth, experiments, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep, type FunnelOptions } from './queries';
+import {
+  userPaths, pathNodeVisitors, frictionDiagnostics, retentionCohorts,
+  scrollAndClicks, sessionsFeed, sessionTimeline, revenueAnalytics,
+  listAnnotations, createAnnotation, updateAnnotation, deleteAnnotation,
+} from './deep-queries';
+import { handleRevenueWebhook } from '../../../shared/revenue-webhook';
 import { verifySession } from './auth';
 import { bearerFrom, hashToken, looksLikeApiToken } from '../../../shared/tokens';
 import { hmacSign } from '../../../shared/ids';
@@ -44,9 +50,50 @@ export default {
 } satisfies ExportedHandler<Env>;
 
 async function route(request: Request, env: Env): Promise<Response> {
-  if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
-
   const url = new URL(request.url);
+
+  // Payment webhook endpoint (signature-verified per site; no bearer API token required)
+  const wh = url.pathname.match(/^\/v1\/webhooks\/revenue\/([A-Za-z0-9]{4,16})$/);
+  if (wh) {
+    if (request.method === 'OPTIONS') {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'access-control-allow-origin': '*',
+          'access-control-allow-methods': 'POST, OPTIONS',
+          'access-control-allow-headers': 'content-type, stripe-signature, x-pvuv-signature, x-pvuv-secret, authorization',
+        },
+      });
+    }
+    if (request.method === 'POST') return handleRevenueWebhook(request, env.DB, wh[1]);
+    return json({ error: 'method not allowed' }, 405);
+  }
+
+  // Timeline annotations CRUD (authenticated via API token or owner session cookie)
+  const annMatch = url.pathname.match(/^\/v1\/sites\/([A-Za-z0-9]{4,16})\/annotations(?:\/(\d+))?$/);
+  if (annMatch) {
+    const [, siteId, annId] = annMatch;
+    await authorize(request, env, siteId);
+    if (request.method === 'GET' && !annId) {
+      return json(await listAnnotations(env.DB, siteId, url.searchParams.get('start'), url.searchParams.get('end')));
+    }
+    if (request.method === 'POST' && !annId) {
+      let body: Record<string, unknown>;
+      try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+      return json(await createAnnotation(env.DB, siteId, body), 201);
+    }
+    if ((request.method === 'PUT' || request.method === 'PATCH') && annId) {
+      let body: Record<string, unknown>;
+      try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+      return json(await updateAnnotation(env.DB, siteId, parseInt(annId, 10), body));
+    }
+    if (request.method === 'DELETE' && annId) {
+      return json(await deleteAnnotation(env.DB, siteId, parseInt(annId, 10)));
+    }
+    return json({ error: 'method not allowed' }, 405);
+  }
+
+  if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
 
   // cross-site ranking (§14) — not site-scoped; server-side token only. Placed
   // before the site-scoped matcher since it has no site id in the path.
@@ -104,11 +151,58 @@ async function route(request: Request, env: Env): Promise<Response> {
   const q = url.searchParams;
   const filters = parseFilters(q.get('filters'));
 
+  const compare = q.get('compare') === '1' || q.get('compare') === 'true';
   if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
-  if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters));
+  if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters, compare));
   if (resource === 'timeseries') {
-    return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters));
+    return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters, compare));
   }
+  if (resource === 'paths') {
+    return json(await userPaths(env.DB, siteId, period, {
+      direction: q.get('direction'),
+      mode: q.get('mode'),
+      anchor: q.get('anchor'),
+      depth: q.has('depth') ? parseInt(q.get('depth')!, 10) : undefined,
+      top: q.has('top') ? parseInt(q.get('top')!, 10) : undefined,
+    }, filters));
+  }
+  if (resource === 'paths_dropoff') {
+    return json(await pathNodeVisitors(env.DB, siteId, period, {
+      direction: q.get('direction'),
+      mode: q.get('mode'),
+      anchor: q.get('anchor'),
+      depth: q.has('depth') ? parseInt(q.get('depth')!, 10) : undefined,
+      node: q.get('node') ?? '',
+      col: parseInt(q.get('col') ?? '0', 10),
+      limit: parseInt(q.get('limit') ?? '50', 10),
+    }, filters));
+  }
+  if (resource === 'friction') return json(await frictionDiagnostics(env.DB, siteId, period, filters));
+  if (resource === 'retention') {
+    return json(await retentionCohorts(env.DB, siteId, period, {
+      granularity: q.get('granularity'),
+      channel: q.get('channel'),
+      entry_page: q.get('entry_page'),
+    }));
+  }
+  if (resource === 'engagement') {
+    return json(await scrollAndClicks(env.DB, siteId, period, {
+      path: q.get('path'),
+      limit: parseInt(q.get('limit') ?? '25', 10),
+    }, filters));
+  }
+  if (resource === 'sessions' && !subId) {
+    return json(await sessionsFeed(env.DB, siteId, period, {
+      preset: q.get('preset'),
+      intent: q.get('intent'),
+      path: q.get('path'),
+      limit: parseInt(q.get('limit') ?? '40', 10),
+    }, filters));
+  }
+  if (resource === 'sessions' && subId && subResource === 'timeline') {
+    return json(await sessionTimeline(env.DB, siteId, decodeURIComponent(subId), period));
+  }
+  if (resource === 'revenue') return json(await revenueAnalytics(env.DB, siteId, period));
   if (resource === 'breakdown') {
     return json(await breakdown(env.DB, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
   }

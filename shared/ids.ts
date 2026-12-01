@@ -125,17 +125,41 @@ function b64urlDecode(s: string) {
   return out;
 }
 
-const enc = new TextEncoder();
+let _enc: TextEncoder | undefined;
+function enc(): TextEncoder { return _enc ??= new TextEncoder(); }
 
 async function importHmacKey(secret: string, usages: ('sign' | 'verify')[]): Promise<CryptoKey> {
-  return crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, usages);
+  return crypto.subtle.importKey('raw', enc().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, usages);
 }
 
 /** HMAC-SHA256(secret, payload) → base64url signature. */
 export async function hmacSign(secret: string, payload: string): Promise<string> {
   const key = await importHmacKey(secret, ['sign']);
-  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payload));
+  const sig = await crypto.subtle.sign('HMAC', key, enc().encode(payload));
   return b64url(new Uint8Array(sig));
+}
+
+/** HMAC-SHA256(secret, payload) → lowercase hex signature (Stripe & generic webhooks). */
+export async function hmacHex(secret: string, payload: string): Promise<string> {
+  const key = await importHmacKey(secret, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, enc().encode(payload));
+  return Array.from(new Uint8Array(sig), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Timing-safe hex HMAC-SHA256 verification. */
+export async function hmacHexVerify(secret: string, payload: string, hexSig: string): Promise<boolean> {
+  if (!/^[0-9a-fA-F]{64}$/.test(hexSig)) return false;
+  const sig = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) sig[i] = parseInt(hexSig.slice(i * 2, i * 2 + 2), 16);
+  const key = await importHmacKey(secret, ['verify']);
+  return crypto.subtle.verify('HMAC', key, sig, enc().encode(payload));
+}
+
+/** Generate a per-site webhook signing secret (whsec_...). */
+export function generateWebhookSecret(): string {
+  const bytes = new Uint8Array(24);
+  crypto.getRandomValues(bytes);
+  return 'whsec_' + b64url(bytes);
 }
 
 /** Timing-safe verify via crypto.subtle.verify. */
@@ -147,7 +171,7 @@ export async function hmacVerify(secret: string, payload: string, signature: str
   } catch {
     return false;
   }
-  return crypto.subtle.verify('HMAC', key, sig, enc.encode(payload));
+  return crypto.subtle.verify('HMAC', key, sig, enc().encode(payload));
 }
 
 // ---------------------------------------------------------------------------
@@ -167,7 +191,7 @@ export interface VerdictState {
 }
 
 export async function signVerdictState(secret: string, state: VerdictState): Promise<string> {
-  const payload = b64url(enc.encode(JSON.stringify(state)));
+  const payload = b64url(enc().encode(JSON.stringify(state)));
   const sig = await hmacSign(secret, payload);
   return `${payload}.${sig}`;
 }
