@@ -24,14 +24,16 @@ function main(): void {
 
   const api = (ga('api') || 'https://in.pvuv.ai').replace(/\/+$/, '');
   const spa = ga('spa') === 'true', sensorsOff = ga('sensors') === 'off', formsOn = ga('forms') === 'true';
+  const coexist = ga('coexist') === 'true' || doc.querySelector('script[src*="pvuv.ai"]') || doc.querySelectorAll('script[data-site]').length > 1;
   const noFric = no('friction'), noErr = no('errors'), noClk = no('clicks'), noScr = no('scroll');
   const noOut = no('outbound'), noDl = no('downloads'), noSrch = no('search');
   const relTag = ga('release').trim().slice(0, 64) || undefined;
   const excludes = ga('exclude').split(',').map((g) => g.trim()).filter(Boolean)
     .map((g) => new RegExp('^' + g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$'));
 
-  const M = Math, now = () => Date.now(), rnd = M.round, keys = Object.keys, js = JSON.stringify;
+  const M = Math, O = Object, now = () => Date.now(), rnd = M.round, keys = O.keys, js = JSON.stringify;
   const vis = () => doc.visibilityState === 'visible';
+  const nav0 = () => performance.getEntriesByType?.('navigation')?.[0] as (PerformanceNavigationTiming & { responseStatus?: number }) | undefined;
   const P = { passive: true }, CP = { capture: true, passive: true }, OP = { once: true, passive: true };
   const on = (t: EventTarget, ev: string, fn: (e: Event) => void, o?: boolean | AddEventListenerOptions) => {
     try { t.addEventListener(ev, (e) => { try { fn(e); } catch {} }, o); } catch {}
@@ -40,25 +42,26 @@ function main(): void {
     fetch(api + path, { method: 'POST', headers: { 'content-type': 'text/plain' }, body, keepalive: true });
 
   // Zero-cookie storage (localStorage + in-memory fallback; one-time read-only legacy cookie migration)
-  const mem: Record<string, string> = {}, K = '_pv_';
+  const mem: Record<string, string> = {}, K = ga('prefix') || (coexist ? '_pvs_' : '_pv_');
   const sg = (k: string): string | null => {
+    k = K + k;
     try { const v = localStorage.getItem(k); if (v) return v; } catch {}
     if (mem[k]) return mem[k];
     try { const m = doc.cookie.match(new RegExp('(?:^|;\\s*)' + k + '=([^;]*)')); if (m) return decodeURIComponent(m[1]); } catch {}
     return null;
   };
-  const ss = (k: string, v: string) => { mem[k] = v; try { localStorage.setItem(k, v); } catch {} };
+  const ss = (k: string, v: string) => { k = K + k; mem[k] = v; try { localStorage.setItem(k, v); } catch {} };
   const uuid = () => crypto?.randomUUID?.() || (now().toString(36) + '-' + M.random().toString(36).slice(2));
 
-  const vid = sg(K + 'id') || uuid();
-  ss(K + 'id', vid);
+  const vid = sg('id') || uuid();
+  ss('id', vid);
 
   const qp = () => new URLSearchParams(loc.search);
-  const utms = () => { const q = qp(); return ['source', 'medium', 'campaign'].map((k) => q.get('utm_' + k) || ''); };
+  const utms = () => { const q = qp(); return 'source,medium,campaign'.split(',').map((k) => q.get('utm_' + k) || ''); };
   let sessSent = 0;
   function session(): string {
     const t = now(), d = new Date(), day = `${d.getFullYear()}-${d.getMonth() + 1}-${d.getDate()}`;
-    const utm = utms().join('|'), raw = sg(K + 'sid');
+    const utm = utms().join('|'), raw = sg('sid');
     let sid = '', sUtm = '';
     if (raw) {
       const p = raw.split('.'); sUtm = p.slice(3).join('.');
@@ -66,16 +69,16 @@ function main(): void {
     }
     if (!sid) { sid = uuid(); sUtm = utm; sessSent = 0; }
     else if (utm !== '||') sUtm = utm;
-    ss(K + 'sid', `${sid}.${t}.${day}.${sUtm}`);
+    ss('sid', `${sid}.${t}.${day}.${sUtm}`);
     return sid;
   }
 
   let ft: IncomingEvent['ft'];
-  try { ft = JSON.parse(sg(K + 'ft') || ''); } catch {}
+  try { ft = JSON.parse(sg('ft') || ''); } catch {}
   if (!ft) {
     const [s, m, c] = utms();
     ft = { s: s || undefined, m: m || undefined, c: c || undefined, r: doc.referrer || undefined };
-    ss(K + 'ft', js(ft));
+    ss('ft', js(ft));
   }
 
   // Authenticity signals (§4.4 / §4.6)
@@ -106,7 +109,7 @@ function main(): void {
       for (let i = 0; i < px.length; i += 4) if (px[i + 3] >= 16) { ink = true; cols[(px[i] >> 5) + '|' + (px[i + 1] >> 5) + '|' + (px[i + 2] >> 5)] = 1; }
       if (ink && keys(cols).length <= 2) tl++;
       const mw = (f: string) => { g.font = '16px ' + f; return g.measureText('mmMMwwWW00ooOOiill').width; }, b0 = mw('monospace');
-      if (!['Arial', 'Times New Roman', 'Courier New', 'Georgia', 'Verdana'].some((f) => M.abs(mw(`"${f}",monospace`) - b0) > 0.5)) tl++;
+      if (!'Arial,Times New Roman,Courier New,Georgia,Verdana'.split(',').some((f) => M.abs(mw(`"${f}",monospace`) - b0) > 0.5)) tl++;
       if (tl) x.x13 = tl;
     }
   } catch {}
@@ -133,7 +136,7 @@ function main(): void {
     po('layout-shift', (es) => { for (const e of es as (PerformanceEntry & { value: number; hadRecentInput: boolean })[]) if (!e.hadRecentInput) { wCls += e.value; wClsS = true; } });
     po('paint', (es) => { for (const e of es) if (e.name === 'first-contentful-paint') wFcp = e.startTime; });
     po('event', (es) => { for (const e of es) if (e.duration > wInp) wInp = e.duration; }, { durationThreshold: 40 });
-    const n0 = performance.getEntriesByType?.('navigation')?.[0] as PerformanceNavigationTiming | undefined;
+    const n0 = nav0();
     if (n0 && n0.responseStart > 0) wTtfb = n0.responseStart;
   } catch {}
 
@@ -180,7 +183,7 @@ function main(): void {
   function clickDesc(el: Element | null): string | null {
     if (!el) return null;
     const tg = el.tagName;
-    if (tg === 'TEXTAREA' || tg === 'SELECT' || (tg === 'INPUT' && !/^(submit|button)$/i.test(at(el, 'type')))
+    if ((FORM_RE.test(tg) && (tg !== 'INPUT' || !/^(submit|button)$/i.test(at(el, 'type'))))
       || (el as HTMLElement).isContentEditable || el.closest?.('[contenteditable],[data-pvuv-ignore]')) return null;
     const zEl = el.closest?.('[data-pvuv-zone]'), z = zEl ? at(zEl, 'data-pvuv-zone').trim() : '';
     if (z) return ('@' + z).slice(0, 48);
@@ -379,7 +382,7 @@ function main(): void {
   }
 
   // Lifecycle
-  let uid = sg(K + 'uid') || '', pageRef = doc.referrer, curUrl = loc.href, curSid = '', tracking = false;
+  let uid = sg('uid') || '', pageRef = doc.referrer, curUrl = loc.href, curSid = '', tracking = false;
   function baseEv(e: string): IncomingEvent {
     const ev: IncomingEvent = { s: siteId, e, u: curUrl, r: pageRef || undefined, vid, uid: uid || undefined, sid: curSid || session(), sw: scr.width, sh: scr.height, lang: nav.language, hi: interacted ? 1 : 0, hp: pointed ? 1 : 0, x, ft, ts: now() };
     if (relTag) ev.rel = relTag;
@@ -389,8 +392,8 @@ function main(): void {
     try {
       const v = +ga('status') || (win as unknown as { __pvuv_status?: number }).__pvuv_status || +(doc.querySelector('meta[name="pvuv:status"],meta[name="http-status"]')?.getAttribute('content') || 0);
       if (v >= 100 && v <= 599) return rnd(v);
-      const n0 = performance.getEntriesByType?.('navigation')?.[0] as { responseStatus?: number } | undefined;
-      if (n0?.responseStatus && n0.responseStatus >= 400 && n0.responseStatus <= 599) return n0.responseStatus;
+      const st = nav0()?.responseStatus;
+      if (st && st >= 400 && st <= 599) return st;
     } catch {}
     return undefined;
   }
@@ -410,7 +413,7 @@ function main(): void {
     if (st) pv.st = st;
     pushNow(pv, false);
     if (!noSrch && loc.search) {
-      const q0 = qp(), sk = ['q', 's', 'search', 'query', 'keyword'].find((k) => q0.get(k));
+      const q0 = qp(), sk = 'q,s,search,query,keyword'.split(',').find((k) => q0.get(k));
       const term = sk ? cleanTxt(q0.get(sk)!).slice(0, 80) : '';
       if (term) send('$site_search', { q: term, k: sk });
     }
@@ -446,8 +449,8 @@ function main(): void {
     const inject = () => { if (inj || blk) return; inj = true; const s = doc.createElement('script'); s.async = true; s.crossOrigin = 'anonymous'; s.src = 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=' + encodeURIComponent(adClient); doc.head.appendChild(s); };
     type VR = { v: string; shadow?: number; m?: string; state?: string };
     const callV = (st: string | null): Promise<VR> => post('/v', js({ s: siteId, vid, sid: curSid || session(), x, sw: scr.width, sh: scr.height, lang: nav.language, r: pageRef || undefined, i: interacted ? 1 : 0, state: st || undefined })).then((r) => r.json() as Promise<VR>);
-    const save = (r: VR) => { if (r.state) ss(K + 'v', r.state); };
-    const vc = sg(K + 'v');
+    const save = (r: VR) => { if (r.state) ss('v', r.state); };
+    const vc = sg('v');
     let pr: { v: string; ts: number } | null = null;
     try { if (vc) pr = JSON.parse(atob(vc.split('.')[0].replace(/-/g, '+').replace(/_/g, '/'))); } catch {}
     const ALL_INT = [...INT_EVS, 'scroll'] as const;
@@ -479,7 +482,7 @@ function main(): void {
     if (!Number.isFinite(amt) || amt <= 0) return;
     const cur = typeof o.currency === 'string' && o.currency.trim() ? o.currency.trim().toUpperCase().slice(0, 6) : 'USD';
     const oid = String(o.orderId ?? o.order_id ?? '').trim().slice(0, 128);
-    if (oid) { const sk = K + 'o:' + oid; if (seenOrd[oid] || sg(sk)) return; seenOrd[oid] = 1; ss(sk, '1'); }
+    if (oid) { const sk = 'o:' + oid; if (seenOrd[oid] || sg(sk)) return; seenOrd[oid] = 1; ss(sk, '1'); }
     const p: Record<string, unknown> = { revenue: amt, amount: amt, currency: cur };
     if (oid) p.order_id = oid;
     if (typeof o.product === 'string' && o.product.trim()) p.product = o.product.trim().slice(0, 120);
@@ -494,16 +497,37 @@ function main(): void {
   function apiCall(cmd?: string, a?: unknown, b?: unknown, c?: unknown): void {
     try {
       if (cmd === 'event') track(a as string, b as Record<string, unknown>);
-      else if (cmd === 'identify' && a != null && a !== '') { uid = String(a).slice(0, 128); ss(K + 'uid', uid); send('identify', isObj(b) ? b : undefined); }
+      else if (cmd === 'identify' && a != null && a !== '') { uid = String(a).slice(0, 128); ss('uid', uid); send('identify', isObj(b) ? b : undefined); }
       else if (cmd === 'experiment' || cmd === 'exposure') expose(a, b, c as Record<string, unknown>);
       else if (cmd === 'revenue') trackRev(a, b);
       else if (cmd === '404') track404(a);
     } catch {}
   }
 
-  const wg = win as unknown as { pvuv?: { q?: unknown[][] } }, pq = wg.pvuv?.q;
-  wg.pvuv = apiCall as unknown as { q?: unknown[][] };
-  if (Array.isArray(pq)) for (const args of pq) apiCall(...(args as [string, unknown, unknown, unknown]));
+  // Load-order-independent window.pvuv fan-out (Case A: existing setter, Case B: coexist fan-out, Case C: solo)
+  type PvFn = ((...a: unknown[]) => void) & { q?: unknown[][] };
+  const pv = (win as unknown as { pvuv?: PvFn }).pvuv;
+  const isF = (v: unknown): v is PvFn => typeof v === 'function';
+  const hasQ = Array.isArray(pv?.q), early: unknown[][] = hasQ ? pv!.q!.slice() : [];
+  if (!coexist || isF(O.getOwnPropertyDescriptor(win, 'pvuv')?.set)) {
+    (win as unknown as { pvuv?: PvFn }).pvuv = apiCall as PvFn;
+  } else {
+    const hs: PvFn[] = isF(pv) && !hasQ && !/\.q\s*=/.test('' + pv) ? [pv, apiCall as PvFn] : [apiCall as PvFn];
+    const fan = ((...a: unknown[]) => {
+      for (const h of hs) try { h(...a); } catch {}
+      if (hs.length < 2 && early.length < 50) early.push(a);
+    }) as PvFn;
+    const dp = O.defineProperty;
+    try {
+      if (hs.length < 2) dp(fan, 'q', { get: () => early.slice() });
+      dp(win, 'pvuv', {
+        configurable: true,
+        get: () => fan,
+        set(fn: unknown) { if (isF(fn) && fn !== fan && !hs.includes(fn)) { hs.push(fn); early.length = 0; } },
+      });
+    } catch {}
+  }
+  for (const args of early) apiCall(...(args as [string, unknown, unknown, unknown]));
 
   const start = () => { try { pageview(); if (agMode !== 'off' && adClient) adguard(); } catch {} };
   if (doc.readyState === 'loading') on(doc, 'DOMContentLoaded', start, { once: true });
