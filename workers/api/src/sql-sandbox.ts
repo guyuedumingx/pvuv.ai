@@ -42,6 +42,7 @@ const FORBIDDEN_KEYWORDS = new Set([
 const FORBIDDEN_TABLES = new Set([
   'sqlite_master', 'sqlite_schema', 'sqlite_temp_master', 'sqlite_temp_schema', 'sqlite_sequence',
   'api_tokens', 'agent_api_keys', 'agent_audit_log', 'agent_handoff_webhooks',
+  'site_s2s_keys', 'gsc_connections',
   'alert_rules', 'alert_deliveries', 'users', 'instance_settings', 'sites',
   'sessions_auth', 'd1_migrations',
 ]);
@@ -65,6 +66,9 @@ const ALLOWED_REAL_TABLES = new Set([
   'optimization_items',
   'ai_reports',
   'cluster_flags',
+  'gsc_daily_metrics',
+  'saved_segments',
+  'backup_snapshots',
 ]);
 
 /** Friendly aliases mapped to canonical real tables (or virtual `events`). */
@@ -86,7 +90,7 @@ const CANONICAL_EVENT_COLUMNS = [
   'bot_score', 'verdict', 'bot_flags', 'bot_category',
   'lcp_ms', 'cls', 'inp_ms', 'fcp_ms', 'ttfb_ms',
   'err_count', 'rage_count', 'dead_count', 'quick_back_count',
-  'http_status', 'release', 'experiment', 'variant',
+  'http_status', 'release', 'experiment', 'variant', 'source_channel',
   'ts', 'created_at',
 ].join(', ');
 

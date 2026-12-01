@@ -28,7 +28,7 @@ const asJson = argv.includes('--json');
 const positional = argv.filter((a, i) =>
   !a.startsWith('--') && !(i > 0 && argv[i - 1].startsWith('--') && flagTakesValue(argv[i - 1])));
 
-const USAGE = `pvuv — full Phase 1–5 CLI for self-hosted pvuv.ai
+const USAGE = `pvuv — full Phase 1–6 CLI for self-hosted pvuv.ai
 
 Discovery & Portfolio:
   pvuv sites
@@ -73,6 +73,14 @@ Agent Collaboration & Automation:
   pvuv alert-rules
   pvuv alert-upsert  --rule-type <type> --webhook-url <url> [--site *] [--name "..."] [--format orca|generic|slack|feishu|telegram] [--threshold '{}'] [--cooldown 180]
   pvuv alert-test    <rule_id>
+
+Pro Analytics (Phase 6):
+  pvuv seo             <site_id> [--period 30d] [--search "..."] [--limit 50]
+  pvuv segments        <site_id>
+  pvuv segment-create  <site_id> --name "..." --filters '[{"dim":"country","value":"US"}]' [--color #2563eb]
+  pvuv segment-compare <site_id> --a <segId|preset> --b <segId|preset> [--period 30d] [--metric uv]
+  pvuv auto-events     <site_id> [--period 30d] [--limit 25]
+  pvuv forms           <site_id> [--period 30d]
 
   --json    print raw JSON
 
@@ -346,6 +354,31 @@ async function main() {
       if (!ruleId) { console.error('error: rule_id required: pvuv alert-test <rule_id>'); process.exit(2); }
       return out(await api(`/v1/alert-rules/${encodeURIComponent(ruleId)}/test`, {}, { method: 'POST', body: {} }));
     }
+    case 'seo':
+      return out(await api(`/v1/sites/${needSite()}/gsc`, { period: flag('period', '30d'), q: flag('search'), limit: flag('limit', 50) }), (d) =>
+        `${pairs(d.summary || {})}\n\nStriking-Distance Opportunities (Pos 4–15)\n${table(d.opportunities || [], ['query', 'landing_page', 'position', 'impressions', 'clicks', 'real_visitors', 'conversions', 'rpv', 'opportunity_score'])}`);
+    case 'segments':
+      return out(await api(`/v1/sites/${needSite()}/segments`), (d) =>
+        `Saved Segments\n${table(d.segments || [], ['id', 'name', 'color'])}\n\nStarter Presets\n${table(d.presets || [], ['id', 'name', 'color'])}`);
+    case 'segment-create': {
+      const name = flag('name');
+      const rawFilters = flag('filters');
+      if (!name || !rawFilters) { console.error('error: --name and --filters JSON required'); process.exit(2); }
+      return out(await api(`/v1/sites/${needSite()}/segments`, {}, {
+        method: 'POST',
+        body: { name, description: flag('desc', ''), color: flag('color', '#2563eb'), filters: JSON.parse(rawFilters) },
+      }));
+    }
+    case 'segment-compare':
+      return out(await api(`/v1/sites/${needSite()}/segments/compare`, {
+        period: flag('period', '30d'), a: flag('a', 'all'), b: flag('b', 'preset_mobile'), metric: flag('metric', 'uv'),
+      }));
+    case 'auto-events':
+      return out(await api(`/v1/sites/${needSite()}/auto_events`, { period: flag('period', '30d'), limit: flag('limit', 25) }), (d) =>
+        `${pairs(d.summary || {})}\n\nOutbound Links\n${table(d.outbound || [])}\n\nDownloads\n${table(d.downloads || [])}\n\nSite Search\n${table(d.site_search || [])}`);
+    case 'forms':
+      return out(await api(`/v1/sites/${needSite()}/forms`, { period: flag('period', '30d') }), (d) =>
+        `${pairs(d.summary || {})}\n\nForms\n${table(d.forms || [], ['form', 'path', 'starts', 'submits', 'abandons', 'completion_rate', 'top_dropoff_field'])}`);
     default:
       console.error(`unknown command: ${cmd}\n\n${USAGE}`);
       process.exit(2);

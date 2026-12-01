@@ -294,7 +294,7 @@ function revenueInsert(db: D1Database, row: EventRow): D1PreparedStatement | nul
       COALESCE((SELECT channel FROM sessions WHERE site_id = ?1 AND session_id = ?4), ?11),
       COALESCE((SELECT campaign FROM sessions WHERE site_id = ?1 AND session_id = ?4), ?12),
       COALESCE((SELECT entry_page FROM sessions WHERE site_id = ?1 AND session_id = ?4), ?13),
-      'sdk', NULL, ?14, ?15
+      ?16, NULL, ?14, ?15
     )
   `).bind(
     row.site_id,
@@ -312,5 +312,6 @@ function revenueInsert(db: D1Database, row: EventRow): D1PreparedStatement | nul
     row.path,
     row.ts,
     row.created_at,
+    row.source_channel === 's2s' ? 's2s' : 'sdk',
   );
 }

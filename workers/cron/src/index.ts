@@ -26,6 +26,7 @@ import { runRetentionPurge } from './retention';
 import { runAnomalyDetection } from './anomaly';
 import { runEdgePull } from './edge';
 import { runOptimizationVerifications, evaluateAlertRules } from '../../api/src/agent-collab';
+import { runDailyGscSync, runDailyR2Backups } from './pro-jobs';
 
 // NOT exported: a Workers entry module treats every named export as a handler
 // or binding, so exporting a plain string here makes the whole worker fail to
@@ -37,6 +38,10 @@ const CRON_DAILY = '30 3 * * *';
 export interface Env {
   DB: D1Database;
   BLOCKLIST: KVNamespace;
+  /** Optional: decrypts per-site GSC credentials during daily search analytics sync. */
+  HMAC_KEY?: string;
+  /** Optional: when bound, daily cron writes gzipped NDJSON snapshots to R2. */
+  BACKUP_BUCKET?: R2Bucket;
 }
 
 export default {
@@ -80,6 +85,15 @@ export default {
         // guarded, because it is the only job that depends on a third-party API
         // — it must never be able to hold up or break the ones above.
         try { await runEdgePull(env); } catch (err) { console.error('edge pull failed', err); }
+        // Phase 6: daily GSC Search Analytics sync & optional R2 NDJSON backup
+        try {
+          const g = await runDailyGscSync(env);
+          if (g.sites_checked > 0) console.log(`cron: gsc synced ${g.synced_sites}/${g.sites_checked} site(s), rows=${g.total_rows}`);
+        } catch (err) { console.error('daily gsc sync failed', err); }
+        try {
+          const b = await runDailyR2Backups(env);
+          if (b.r2_configured) console.log(`cron: r2 backup day=${b.day} sites=${b.sites_backed_up} errors=${b.errors}`);
+        } catch (err) { console.error('daily r2 backup failed', err); }
         break;
       default:
         console.error(

@@ -32,6 +32,11 @@ import { looksLikeAgentKey } from '../../../shared/agent-keys';
 import { verifySession, SESSION_COOKIE, authenticateRequest, authorizeSiteCaller, recordAgentAudit } from '../../api/src/auth';
 import { handleMcpHttp } from '../../api/src/mcp-http';
 import { handleAgentRoutes } from '../../api/src/agent-routes';
+import { handleProRoutes } from '../../api/src/pro-routes';
+import {
+  normalizePublicConfig, maskPublicOverview, maskPublicBreakdown, maskPublicTimeseries,
+  type PublicShareConfig,
+} from '../../../shared/pro-config';
 import { generateSiteId, generateWebhookSecret, hmacSign, serializeCookie } from '../../../shared/ids';
 import { runDiagnostics, probeEvent } from './diagnostics';
 import {
@@ -69,6 +74,8 @@ export interface Env {
   GITHUB_CLIENT_ID?: string;
   /** locale served at `/`; requests to /<DEFAULT_LANG> 301 there (default 'en') */
   DEFAULT_LANG?: string;
+  /** Optional R2 bucket for automated daily NDJSON backups */
+  BACKUP_BUCKET?: R2Bucket;
 }
 
 const SESSION_TTL_MS = 7 * 86400e3;
@@ -85,6 +92,16 @@ const SDK_SWR = 86400;    // then background-refresh for up to a day
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    // Transparent S2S proxy: allow posting /v1/s2s/event(s) directly to console origin
+    if (url.pathname === '/v1/s2s/event' || url.pathname === '/v1/s2s/events') {
+      const ingestHost = env.INGEST_HOST || url.hostname.replace(/^(www|console|analytics)\./, 'in.');
+      if (ingestHost && ingestHost !== url.hostname) {
+        const upstream = new URL(request.url);
+        upstream.hostname = ingestHost;
+        return fetch(new Request(upstream.toString(), request));
+      }
+      return json({ error: 'INGEST_HOST not configured for S2S forwarding' }, 502);
+    }
     // Remote Streamable-HTTP MCP server mounted directly at /mcp
     if (url.pathname === '/mcp' || url.pathname === '/mcp/') {
       const rawTok = bearerFrom(request);
@@ -293,29 +310,53 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   // Read-only PUBLIC dashboard endpoints (no session): the owner enables
   // sharing per site, which mints sites.public_token; the share link carries
   // it. Aggregates only — no visitor-level resources are reachable here, and
-  // the whole thing 404s (never 403) so links don't confirm a site exists.
+  // granular privacy toggles (public_config) are enforced server-side.
   const pub = path.match(/^\/api\/public\/([A-Za-z0-9]{4,16})\/([A-Za-z0-9_-]{12,64})\/([a-z_]+)$/);
   if (pub && request.method === 'GET') {
     const [, siteId, tok, resource] = pub;
-    const site = await env.DB.prepare('SELECT name, timezone, status, public_token FROM sites WHERE site_id = ?')
-      .bind(siteId).first<{ name: string; timezone: string; status: string; public_token: string | null }>();
+    const site = await env.DB.prepare('SELECT name, allowed_domains, timezone, status, public_token, public_config FROM sites WHERE site_id = ?')
+      .bind(siteId).first<{ name: string; allowed_domains: string | null; timezone: string; status: string; public_token: string | null; public_config: string | null }>();
     // timing-safe-ish token compare, same trick as the api worker
     const match = site?.public_token
       ? (await hmacSign(env.HMAC_KEY, tok)) === (await hmacSign(env.HMAC_KEY, site.public_token)) : false;
     if (!site || site.status !== 'active' || !match) throw new ApiError(404, 'not found');
+    const cfg = normalizePublicConfig(site.public_config);
     const period = parsePeriod(url.searchParams.get('period'), site.timezone || 'UTC');
     const q = url.searchParams;
     let resp: Response | null = null;
-    if (resource === 'meta') resp = json({ name: site.name, timezone: site.timezone });
-    else if (resource === 'overview') resp = json(await overview(env.DB, siteId, period));
-    else if (resource === 'timeseries') resp = json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day'));
-    else if (resource === 'quality') resp = json(await quality(env.DB, siteId, period));
-    else if (resource === 'vitals') resp = json(await vitals(env.DB, siteId, period));
-    else if (resource === 'breakdown') {
+    if (resource === 'meta') {
+      let grade: { letter: string; score: number } | null = null;
+      if (cfg.show_grade) {
+        try {
+          const br = await siteBriefing(env.DB, { site_id: siteId, name: site.name, allowed_domains: site.allowed_domains }, period);
+          grade = { letter: br.business_grade, score: br.grade_score };
+        } catch { grade = null; }
+      }
+      resp = json({ name: site.name, timezone: site.timezone, config: cfg, grade });
+    } else if (resource === 'realtime') {
+      const rt = await realtime(env.DB, siteId, Date.now());
+      resp = json({ online_5m: rt.online_5m ?? rt.online ?? 0, online: rt.online ?? 0 });
+    } else if (resource === 'overview') {
+      const ov = await overview(env.DB, siteId, period, [], true);
+      resp = json(maskPublicOverview(ov as unknown as Record<string, unknown>, cfg));
+    } else if (resource === 'timeseries') {
+      const ts = await timeseries(env.DB, siteId, q.get('metric') ?? 'uv', period, q.get('interval') ?? 'day');
+      resp = json(maskPublicTimeseries(ts as unknown as { points?: Array<Record<string, unknown>> }, cfg));
+    } else if (resource === 'quality') {
+      if (cfg.hide_bots) resp = json({ hidden: true });
+      else resp = json(await quality(env.DB, siteId, period));
+    } else if (resource === 'vitals') {
+      if (!cfg.show_vitals) resp = json({ hidden: true, samples: 0 });
+      else resp = json(await vitals(env.DB, siteId, period));
+    } else if (resource === 'growth') {
+      if (!cfg.show_growth) resp = json({ hidden: true, series: [] });
+      else resp = json(await growth(env.DB, siteId, period, { range: q.get('range') ?? '90d', metric: 'uv', mode: 'daily' }));
+    } else if (resource === 'breakdown') {
       const dim = q.get('dim') ?? 'page';
       // aggregate dimensions only — nothing session/visitor-granular
       if (!['page', 'source', 'channel', 'country', 'device'].includes(dim)) throw new ApiError(400, 'dim not public');
-      resp = json(await breakdown(env.DB, siteId, dim, period, parseInt(q.get('limit') ?? '20', 10)));
+      const bd = await breakdown(env.DB, siteId, dim, period, parseInt(q.get('limit') ?? '20', 10));
+      resp = json(maskPublicBreakdown(bd as unknown as { rows?: Array<Record<string, unknown>> }, cfg));
     }
     if (!resp) throw new ApiError(404, 'not found');
     // modest shared cache: public pages may be embedded/linked widely
@@ -326,6 +367,10 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   // Phase 5 Agent Collaboration routes (accepts console session OR scoped pvuv_ak_... keys!)
   const agentResp = await handleAgentRoutes(request, env, '/api', url);
   if (agentResp) return agentResp;
+
+  // Phase 6 Pro Analytics routes (GSC, Saved Segments, S2S Keys, Auto-Events, Forms, Proxy Check, Export, Backups)
+  const proResp = await handleProRoutes(request, env, '/api', url);
+  if (proResp) return proResp;
 
   // Timeline annotations API: accepts console session cookie, scoped agent key
   // (`pvuv_ak_...`), or legacy personal API token (`pvuv_...`).
@@ -706,7 +751,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     if (request.method === 'GET') {
       const [rows, trashCount] = await Promise.all([
         env.DB.prepare(
-          "SELECT site_id, name, allowed_domains, adguard_mode, adclient, timezone, created_at, status, shadow_until, public_token, EXISTS(SELECT 1 FROM visitor_profiles vp WHERE vp.site_id = sites.site_id) AS has_data FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest' ORDER BY created_at DESC",
+          "SELECT site_id, name, allowed_domains, adguard_mode, adclient, timezone, created_at, status, shadow_until, public_token, public_config, EXISTS(SELECT 1 FROM visitor_profiles vp WHERE vp.site_id = sites.site_id) AS has_data FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest' ORDER BY created_at DESC",
         ).bind(user).all(),
         env.DB.prepare(
           "SELECT COUNT(*) AS n FROM sites WHERE owner_id = ? AND (deleted_at IS NOT NULL OR status = 'deleted') AND name != '__pvuv_selftest'",
@@ -756,6 +801,11 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
         env.DB.prepare('DELETE FROM annotations WHERE site_id = ?').bind(siteId),
         env.DB.prepare('DELETE FROM revenue_events WHERE site_id = ?').bind(siteId),
         env.DB.prepare('DELETE FROM visitor_daily WHERE site_id = ?').bind(siteId),
+        env.DB.prepare('DELETE FROM gsc_connections WHERE site_id = ?').bind(siteId),
+        env.DB.prepare('DELETE FROM gsc_daily_metrics WHERE site_id = ?').bind(siteId),
+        env.DB.prepare('DELETE FROM saved_segments WHERE site_id = ?').bind(siteId),
+        env.DB.prepare('DELETE FROM site_s2s_keys WHERE site_id = ?').bind(siteId),
+        env.DB.prepare('DELETE FROM backup_snapshots WHERE site_id = ?').bind(siteId),
         env.DB.prepare('DELETE FROM sites WHERE site_id = ? AND owner_id = ?').bind(siteId, user),
       ]);
       await env.SITE_CONFIG.delete(`site:${siteId}`);
@@ -793,25 +843,36 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     }
   }
 
-  // public-dashboard sharing: enable mints a fresh random token (also rotates
-  // an existing one), disable clears it — old links die immediately either way.
+  // public-dashboard sharing: enable mints a fresh random token (rotate forces
+  // a new one), disable clears it, and `config` saves granular privacy toggles
+  // (hide_revenue, hide_bots, show_grade, show_growth, show_vitals).
   const shareMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/share$/);
   if (shareMatch && request.method === 'POST') {
     const siteId = shareMatch[1];
-    const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+    const site = await env.DB.prepare('SELECT owner_id, public_token, public_config FROM sites WHERE site_id = ?')
+      .bind(siteId).first<{ owner_id: string; public_token: string | null; public_config: string | null }>();
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
-    let body: { enable?: boolean };
+    let body: { enable?: boolean; rotate?: boolean; config?: Partial<PublicShareConfig> };
     try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
-    if (body.enable) {
+    const mergedCfg = normalizePublicConfig({
+      ...normalizePublicConfig(site.public_config),
+      ...(body.config && typeof body.config === 'object' ? body.config : {}),
+    });
+    if (body.enable === false) {
+      await env.DB.prepare('UPDATE sites SET public_token = NULL, public_config = ? WHERE site_id = ?')
+        .bind(JSON.stringify(mergedCfg), siteId).run();
+      return json({ enabled: false, config: mergedCfg });
+    }
+    let token = site.public_token;
+    if (!token || body.rotate || (body.enable === true && !body.config)) {
       const bytes = crypto.getRandomValues(new Uint8Array(18));
       let raw = '';
       for (const b of bytes) raw += String.fromCharCode(b);
-      const token = btoa(raw).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-      await env.DB.prepare('UPDATE sites SET public_token = ? WHERE site_id = ?').bind(token, siteId).run();
-      return json({ enabled: true, token, url: `${url.origin}/public.html?site=${siteId}&k=${token}` });
+      token = btoa(raw).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
     }
-    await env.DB.prepare('UPDATE sites SET public_token = NULL WHERE site_id = ?').bind(siteId).run();
-    return json({ enabled: false });
+    await env.DB.prepare('UPDATE sites SET public_token = ?, public_config = ? WHERE site_id = ?')
+      .bind(token, JSON.stringify(mergedCfg), siteId).run();
+    return json({ enabled: true, token, config: mergedCfg, url: `${url.origin}/public.html?site=${siteId}&k=${token}` });
   }
 
   // end shadow mode early → start enforcing ads immediately (§7)

@@ -23,8 +23,9 @@ function main(): void {
   if (!siteId) return;
 
   const api = (ga('api') || 'https://in.pvuv.ai').replace(/\/+$/, '');
-  const spa = ga('spa') === 'true', sensorsOff = ga('sensors') === 'off';
+  const spa = ga('spa') === 'true', sensorsOff = ga('sensors') === 'off', formsOn = ga('forms') === 'true';
   const noFric = no('friction'), noErr = no('errors'), noClk = no('clicks'), noScr = no('scroll');
+  const noOut = no('outbound'), noDl = no('downloads'), noSrch = no('search');
   const relTag = ga('release').trim().slice(0, 64) || undefined;
   const excludes = ga('exclude').split(',').map((g) => g.trim()).filter(Boolean)
     .map((g) => new RegExp('^' + g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*') + '$'));
@@ -47,7 +48,7 @@ function main(): void {
     return null;
   };
   const ss = (k: string, v: string) => { mem[k] = v; try { localStorage.setItem(k, v); } catch {} };
-  const uuid = () => crypto?.randomUUID?.() || (now().toString(36) + '-' + Math.random().toString(36).slice(2));
+  const uuid = () => crypto?.randomUUID?.() || (now().toString(36) + '-' + M.random().toString(36).slice(2));
 
   const vid = sg(K + 'id') || uuid();
   ss(K + 'id', vid);
@@ -105,7 +106,7 @@ function main(): void {
       for (let i = 0; i < px.length; i += 4) if (px[i + 3] >= 16) { ink = true; cols[(px[i] >> 5) + '|' + (px[i + 1] >> 5) + '|' + (px[i + 2] >> 5)] = 1; }
       if (ink && keys(cols).length <= 2) tl++;
       const mw = (f: string) => { g.font = '16px ' + f; return g.measureText('mmMMwwWW00ooOOiill').width; }, b0 = mw('monospace');
-      if (!['Arial', 'Times New Roman', 'Courier New', 'Georgia', 'Verdana'].some((f) => Math.abs(mw(`"${f}",monospace`) - b0) > 0.5)) tl++;
+      if (!['Arial', 'Times New Roman', 'Courier New', 'Georgia', 'Verdana'].some((f) => M.abs(mw(`"${f}",monospace`) - b0) > 0.5)) tl++;
       if (tl) x.x13 = tl;
     }
   } catch {}
@@ -148,28 +149,33 @@ function main(): void {
       if (dt > 5000) pmPa = null;
       else if (dt > 150) { pmPs++; pmPa = null; }
       else {
-        const dx = px - pmLx, dy = py - pmLy, dist = Math.hypot(dx, dy);
+        const dx = px - pmLx, dy = py - pmLy, dist = M.hypot(dx, dy);
         if (dist > 0) {
           const v = dist / dt; pmN++; const d1 = v - pmVm; pmVm += d1 / pmN; pmV2 += d1 * (v - pmVm);
-          const ang = Math.atan2(dy, dx);
-          if (pmPa !== null) { let da = Math.abs(ang - pmPa); if (da > Math.PI) da = 2 * Math.PI - da; pmTs += da; pmTn++; }
+          const ang = M.atan2(dy, dx);
+          if (pmPa !== null) { let da = M.abs(ang - pmPa); if (da > M.PI) da = 2 * M.PI - da; pmTs += da; pmTn++; }
           pmPa = ang;
         }
       }
     }
     pmLx = px; pmLy = py; pmLt = t;
   }, CP);
-  const pmCv = () => (pmN > 1 && pmVm > 0 ? Math.sqrt(pmV2 / pmN) / pmVm : 0);
+  const pmCv = () => (pmN > 1 && pmVm > 0 ? M.sqrt(pmV2 / pmN) / pmVm : 0);
   const pmTurn = () => (pmTn > 0 ? pmTs / pmTn : 0);
 
   // Friction, Click Map & JS Errors
   let ckMap: Record<string, [number, number, number]> = {};
   let ckTotal = 0, rageD = 0, ragePv = 0, deadD = 0, deadChk = 0, qbD = 0, errD = 0, errPv = 0;
-  let errMsgs: Record<string, number> = {};
-  const errSeen: Record<string, 1> = {};
+  let errMsgs: Record<string, number> = {}, errSeen: Record<string, 1> = {};
   let navigating = false;
 
   const FORM_RE = /^(INPUT|TEXTAREA|SELECT)$/i;
+  const DL_RE = /\/([^/]+\.(zip|pdf|png|jpe?g|webp|svg|mp[34]|csv|xlsx|docx|dmg|exe|apk|json))$/i;
+  const rootDom = (h: string) => {
+    const p = h.toLowerCase().split('.');
+    return p.slice(-(p.length > 2 && p[p.length - 1].length < 3 && p[p.length - 2].length < 4 ? 3 : 2)).join('.');
+  };
+  const myRoot = rootDom(loc.hostname);
   const cleanTxt = (s: string) => s.replace(/\S+@\S+|(?:\d[\s-]?){6,}/g, '').replace(/\s+/g, ' ').trim();
   function clickDesc(el: Element | null): string | null {
     if (!el) return null;
@@ -238,7 +244,11 @@ function main(): void {
     const a = tg?.closest?.('a[href]') as HTMLAnchorElement | null;
     if (a?.href) try {
       const u = new URL(a.href, loc.href);
-      if (/^https?:$/.test(u.protocol) && u.hostname !== loc.hostname) { const oe = baseEv('outbound_click'); oe.p = { href: u.href.slice(0, 512) }; pushNow(oe, true); }
+      if (/^https?:$/.test(u.protocol)) {
+        const dm = !noDl && u.pathname.match(DL_RE);
+        if (dm) send('$download', { file: decodeURIComponent(dm[1]).slice(0, 120), ext: dm[2].toLowerCase(), host: u.hostname }, 1);
+        if (!noOut && rootDom(u.hostname) !== myRoot) send('$outbound', { href: (u.hostname + u.pathname).slice(0, 120), host: u.hostname }, 1);
+      }
     } catch {}
   }, CP);
 
@@ -259,19 +269,29 @@ function main(): void {
     on(win, 'unhandledrejection', (ev) => { const r = (ev as PromiseRejectionEvent).reason; noteErr(r instanceof Error ? r.message : r); });
   }
 
-  // Forms (identity only)
-  const fKey = (f: HTMLFormElement) => (f.id ? '#' + f.id : f.getAttribute('name') ? `form[${f.getAttribute('name')}]` : 'form@' + loc.pathname).slice(0, 64);
-  const fSeen: Record<string, 1> = {};
-  on(doc, 'focusin', (ev) => {
-    const t = ev.target as HTMLInputElement | null;
-    if (!tracking || !t || !FORM_RE.test(t.tagName) || !t.form) return;
-    const k = fKey(t.form);
-    if (!fSeen[k]) { fSeen[k] = 1; const e = baseEv('form_start'); e.p = { form: k }; enqueue(e); }
-  }, CP);
-  on(doc, 'submit', (ev) => {
-    const f = ev.target as HTMLFormElement | null;
-    if (tracking && f?.tagName === 'FORM') { const e = baseEv('form_submit'); e.p = { form: fKey(f) }; pushNow(e, true); }
-  }, { capture: true });
+  // Opt-in Anonymous Form Abandonment (data-forms="true" only; NEVER reads field values or password/hidden)
+  type FState = { f: Record<string, number>; b: Record<string, number>; l: string; s?: 1 };
+  let fm: Record<string, FState> = {};
+  if (formsOn) {
+    const fKey = (f: HTMLFormElement) => (f.id ? '#' + f.id : at(f, 'name') ? `form[${at(f, 'name')}]` : 'form@' + loc.pathname).slice(0, 64);
+    const touch = (ev: Event, kind: 'f' | 'b') => {
+      const t = ev.target as HTMLInputElement | null, ty = t ? at(t, 'type').toLowerCase() : '';
+      if (!tracking || !t?.form || !FORM_RE.test(t.tagName) || /^(password|hidden|submit|button|reset|image)$/.test(ty)) return;
+      const k = fKey(t.form), fl = (at(t, 'name') || t.id || ty || t.tagName.toLowerCase()).slice(0, 40);
+      let st = fm[k];
+      if (!st) { st = fm[k] = { f: {}, b: {}, l: fl }; send('form_start', { form: k }); }
+      st[kind][fl] = (st[kind][fl] || 0) + 1; st.l = fl;
+    };
+    on(doc, 'focusin', (e) => touch(e, 'f'), CP);
+    on(doc, 'focusout', (e) => touch(e, 'b'), CP);
+    on(doc, 'submit', (ev) => {
+      const f = ev.target as HTMLFormElement | null;
+      if (!tracking || f?.tagName !== 'FORM') return;
+      const k = fKey(f), st = fm[k];
+      if (st) st.s = 1;
+      send('form_submit', st ? { form: k, fields: st.f, blurs: st.b } : { form: k }, 1);
+    }, { capture: true });
+  }
 
   // Interaction, dwell & throttled rAF scroll milestones (stops at 90%)
   let interacted = false, pointed = false;
@@ -348,13 +368,14 @@ function main(): void {
     }
   }
   function pushNow(ev: IncomingEvent, beacon: boolean): void { if (sessSent < 220) { pvSent++; sessSent++; q.push(ev); flush(beacon); } }
+  function send(e: string, p?: Record<string, unknown>, imm?: 1): void { const ev = baseEv(e); if (p) ev.p = p; imm ? pushNow(ev, true) : enqueue(ev); }
 
   const PULSES = [15e3, 3e4, 6e4, 12e4];
   let pStep = 0, pTm: ReturnType<typeof setTimeout> | null = null;
   function sendPulse(): void { if (tracking) { const ev = baseEv('page_pulse'); if (attachBeh(ev, false)) enqueue(ev); } }
   function schedPulse(): void {
     if (pTm) clearTimeout(pTm);
-    pTm = setTimeout(() => { pTm = null; try { if (doc.visibilityState === 'visible') { sendPulse(); pStep = Math.min(pStep + 1, 3); } schedPulse(); } catch {} }, PULSES[pStep]);
+    pTm = setTimeout(() => { pTm = null; try { if (vis()) { sendPulse(); pStep = M.min(pStep + 1, 3); } schedPulse(); } catch {} }, PULSES[pStep]);
   }
 
   // Lifecycle
@@ -380,9 +401,7 @@ function main(): void {
     if (!tracking) return;
     pvSent = dwell = pageDwell = maxScr = ckTotal = rageD = ragePv = deadD = deadChk = qbD = errD = errPv = pStep = 0;
     pmN = pmVm = pmV2 = pmTs = pmTn = pmPs = pmLt = pmCn = pmAs = pmAn = 0;
-    pmPa = null; scrDone = scrWait = false; pageAt = now(); ckMap = {}; errMsgs = {}; ring.length = 0;
-    for (const k in errSeen) delete errSeen[k];
-    for (const k in fSeen) delete fSeen[k];
+    pmPa = null; scrDone = scrWait = false; pageAt = now(); ckMap = {}; errMsgs = {}; errSeen = {}; fm = {}; ring.length = 0;
     delete x.x14; delete x.x15;
     schedPulse();
     visAt = vis() ? now() : 0;
@@ -390,11 +409,24 @@ function main(): void {
     const pv = baseEv('pageview'), st = detectSt();
     if (st) pv.st = st;
     pushNow(pv, false);
+    if (!noSrch && loc.search) {
+      const q0 = qp(), sk = ['q', 's', 'search', 'query', 'keyword'].find((k) => q0.get(k));
+      const term = sk ? cleanTxt(q0.get(sk)!).slice(0, 80) : '';
+      if (term) send('$site_search', { q: term, k: sk });
+    }
     try { doc.querySelectorAll('[data-pvuv-experiment]').forEach((el) => { const r = at(el, 'data-pvuv-experiment'), i = r.indexOf(':'); if (i > 0) expose(r.slice(0, i), r.slice(i + 1)); }); } catch {}
   }
 
-  function pageLeave(beacon: boolean): void { if (!tracking) return; const ev = baseEv('page_leave'); if (attachBeh(ev, true)) q.push(ev); flush(beacon); }
-  on(doc, 'visibilitychange', () => { if (doc.visibilityState === 'hidden') pageLeave(true); else if (!visAt) visAt = now(); });
+  function pageLeave(beacon: boolean): void {
+    if (!tracking) return;
+    for (const k in fm) {
+      const st = fm[k];
+      if (!st.s && st.l) { const fe = baseEv('$form_abandon'); fe.p = { form: k, last: st.l, fields: st.f, blurs: st.b }; q.push(fe); }
+    }
+    fm = {};
+    const ev = baseEv('page_leave'); if (attachBeh(ev, true)) q.push(ev); flush(beacon);
+  }
+  on(doc, 'visibilitychange', () => { if (!vis()) pageLeave(true); else if (!visAt) visAt = now(); });
   on(win, 'pagehide', () => { navigating = true; pageLeave(true); });
   on(win, 'pageshow', () => { navigating = false; if (vis() && !visAt) visAt = now(); });
 
@@ -432,39 +464,37 @@ function main(): void {
 
   // Public API
   const seenExp: Record<string, 1> = {}, seenOrd: Record<string, 1> = {};
+  const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object';
   function expose(exp: unknown, vr: unknown, p?: Record<string, unknown>): void {
     const e = typeof exp === 'string' ? exp.trim().slice(0, 80) : '', v = typeof vr === 'string' ? vr.trim().slice(0, 80) : '';
     const k = `${curSid}|${e}|${v}`;
     if (!e || !v || seenExp[k]) return;
     seenExp[k] = 1;
-    const ev = baseEv('$experiment');
-    ev.p = { ...(p && typeof p === 'object' ? p : {}), experiment: e, variant: v };
-    enqueue(ev);
+    send('$experiment', { ...(isObj(p) ? p : {}), experiment: e, variant: v });
   }
   function track404(p?: unknown): void { const ev = baseEv('404'); ev.st = 404; if (typeof p === 'string' && p) ev.p = { path: p.slice(0, 1024) }; enqueue(ev); }
   function trackRev(a: unknown, b?: unknown): void {
-    const o = (typeof a === 'object' && a ? a : { amount: a, ...(typeof b === 'object' && b ? b as Record<string, unknown> : {}) }) as Record<string, unknown>;
+    const o = isObj(a) ? a : { amount: a, ...(isObj(b) ? b : {}) };
     const amt = +(o.amount ?? o.revenue ?? NaN);
     if (!Number.isFinite(amt) || amt <= 0) return;
     const cur = typeof o.currency === 'string' && o.currency.trim() ? o.currency.trim().toUpperCase().slice(0, 6) : 'USD';
     const oid = String(o.orderId ?? o.order_id ?? '').trim().slice(0, 128);
     if (oid) { const sk = K + 'o:' + oid; if (seenOrd[oid] || sg(sk)) return; seenOrd[oid] = 1; ss(sk, '1'); }
-    const ev = baseEv('revenue');
     const p: Record<string, unknown> = { revenue: amt, amount: amt, currency: cur };
     if (oid) p.order_id = oid;
     if (typeof o.product === 'string' && o.product.trim()) p.product = o.product.trim().slice(0, 120);
-    ev.p = p; pushNow(ev, true);
+    send('revenue', p, 1);
   }
   function track(name: string, p?: Record<string, unknown>): void {
     if (typeof name !== 'string' || !name || /^(pageview|page_leave|outbound_click|identify)$/.test(name)) return;
     if (name === '404') return track404(p?.path);
     if (name === 'revenue') return trackRev(p);
-    const ev = baseEv(name); if (p && typeof p === 'object') ev.p = p; enqueue(ev);
+    send(name, isObj(p) ? p : undefined);
   }
   function apiCall(cmd?: string, a?: unknown, b?: unknown, c?: unknown): void {
     try {
       if (cmd === 'event') track(a as string, b as Record<string, unknown>);
-      else if (cmd === 'identify' && a != null && a !== '') { uid = String(a).slice(0, 128); ss(K + 'uid', uid); const ev = baseEv('identify'); if (b && typeof b === 'object') ev.p = b as Record<string, unknown>; enqueue(ev); }
+      else if (cmd === 'identify' && a != null && a !== '') { uid = String(a).slice(0, 128); ss(K + 'uid', uid); send('identify', isObj(b) ? b : undefined); }
       else if (cmd === 'experiment' || cmd === 'exposure') expose(a, b, c as Record<string, unknown>);
       else if (cmd === 'revenue') trackRev(a, b);
       else if (cmd === '404') track404(a);

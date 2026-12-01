@@ -165,6 +165,8 @@ export interface EventRow {
   experiment: string | null;
   /** A/B experiment variant key on exposure events */
   variant: string | null;
+  /** ingestion channel: 'sdk' (browser) or 's2s' (server-side API) */
+  source_channel?: string | null;
   ts: number;
   created_at: number;
 }
@@ -187,6 +189,7 @@ export const EVENT_COLUMNS = [
   'err_count', 'rage_count', 'dead_count', 'quick_back_count',
   'tls_fp', 'tcp_rtt', 'http_protocol',
   'http_status', 'release', 'experiment', 'variant',
+  'source_channel',
   'ts', 'created_at',
 ] as const satisfies readonly (keyof EventRow)[];
 
@@ -197,12 +200,14 @@ export const EVENT_COLUMNS = [
 
 // page_pulse = the periodic behavior carrier (incremental dwell/scroll/click
 // deltas, so data survives a lost leave beacon); form_start/form_submit are
-// auto-collected — abandonment is DERIVED (starts − submits), never an event,
-// so it can't be lost with the page. Experiment exposures and 404 markers are
-// also non-goals so they never distort business conversion metrics.
+// auto-collected — abandonment is DERIVED (starts − submits) or captured via
+// opt-in $form_abandon; auto outbound/download/site_search & experiment
+// exposures / 404 markers are non-goals so they never distort business
+// conversion metrics.
 export const RESERVED_EVENTS = [
   'pageview', 'page_leave', 'page_pulse', 'outbound_click', 'identify',
   'form_start', 'form_submit', '404', '$experiment', 'exposure', 'experiment_exposure',
+  '$outbound', '$download', '$site_search', '$form_abandon',
 ] as const;
 export function isConversion(event: string): boolean {
   return !(RESERVED_EVENTS as readonly string[]).includes(event);
@@ -291,6 +296,8 @@ export const EVENT_LATE_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = 
   { name: 'variant', ddl: 'TEXT' },
   // quick-back friction signal — migration 0023
   { name: 'quick_back_count', ddl: 'INTEGER' },
+  // ingestion channel ('sdk' | 's2s') — migration 0025
+  { name: 'source_channel', ddl: 'TEXT' },
 ];
 
 /** Minimal structural shape of what this helper needs from D1, so shared/ does
@@ -352,6 +359,7 @@ export function eventsTableDDL(suffix: string): string[] {
       err_count INTEGER, rage_count INTEGER, dead_count INTEGER, quick_back_count INTEGER,
       tls_fp TEXT, tcp_rtt INTEGER, http_protocol TEXT,
       http_status INTEGER, release TEXT, experiment TEXT, variant TEXT,
+      source_channel TEXT,
       ts INTEGER NOT NULL,
       created_at INTEGER NOT NULL
     )`,

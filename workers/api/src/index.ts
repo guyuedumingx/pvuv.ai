@@ -22,6 +22,7 @@ import {
 } from './auth';
 import { handleMcpHttp } from './mcp-http';
 import { handleAgentRoutes } from './agent-routes';
+import { handleProRoutes } from './pro-routes';
 import { bearerFrom } from '../../../shared/tokens';
 import { hmacSign } from '../../../shared/ids';
 
@@ -31,6 +32,9 @@ export interface Env {
   HMAC_KEY: string;
   API_TOKEN: string;
   INGEST_HOST?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  BACKUP_BUCKET?: R2Bucket;
 }
 
 export default {
@@ -70,9 +74,24 @@ async function route(request: Request, env: Env): Promise<Response> {
     return json({ error: 'method not allowed' }, 405);
   }
 
+  // Server-Side Events (S2S) forwarder when sent to api.<domain>
+  if (url.pathname === '/v1/s2s/event' || url.pathname === '/v1/s2s/events') {
+    const ingestHost = env.INGEST_HOST || url.hostname.replace(/^api\./, 'in.');
+    if (ingestHost && ingestHost !== url.hostname) {
+      const upstream = new URL(request.url);
+      upstream.hostname = ingestHost;
+      return fetch(new Request(upstream.toString(), request));
+    }
+    return json({ error: 'send S2S events to the ingest worker endpoint' }, 502);
+  }
+
   // Phase 5 Agent Collaboration routes under `/v1/...`
   const agentResp = await handleAgentRoutes(request, env, '/v1', url);
   if (agentResp) return agentResp;
+
+  // Phase 6 Pro Analytics routes under `/v1/...`
+  const proResp = await handleProRoutes(request, env, '/v1', url);
+  if (proResp) return proResp;
 
   // Timeline annotations CRUD (authenticated via scoped key, legacy token, master token, or session)
   const annMatch = url.pathname.match(/^\/v1\/sites\/([A-Za-z0-9_-]{3,24})\/annotations(?:\/(\d+))?$/);

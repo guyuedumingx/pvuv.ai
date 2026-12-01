@@ -4,23 +4,59 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
-<title>Analytics — pvuv.ai</title>
+<title>Public Dashboard — pvuv.ai</title>
 <script src="/theme.js"></script>
 <link rel="stylesheet" href="/console.css">
 <style>
-  header .pub { font-size: 11.5px; color: var(--muted); border: 1px solid var(--border-2); border-radius: 10px; padding: 1px 8px; white-space: nowrap; }
-  .card .v { font-size: 20px; }
-  footer { text-align: center; color: var(--muted); font-size: 12.5px; padding: 22px 0 30px; }
-  footer a { color: inherit; }
-  .err { max-width: 560px; margin: 80px auto; text-align: center; color: var(--text-3); }
+  header .brand-title { font: 700 15.5px var(--font); color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+  header .pub-pill {
+    display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 600;
+    color: var(--info); background: var(--info-bg); border: 1px solid var(--info-border);
+    border-radius: 999px; padding: 2px 9px; white-space: nowrap;
+  }
+  .rt-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px;
+    border-radius: 999px; font-size: 12px; color: var(--text-2);
+    background: var(--surface-2); white-space: nowrap;
+  }
+  .rt-pill b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .rt-pill .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--good); box-shadow: 0 0 0 0 rgba(22, 163, 74, .5); animation: pubPulse 2s infinite; }
+  @keyframes pubPulse { 70% { box-shadow: 0 0 0 6px rgba(22, 163, 74, 0); } 100% { box-shadow: 0 0 0 0 rgba(22, 163, 74, 0); } }
+  .grade-badge {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; white-space: nowrap;
+    background: var(--good-bg); border: 1px solid var(--good-border); color: var(--good-text);
+  }
+  .grade-badge.info { background: var(--info-bg); border-color: var(--info-border); color: var(--info); }
+  .grade-badge.warn { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
+  .grade-badge.bad  { background: var(--bad-bg);  border-color: var(--bad-border);  color: var(--bad-text); }
+  .delta-badge { display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px; font-size: 11px; font-weight: 600; vertical-align: middle; }
+  .delta-badge.up { background: var(--good-bg); color: var(--good-text); }
+  .delta-badge.down { background: var(--bad-bg); color: var(--bad-text); }
+  .delta-badge.flat { background: var(--surface-2); color: var(--muted); }
+  .svg-host { position: relative; }
+  .tt {
+    position: absolute; z-index: 10; pointer-events: none; white-space: nowrap;
+    background: var(--surface); border: 1px solid var(--border-2); border-radius: 8px;
+    padding: 7px 10px; font-size: 12px; line-height: 1.45; box-shadow: var(--shadow-pop);
+    transform: translate(-50%, -100%); color: var(--text);
+  }
+  .tt[hidden] { display: none; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-3); margin-top: 8px; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
+  footer { text-align: center; color: var(--muted); font-size: 12.5px; padding: 26px 0 34px; }
+  footer a { color: var(--link); }
+  .err { max-width: 560px; margin: 90px auto; text-align: center; color: var(--text-3); padding: 24px; }
 </style>
 </head>
 <body>
 <script src="/i18n.js"></script>
 <header>
-  <b id="siteName">…</b><span class="pub" data-i18n="public dashboard">public dashboard</span>
+  <span class="brand-title" id="siteName">…</span>
+  <span class="pub-pill" data-i18n="Build in Public">Build in Public</span>
+  <span class="grade-badge" id="gradeBadge" hidden></span>
+  <span class="rt-pill" id="rtPill" hidden><span class="pulse"></span><b id="rtCount">0</b> <span data-i18n="online">online</span></span>
   <div class="hdr-right">
-    <select id="themeSel" aria-label="Theme"></select>
     <select id="period" aria-label="Date range">
       <option value="today" data-i18n="Today">Today</option>
       <option value="7d" data-i18n="Last 7 days">Last 7 days</option>
@@ -29,29 +65,57 @@
       <option value="this_month" data-i18n="This month">This month</option>
       <option value="last_month" data-i18n="Last month">Last month</option>
     </select>
+    <select id="themeSel" aria-label="Theme"></select>
+    <select id="langSel" aria-label="Language"></select>
   </div>
 </header>
+
 <main id="main" hidden>
   <div class="cards" id="cards"></div>
 
-  <h2 id="trendTitle" data-i18n="Visitors per day">Visitors per day</h2>
-  <div class="panel" id="chart"></div>
+  <div class="chart-head">
+    <h2 id="trendTitle" data-i18n="Visitors per day">Visitors per day</h2>
+    <div class="chart-ctrls">
+      <select id="metricSel" aria-label="Metric">
+        <option value="uv" data-i18n="Visitors">Visitors</option>
+        <option value="pv" data-i18n="Pageviews">Pageviews</option>
+        <option value="sessions" data-i18n="Sessions">Sessions</option>
+      </select>
+    </div>
+  </div>
+  <div class="panel svg-host" id="chart"></div>
 
   <div class="grid2">
-    <div><h2 data-i18n="Top pages">Top pages</h2><div class="panel" id="pages"></div></div>
-    <div><h2 data-i18n="Channels">Channels</h2><div class="panel" id="channels"></div></div>
+    <div><div class="sec-head"><h2 data-i18n="Top pages">Top pages</h2></div><div class="panel" id="pages"></div></div>
+    <div><div class="sec-head"><h2 data-i18n="Channels">Channels</h2></div><div class="panel" id="channels"></div></div>
+  </div>
+
+  <div class="grid2">
+    <div><div class="sec-head"><h2 data-i18n="Countries">Countries</h2></div><div class="panel" id="countries"></div></div>
+    <div><div class="sec-head"><h2 data-i18n="Devices">Devices</h2></div><div class="panel" id="devices"></div></div>
+  </div>
+
+  <div id="growthSec" hidden>
+    <div class="sec-head"><h2 data-i18n="Channel growth">Channel growth</h2></div>
+    <div class="panel" id="growthPanel"></div>
   </div>
 
   <div id="vitalsSec" hidden>
-    <h2 data-i18n="Web Vitals">Web Vitals</h2>
+    <div class="sec-head"><h2 data-i18n="Web Vitals">Web Vitals</h2></div>
     <div class="panel" id="vitals"></div>
   </div>
 </main>
-<div class="err" id="err" hidden>
+
+<div class="err panel" id="err" hidden>
   <p><b data-i18n="This dashboard link is invalid or has been disabled.">This dashboard link is invalid or has been disabled.</b></p>
   <p class="muted" data-i18n="Ask the site owner for a fresh link.">Ask the site owner for a fresh link.</p>
 </div>
-<footer>Powered by <a href="https://pvuv.ai">pvuv.ai</a> — <span data-i18n="analytics with invalid-traffic detection">analytics with invalid-traffic detection</span></footer>
+
+<footer>
+  <span data-i18n="Read-only public dashboard (aggregates only, zero PII)">Read-only public dashboard (aggregates only, zero PII)</span>
+  · Powered by <a href="https://pvuv.ai">pvuv.ai</a>
+</footer>
+
 <script>
 const qs = new URLSearchParams(location.search);
 const site = qs.get('site'), key = qs.get('k');
@@ -60,7 +124,11 @@ const t = (s) => window.PVI18N ? window.PVI18N.t(s) : s;
 const te = (s) => esc(t(s));
 const fmt = (n) => n == null ? '–' : Number(n).toLocaleString('en-US');
 const dur = (ms) => ms == null ? '–' : ms >= 60000 ? `${Math.floor(ms/60000)}m ${Math.round(ms%60000/1000)}s` : `${Math.round(ms/1000)}s`;
-const pct = (v) => v == null ? '–' : (v * 100).toFixed(1) + '%';
+const pct = (v) => v == null ? '–' : (Number(v) * 100).toFixed(1) + '%';
+const money = (v) => '$' + Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+
+let pubCfg = { hide_revenue: true, hide_bots: false, show_grade: true, show_growth: true, show_vitals: true };
+let lastPoints = [];
 
 const CHANNEL_LABEL = {
   direct: 'Direct', organic_search: 'Organic search', paid_search: 'Paid search',
@@ -68,8 +136,27 @@ const CHANNEL_LABEL = {
   ai: 'AI assistants', video: 'Video', referral: 'Referral', '(unknown)': '(unknown)',
 };
 const VITAL_META = { lcp_ms: 'LCP', inp_ms: 'INP*', cls: 'CLS', fcp_ms: 'FCP', ttfb_ms: 'TTFB' };
-const RATING_COLOR = { good: '#34d399', needs_improvement: '#fbbf24', poor: '#f87171' };
+const RATING_COLOR = { good: 'var(--good)', needs_improvement: 'var(--warn)', poor: 'var(--bad)' };
 const fmtVital = (k, v) => v == null ? '–' : k === 'cls' ? Number(v).toFixed(3) : v >= 1000 ? (v / 1000).toFixed(2) + 's' : Math.round(v) + 'ms';
+const GR_COLORS = ['#2563eb', '#10b981', '#7c3aed', '#d97706', '#0891b2', '#ec4899'];
+
+function flagEmoji(cc) {
+  if (!/^[A-Za-z]{2}$/.test(cc || '')) return '';
+  const A = 0x1F1E6;
+  return String.fromCodePoint(A + cc.toUpperCase().charCodeAt(0) - 65, A + cc.toUpperCase().charCodeAt(1) - 65) + ' ';
+}
+function deltaHtml(v, invert = false) {
+  if (v == null || !Number.isFinite(v)) return '';
+  if (Math.abs(v) < 0.1) return '<span class="delta-badge flat">0%</span>';
+  const good = invert ? v < 0 : v > 0;
+  return `<span class="delta-badge ${good ? 'up' : 'down'}">${v > 0 ? '+' : ''}${v.toFixed(1)}%</span>`;
+}
+function gradeTone(letter) {
+  if (letter === 'S' || letter === 'A+' || letter === 'A') return '';
+  if (letter === 'B') return 'info';
+  if (letter === 'C') return 'warn';
+  return 'bad';
+}
 
 function fail() {
   document.getElementById('main').hidden = true;
@@ -78,70 +165,93 @@ function fail() {
 if (!site || !key) fail();
 
 const get = async (p, extra = '') => {
-  const r = await fetch(`/api/public/${encodeURIComponent(site)}/${encodeURIComponent(key)}/${p}?period=${document.getElementById('period').value}${extra}`);
+  const r = await fetch(`/api/public/${encodeURIComponent(site)}/${encodeURIComponent(key)}/${p}?period=${encodeURIComponent(document.getElementById('period').value)}${extra}`);
   if (!r.ok) throw new Error('public api ' + r.status);
   return r.json();
 };
 
-function lineChart(points) {
+function renderChart(points) {
+  lastPoints = points || [];
   const el = document.getElementById('chart');
-  const drawn = points.filter((p) => p.status !== 'future');
-  if (!drawn.length || !drawn.some((p) => p.value)) { el.innerHTML = `<p class="muted">${te('no data yet')}</p>`; return; }
-  const W = 980, H = 170, P = 40;
+  const drawn = lastPoints.filter((p) => p.status !== 'future');
+  if (!drawn.length || !drawn.some((p) => p.value)) {
+    el.innerHTML = `<p class="muted">${te('no data yet')}</p>`;
+    return;
+  }
+  const W = 980, H = 205, PL = 46, PR = 16, PT = 14, PB = 28;
   const max = Math.max(...drawn.map((p) => p.value ?? 0), 1);
-  const xs = (i) => P + (i * (W - P - 12)) / Math.max(points.length - 1, 1);
-  const ys = (v) => H - 26 - ((v ?? 0) * (H - 44)) / max;
-  const solid = points.map((p, i) => p.status === 'future' ? '' : `${xs(i).toFixed(1)},${ys(p.value).toFixed(1)}`).filter(Boolean).join(' ');
-  const step = Math.ceil(points.length / 8);
-  const labels = points.filter((_, i) => i % step === 0);
+  const xs = (i) => PL + (i * (W - PL - PR)) / Math.max(drawn.length - 1, 1);
+  const ys = (v) => H - PB - ((v ?? 0) * (H - PT - PB)) / max;
+  const linePts = drawn.map((p, i) => `${xs(i).toFixed(1)},${ys(p.value).toFixed(1)}`).join(' ');
+  const areaPts = `${xs(0).toFixed(1)},${(H - PB).toFixed(1)} ${linePts} ${xs(drawn.length - 1).toFixed(1)},${(H - PB).toFixed(1)}`;
+  const step = Math.max(1, Math.ceil(drawn.length / 8));
+  const grid = [0, 0.5, 1].map((f) => {
+    const y = ys(max * f);
+    return `<line x1="${PL}" y1="${y.toFixed(1)}" x2="${W - PR}" y2="${y.toFixed(1)}" stroke="var(--chart-grid)" stroke-width="1"/>
+      <text x="${PL - 6}" y="${(y + 3.5).toFixed(1)}" text-anchor="end" style="fill:var(--muted);font-size:10.5px">${fmt(Math.round(max * f))}</text>`;
+  }).join('');
+  const xLabels = drawn.map((p, i) => (i % step === 0 || i === drawn.length - 1)
+    ? `<text x="${xs(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" style="fill:var(--muted);font-size:10.5px">${esc(p.label)}</text>` : '').join('');
+
   el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block">
-    <polyline points="${solid}" fill="none" stroke="#3b82f6" stroke-width="2"/>
-    ${points.map((p, i) => p.status === 'future' ? '' : `<circle cx="${xs(i).toFixed(1)}" cy="${ys(p.value).toFixed(1)}" r="2.4" fill="#3b82f6"><title>${esc(p.label)}: ${fmt(p.value)}</title></circle>`).join('')}
-    ${labels.map((p) => `<text x="${xs(points.indexOf(p)).toFixed(1)}" y="${H - 8}" text-anchor="middle">${esc(p.label)}</text>`).join('')}
-    <text x="${P - 6}" y="${(ys(max) + 4).toFixed(1)}" text-anchor="end">${fmt(max)}</text>
-  </svg>`;
+    <defs><linearGradient id="pubArea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="var(--accent)" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="var(--accent)" stop-opacity="0.01"/>
+    </linearGradient></defs>
+    ${grid}
+    <polygon points="${areaPts}" fill="url(#pubArea)"/>
+    <polyline points="${linePts}" fill="none" stroke="var(--accent)" stroke-width="2.4" stroke-linejoin="round"/>
+    ${drawn.map((p, i) => `<circle class="pt" data-i="${i}" cx="${xs(i).toFixed(1)}" cy="${ys(p.value).toFixed(1)}" r="3.2" fill="var(--accent)" style="cursor:pointer"/>`).join('')}
+    ${xLabels}
+  </svg><div class="tt" id="pubTip" hidden></div>`;
+
+  const tip = document.getElementById('pubTip');
+  el.querySelectorAll('.pt').forEach((c) => {
+    c.addEventListener('pointerenter', (evt) => {
+      const p = drawn[Number(c.dataset.i)];
+      const rect = el.getBoundingClientRect();
+      tip.innerHTML = `<div class="muted">${esc(p.label)}</div><div><b>${fmt(p.value)}</b></div>`;
+      tip.hidden = false;
+      tip.style.left = Math.max(60, Math.min(rect.width - 60, evt.clientX - rect.left)) + 'px';
+      tip.style.top = Math.max(36, evt.clientY - rect.top - 10) + 'px';
+    });
+    c.addEventListener('pointerleave', () => { tip.hidden = true; });
+  });
 }
 
-function barTable(elId, headers, rows) {
+function barTable(elId, headers, rows, barVals) {
   const el = document.getElementById(elId);
   if (!rows.length) { el.innerHTML = `<p class="muted">${te('no data yet')}</p>`; return; }
+  const max = Math.max(1, ...(barVals || [1]));
   el.innerHTML = `<table><tr>${headers.map((h, i) => `<th${i ? ' class="num"' : ''}>${te(h)}</th>`).join('')}</tr>`
-    + rows.map((r) => `<tr>${r.map((c, i) => `<td${i ? ' class="num"' : ''}>${c}</td>`).join('')}</tr>`).join('') + '</table>';
+    + rows.map((r, idx) => {
+      const pctW = Math.max(2, ((barVals ? barVals[idx] : 0) / max) * 100);
+      return `<tr><td class="lead"><span class="bar" style="width:${pctW.toFixed(1)}%"></span><span class="lead-in"><span class="txt">${r[0]}</span></span></td>`
+        + r.slice(1).map((c) => `<td class="num">${c}</td>`).join('') + '</tr>';
+    }).join('') + '</table>';
 }
 
-async function load() {
-  try {
-    const [o, ts, pages, channels] = await Promise.all([
-      get('overview'), get('timeseries', '&metric=uv&interval=day'),
-      get('breakdown', '&dim=page&limit=10'), get('breakdown', '&dim=channel&limit=10'),
-    ]);
-    const cleanShare = o.pv ? ((o.clean_count + o.suspect_count) / o.pv * 100).toFixed(1) + '%' : '–';
-    const card = (k, v, h, help) => `<div class="card"${help ? ` title="${esc(t(help))}"` : ''}><div class="v">${v}</div><div class="k">${te(k)}</div><div class="h">${h ? te(h) : ''}</div></div>`;
-    document.getElementById('cards').innerHTML =
-      card('Visitors', fmt(o.uv), 'unique people') + card('Pageviews', fmt(o.pv), 'all traffic') + card('Sessions', fmt(o.sessions), 'visits') +
-      card('Bounce (engaged)', pct(o.bounce_rate), 'GA4 style', 'Visits with no engagement: under 10s, no second page, no conversion (GA4 definition)') +
-      card('Engaged time', dur(o.avg_duration_ms), 'visible dwell', 'Average time the page was actually visible per visit') +
-      card('Human share', cleanShare, 'of pageviews', 'Share of pageviews not judged bot or crawler');
-    lineChart(ts.points || []);
-    barTable('pages', ['Path', 'PV', 'Visitors'],
-      (pages.rows || []).map((r) => [esc(r.path), fmt(r.pv), fmt(r.uv)]));
-    barTable('channels', ['Channel', 'Sessions', 'Visitors'],
-      (channels.rows || []).map((r) => [te(CHANNEL_LABEL[r.key] || r.key), fmt(r.sessions), fmt(r.uv)]));
-    document.getElementById('main').hidden = false;
-  } catch { fail(); return; }
-
-  // vitals: separate try — absence just hides the section
-  try {
-    const d = await get('vitals');
-    const sec = document.getElementById('vitalsSec');
-    if (!d || !d.samples) { sec.hidden = true; return; }
-    sec.hidden = false;
-    document.getElementById('vitals').innerHTML = `<div class="cards cards-5">` + Object.keys(VITAL_META).map((k) => {
-      const m = (d.metrics || {})[k] || {};
-      const color = RATING_COLOR[m.rating] || '#8b93a1';
-      return `<div class="card" style="border-left:3px solid ${color}"><div class="v">${fmtVital(k, m.p75)}</div><div class="k">${esc(VITAL_META[k])} <span class="muted">p75</span></div></div>`;
-    }).join('') + '</div>';
-  } catch { document.getElementById('vitalsSec').hidden = true; }
+function renderGrowth(d) {
+  const sec = document.getElementById('growthSec');
+  const el = document.getElementById('growthPanel');
+  const series = (d && d.series) || [];
+  const days = (d && d.days) || [];
+  if (!pubCfg.show_growth || !series.length || !days.length) { sec.hidden = true; return; }
+  sec.hidden = false;
+  const top = series.slice(0, 5);
+  const W = 980, H = 185, PL = 46, PR = 16, PT = 14, PB = 26;
+  let max = 1;
+  top.forEach((s) => (s.values || []).forEach((v) => { if (v > max) max = v; }));
+  const xs = (i) => PL + (i * (W - PL - PR)) / Math.max(days.length - 1, 1);
+  const ys = (v) => H - PB - ((v || 0) * (H - PT - PB)) / max;
+  const step = Math.max(1, Math.ceil(days.length / 8));
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;display:block">
+    ${[0, 0.5, 1].map((f) => `<line x1="${PL}" y1="${ys(max*f).toFixed(1)}" x2="${W-PR}" y2="${ys(max*f).toFixed(1)}" stroke="var(--chart-grid)"/>
+      <text x="${PL-6}" y="${(ys(max*f)+3.5).toFixed(1)}" text-anchor="end" style="fill:var(--muted);font-size:10.5px">${fmt(Math.round(max*f))}</text>`).join('')}
+    ${top.map((s, si) => `<polyline fill="none" stroke="${GR_COLORS[si % GR_COLORS.length]}" stroke-width="2" points="${(s.values||[]).map((v, i) => `${xs(i).toFixed(1)},${ys(v).toFixed(1)}`).join(' ')}"/>`).join('')}
+    ${days.map((day, i) => (i % step === 0 || i === days.length - 1) ? `<text x="${xs(i).toFixed(1)}" y="${H-8}" text-anchor="middle" style="fill:var(--muted);font-size:10.5px">${esc(day.slice(5))}</text>` : '').join('')}
+  </svg>
+  <div class="legend">${top.map((s, si) => `<span><i class="dot" style="background:${GR_COLORS[si % GR_COLORS.length]}"></i>${esc(s.label || s.key)} (<b>${fmt(s.total)}</b>)</span>`).join('')}</div>`;
 }
 
 async function loadMeta() {
@@ -151,13 +261,102 @@ async function loadMeta() {
       document.getElementById('siteName').textContent = m.name;
       document.title = `${m.name} — pvuv.ai`;
     }
-  } catch { fail(); }
+    if (m && m.config) pubCfg = { ...pubCfg, ...m.config };
+    const gb = document.getElementById('gradeBadge');
+    if (m && m.grade && pubCfg.show_grade) {
+      gb.className = 'grade-badge ' + gradeTone(m.grade.letter);
+      gb.innerHTML = `${te('Business grade')} <b>${esc(m.grade.letter)}</b> <span style="opacity:.8">(${Math.round(m.grade.score)}/100)</span>`;
+      gb.hidden = false;
+    } else {
+      gb.hidden = true;
+    }
+    return true;
+  } catch { fail(); return false; }
+}
+
+async function pollRt() {
+  try {
+    const rt = await get('realtime');
+    document.getElementById('rtCount').textContent = fmt(rt.online_5m ?? rt.online ?? 0);
+    document.getElementById('rtPill').hidden = false;
+  } catch { /* ignore */ }
+}
+
+async function load() {
+  const metric = document.getElementById('metricSel').value || 'uv';
+  try {
+    const [o, ts, pages, channels, countries, devices] = await Promise.all([
+      get('overview'),
+      get('timeseries', `&metric=${encodeURIComponent(metric)}&interval=day`),
+      get('breakdown', '&dim=page&limit=10'),
+      get('breakdown', '&dim=channel&limit=10'),
+      get('breakdown', '&dim=country&limit=10'),
+      get('breakdown', '&dim=device&limit=10'),
+    ]);
+    const dl = o.deltas || {};
+    const card = (k, v, h, dHtml = '') => `<div class="card"><div class="v">${v}${dHtml}</div><div class="k">${te(k)}</div><div class="h">${h ? te(h) : ''}</div></div>`;
+    let cardsHtml = card('Visitors', fmt(o.uv), 'unique people', deltaHtml(dl.uv))
+      + card('Pageviews', fmt(o.pv), pubCfg.hide_bots ? 'clean traffic' : 'all traffic', deltaHtml(dl.pv))
+      + card('Sessions', fmt(o.sessions), 'visits', deltaHtml(dl.sessions))
+      + card('Bounce (engaged)', pct(o.bounce_rate), 'GA4 style', deltaHtml(dl.bounce_rate, true))
+      + card('Engaged time', dur(o.avg_duration_ms), 'visible dwell', deltaHtml(dl.avg_duration_ms));
+    if (!pubCfg.hide_bots) {
+      const cleanShare = o.pv ? (((o.clean_count || 0) + (o.suspect_count || 0)) / o.pv * 100).toFixed(1) + '%' : '–';
+      cardsHtml += card('Human share', cleanShare, 'of pageviews');
+    }
+    if (!pubCfg.hide_revenue && o.revenue != null && Number(o.revenue) > 0) {
+      cardsHtml += card('Revenue', money(o.revenue), o.rpv != null ? `RPV ${money(o.rpv)}` : '', deltaHtml(dl.revenue));
+    }
+    document.getElementById('cards').innerHTML = cardsHtml;
+    renderChart(ts.points || []);
+
+    const pRows = pages.rows || [];
+    barTable('pages', ['Path', 'PV', 'Visitors'], pRows.map((r) => [esc(r.path), fmt(r.pv), fmt(r.uv)]), pRows.map((r) => r.uv || 0));
+    const cRows = channels.rows || [];
+    barTable('channels', ['Channel', 'Sessions', 'Visitors'], cRows.map((r) => [te(CHANNEL_LABEL[r.key] || r.key), fmt(r.sessions), fmt(r.uv)]), cRows.map((r) => r.uv || 0));
+    const gRows = countries.rows || [];
+    barTable('countries', ['Country', 'PV', 'Visitors'], gRows.map((r) => [flagEmoji(r.key) + esc(r.key), fmt(r.pv), fmt(r.uv)]), gRows.map((r) => r.uv || 0));
+    const dRows = devices.rows || [];
+    barTable('devices', ['Device', 'PV', 'Visitors'], dRows.map((r) => [esc(r.key), fmt(r.pv), fmt(r.uv)]), dRows.map((r) => r.uv || 0));
+
+    document.getElementById('main').hidden = false;
+  } catch { fail(); return; }
+
+  if (pubCfg.show_growth) {
+    try { renderGrowth(await get('growth', '&range=90d')); } catch { document.getElementById('growthSec').hidden = true; }
+  } else {
+    document.getElementById('growthSec').hidden = true;
+  }
+
+  if (pubCfg.show_vitals) {
+    try {
+      const d = await get('vitals');
+      const sec = document.getElementById('vitalsSec');
+      if (!d || !d.samples) { sec.hidden = true; }
+      else {
+        sec.hidden = false;
+        document.getElementById('vitals').innerHTML = `<div class="cards cards-5">` + Object.keys(VITAL_META).map((k) => {
+          const m = (d.metrics || {})[k] || {};
+          const color = RATING_COLOR[m.rating] || 'var(--muted)';
+          return `<div class="card" style="border-left:3px solid ${color}"><div class="v">${fmtVital(k, m.p75)}</div><div class="k">${esc(VITAL_META[k])} <span class="muted">p75</span></div></div>`;
+        }).join('') + '</div>';
+      }
+    } catch { document.getElementById('vitalsSec').hidden = true; }
+  } else {
+    document.getElementById('vitalsSec').hidden = true;
+  }
 }
 
 window.PVTHEME.mountSelect(document.getElementById('themeSel'));
-document.getElementById('period').addEventListener('change', load);
-if (window.PVI18N) { window.PVI18N.applyStatic(); document.addEventListener('pvuv:lang', load); }
-if (site && key) { loadMeta(); load(); }
+if (window.PVI18N) {
+  window.PVI18N.mountSelect(document.getElementById('langSel'));
+  window.PVI18N.applyStatic();
+  document.addEventListener('pvuv:lang', () => { loadMeta(); load(); });
+}
+document.addEventListener('pvuv:theme', () => { if (lastPoints.length) renderChart(lastPoints); });
+document.getElementById('period').addEventListener('change', async () => { await loadMeta(); load(); });
+document.getElementById('metricSel').addEventListener('change', load);
+if (site && key) { (async () => { if (await loadMeta()) { load(); pollRt(); } })(); }
 </script>
 </body>
 </html>
