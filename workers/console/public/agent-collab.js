@@ -256,7 +256,14 @@
     }
 
     function renderMcpTab(body) {
-      var sn = buildMcpSnippets(lastMintedKey || '<your-pvuv-ak-key>', defaultSiteId || (sitesList[0] && sitesList[0].site_id));
+      var sidForSnip = defaultSiteId || (sitesList[0] && sitesList[0].site_id) || '<site_id>';
+      var sn = buildMcpSnippets(lastMintedKey || '<your-pvuv-ak-key>', sidForSnip);
+      var inHost = location.hostname.replace(/^(www|console|analytics)\./, 'in.');
+      var s2sUrl = 'https://' + inHost + '/v1/s2s/event';
+      var s2sCurl = 'curl -X POST "' + s2sUrl + '" \\\n'
+        + '  -H "Authorization: Bearer ' + (lastMintedKey || '<your-pvuv-ak-or-s2s-key>') + '" \\\n'
+        + '  -H "Content-Type: application/json" \\\n'
+        + '  -d \'{"site_id":"' + sidForSnip + '","event_name":"ai_generation_success","path":"/generate","external_user_id":"usr_42","revenue":9.99,"currency":"USD"}\'';
       body.innerHTML = '<p class="muted" style="margin:0 0 12px;font-size:12.5px">'
         + te('Connect Antigravity, Claude Code, Codex, Cursor, or Orca Butlers directly via Remote Streamable-HTTP MCP — zero local server install needed.') + '</p>'
         + '<div class="hub-card" style="margin-bottom:12px">'
@@ -277,11 +284,15 @@
         + '<button type="button" class="btn sm" style="margin-top:6px" id="copyOrcaCmd">' + te('Copy Orca command') + '</button>'
         + '<h3 style="margin-top:16px">3. ' + te('CLI 1-call diagnosis') + '</h3>'
         + '<pre class="code-block">' + esc(sn.cliCmd) + '</pre>'
-        + '<button type="button" class="btn sm" style="margin-top:6px" id="copyCliCmd">' + te('Copy CLI commands') + '</button>';
+        + '<button type="button" class="btn sm" style="margin-top:6px" id="copyCliCmd">' + te('Copy CLI commands') + '</button>'
+        + '<h3 style="margin-top:16px">4. ' + te('Server-Side Events API (S2S · AdBlocker-proof)') + '</h3>'
+        + '<pre class="code-block">' + esc(s2sCurl) + '</pre>'
+        + '<button type="button" class="btn sm" style="margin-top:6px" id="copyS2sCmd">' + te('Copy S2S curl') + '</button>';
 
       document.getElementById('copyHubMcp').onclick = function (ev) { copyText(sn.remoteJson, ev.target); };
       document.getElementById('copyOrcaCmd').onclick = function (ev) { copyText(sn.orcaCmd, ev.target); };
       document.getElementById('copyCliCmd').onclick = function (ev) { copyText(sn.cliCmd, ev.target); };
+      document.getElementById('copyS2sCmd').onclick = function (ev) { copyText(s2sCurl, ev.target); };
 
       var qm = document.getElementById('quickMintBtn');
       if (qm) {

@@ -7,7 +7,7 @@
  */
 
 export const PROTOCOL_VERSION = '2025-03-26';
-export const SERVER_INFO = { name: 'pvuv.ai', version: '0.5.0' };
+export const SERVER_INFO = { name: 'pvuv.ai', version: '0.6.0' };
 
 export const PERIODS = [
   '24h', 'today', 'yesterday', '7d', '30d', '90d',
@@ -18,6 +18,7 @@ export const DIMENSIONS = [
   'country', 'region', 'city', 'browser', 'os', 'device', 'size',
   'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
   'ft_source', 'ft_medium', 'ft_campaign', 'goal', 'ai_assistant', 'ai_crawler', 'bot_category',
+  'outbound', 'download', 'site_search',
 ];
 export const METRICS = [
   'pv', 'uv', 'sessions', 'bounce_rate', 'bounce_rate_single',
@@ -365,6 +366,49 @@ export const TOOLS = [
       required: ['rule_type', 'webhook_url'],
     },
   },
+  {
+    name: 'get_seo_opportunities',
+    description: 'GSC Keyword <-> Landing-Page Conversion Fusion & striking-distance Position 4–15 SEO opportunities.',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg, search: { type: 'string' }, limit: { type: 'number' } }, required: ['site_id'] },
+  },
+  {
+    name: 'import_gsc_data',
+    description: 'Import GSC CSV export or JSON rows for keyword-to-conversion fusion (requires annotate scope).',
+    inputSchema: { type: 'object', properties: { ...siteArg, csv: { type: 'string' }, rows: { type: 'array' }, default_date: { type: 'string' } }, required: ['site_id'] },
+  },
+  {
+    name: 'list_segments',
+    description: 'List saved audience segments and starter presets for a site.',
+    inputSchema: { type: 'object', properties: { ...siteArg }, required: ['site_id'] },
+  },
+  {
+    name: 'create_segment',
+    description: 'Create or update a saved audience segment (requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, id: { type: 'string' }, name: { type: 'string' }, description: { type: 'string' }, color: { type: 'string' }, filters: { type: 'array' } },
+      required: ['site_id', 'name', 'filters'],
+    },
+  },
+  {
+    name: 'compare_segments',
+    description: 'Side-by-side comparison of two audience segments (KPIs, conversion rate, RPV, retention, dual time-series).',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, ...periodArg, segment_a: { type: 'string' }, segment_b: { type: 'string' }, metric: { type: 'string' }, interval: { type: 'string' } },
+      required: ['site_id', 'segment_a', 'segment_b'],
+    },
+  },
+  {
+    name: 'get_auto_events',
+    description: 'Auto-tracked outbound links, file downloads, and site search queries (with zero-result rate).',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg, limit: { type: 'number' } }, required: ['site_id'] },
+  },
+  {
+    name: 'get_form_abandonment',
+    description: 'Opt-in anonymous form abandonment funnel and per-field drop-off breakdown.',
+    inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
+  },
 ];
 
 const P = (a) => a.period || '7d';
@@ -492,6 +536,20 @@ export async function callTool(name, a = {}) {
       return fmt(await api('/v1/alert-rules'));
     case 'upsert_alert_rule':
       return fmt(await api('/v1/alert-rules', {}, { method: 'POST', body: a }));
+    case 'get_seo_opportunities':
+      return fmt(await api(`/v1/sites/${sid(a)}/gsc`, { period: a.period || '30d', q: a.search, limit: a.limit }));
+    case 'import_gsc_data':
+      return fmt(await api(`/v1/sites/${sid(a)}/gsc/import`, {}, { method: 'POST', body: { csv: a.csv, rows: a.rows, default_date: a.default_date } }));
+    case 'list_segments':
+      return fmt(await api(`/v1/sites/${sid(a)}/segments`));
+    case 'create_segment':
+      return fmt(await api(`/v1/sites/${sid(a)}/segments`, {}, { method: 'POST', body: { id: a.id, name: a.name, description: a.description, color: a.color, filters: a.filters } }));
+    case 'compare_segments':
+      return fmt(await api(`/v1/sites/${sid(a)}/segments/compare`, { period: P(a), a: a.segment_a, b: a.segment_b, metric: a.metric, interval: a.interval }));
+    case 'get_auto_events':
+      return fmt(await api(`/v1/sites/${sid(a)}/auto_events`, { period: P(a), limit: a.limit }));
+    case 'get_form_abandonment':
+      return fmt(await api(`/v1/sites/${sid(a)}/forms`, { period: P(a) }));
     default:
       throw new Error(`unknown tool: ${name}`);
   }

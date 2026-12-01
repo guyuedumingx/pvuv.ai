@@ -359,6 +359,18 @@
   .brief-ms-sub { margin-top: 4px; font-size: 11.5px; color: var(--muted); }
 
   .brief-foot { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+
+  /* Phase 6: Saved Segments popover & Share privacy toggles */
+  .seg-pop {
+    position: absolute; top: calc(100% + 6px); left: 0; z-index: 65; width: 280px; max-width: 90vw;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+    box-shadow: var(--shadow-pop); padding: 6px;
+  }
+  .seg-pop[hidden] { display: none; }
+  .seg-sec-hd { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); padding: 6px 10px 4px; }
+  .seg-row { display: flex; align-items: center; gap: 2px; }
+  .share-toggles { display: grid; gap: 8px; margin: 12px 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
+  .share-toggles label { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; color: var(--text-2); }
 </style>
 </head>
 <body>
@@ -400,6 +412,7 @@
           <option value="utm_source" data-i18n="UTM source">UTM source</option>
           <option value="utm_medium" data-i18n="UTM medium">UTM medium</option>
           <option value="utm_campaign" data-i18n="UTM campaign">UTM campaign</option>
+          <option value="visitor_type" data-i18n="Visitor type">Visitor type</option>
         </select>
       </label>
       <label><span data-i18n="Condition">Condition</span>
@@ -418,6 +431,11 @@
       </div>
     </div>
   </div>
+  <div class="menu-wrap" id="segWrap">
+    <button type="button" class="btn sm" id="segBtn" title="Saved segments & presets" data-i18n-title="Saved segments & presets">👥 <span data-i18n="Segments">Segments</span></button>
+    <div class="seg-pop" id="segPop" hidden></div>
+  </div>
+  <button type="button" class="btn sm" id="segCompareBtn" title="Compare two segments side by side" data-i18n-title="Compare two segments side by side">⚖ <span data-i18n="Compare segments">Compare segments</span></button>
   <div class="hdr-right">
     <button type="button" class="anom-btn" id="anomBadge" hidden title="Anomalies & alerts" data-i18n-title="Anomalies & alerts">⚠ <span id="anomCount">0</span></button>
     <button type="button" class="btn sm cmp-btn" id="compareBtn" title="Compare with previous period" data-i18n-title="Compare with previous period">⇄ <span data-i18n="Compare">Compare</span></button>
@@ -460,6 +478,7 @@
         <div class="menu-sep"></div>
         <button type="button" class="menu-item" id="dlJsonBtn">⬇ <span data-i18n="Download JSON">Download JSON</span></button>
         <button type="button" class="menu-item" id="dlCsvBtn">📄 <span data-i18n="Download CSV">Download CSV</span></button>
+        <button type="button" class="menu-item" id="backupBtn">💾 <span data-i18n="Export & Auto-Backup">Export &amp; Auto-Backup</span></button>
         <a class="menu-item" id="visitorsLink" href="#">🧭 <span data-i18n="Visitor journeys">Visitor journeys</span></a>
         <div class="menu-sep"></div>
         <div class="menu-row"><span data-i18n="Language">Language</span><select id="lang" aria-label="Language"></select></div>
@@ -582,6 +601,19 @@
       </div>
     </div>
 
+    <!-- Row 3b: Outbound Links · File Downloads · Site Search (Phase 6 auto-events) -->
+    <div id="ov-auto-events" style="margin-top:6px">
+      <div class="sec-head">
+        <h2 data-i18n="Outbound, Downloads & Site Search">Outbound, Downloads &amp; Site Search</h2>
+        <span class="tabs" id="autoEventsTabs">
+          <button type="button" class="active" data-atab="outbound" data-i18n="Outbound links">Outbound links</button>
+          <button type="button" data-atab="downloads" data-i18n="File downloads">File downloads</button>
+          <button type="button" data-atab="search" data-i18n="Site search">Site search</button>
+        </span>
+      </div>
+      <div class="panel" id="autoEventsBody"><p class="loading" data-i18n="loading…">loading…</p></div>
+    </div>
+
     <!-- Row 4: AI assistants & crawlers + Traffic quality -->
     <div id="ov-ai-quality">
       <div class="sec-head">
@@ -621,8 +653,13 @@
     <div id="behBody"><div class="panel"><p class="loading" data-i18n="loading…">loading…</p></div></div>
   </section>
 
-  <!-- ══ 2. GROWTH ═══════════════════════════════════════════════════════ -->
+  <!-- ══ 2. GROWTH & SEO (GSC Keyword Fusion) ════════════════════════════ -->
   <section class="sec" data-sec="growth" hidden>
+    <div class="beh-subnav" id="growthSubTabs" style="margin-top:4px">
+      <button type="button" data-gsub="channels" class="active">📈 <span data-i18n="Channel growth">Channel growth</span></button>
+      <button type="button" data-gsub="seo">🔍 <span data-i18n="SEO Keywords (GSC)">SEO Keywords (GSC)</span></button>
+    </div>
+    <div id="growthMainBody">
     <div class="chart-head" style="margin-top:4px">
       <h2 data-i18n="Channel growth">Channel growth</h2>
       <div class="chart-ctrls">
@@ -665,6 +702,8 @@
         <div class="panel" id="growthMilestones"><p class="muted" data-i18n="no data yet">no data yet</p></div>
       </div>
     </div>
+    </div>
+    <div id="seoPanel" hidden></div>
   </section>
 
   <!-- ══ 3. FUNNEL + TRACKING HEALTH ═════════════════════════════════════ -->
@@ -809,6 +848,7 @@
 <script src="/site-deep.js"></script>
 <script src="/site-briefing.js"></script>
 <script src="/agent-collab.js"></script>
+<script src="/site-pro.js"></script>
 <script>
 const site = new URLSearchParams(location.search).get('id');
 if (!site) location.href = '/sites.html';
@@ -861,12 +901,13 @@ function setPeriodOption(val) {
 let filters = [];
 const FILTER_UI = new Set([
   'source', 'channel', 'page', 'country', 'region', 'city',
-  'device', 'browser', 'os', 'utm_source', 'utm_campaign', 'utm_medium',
+  'device', 'browser', 'os', 'utm_source', 'utm_campaign', 'utm_medium', 'visitor_type',
 ]);
 const FILTER_LABEL = {
   source: 'Source', channel: 'Channel', page: 'Page', country: 'Country',
   region: 'Region', city: 'City', device: 'Device', browser: 'Browser',
   os: 'OS', utm_source: 'UTM source', utm_campaign: 'Campaign', utm_medium: 'Medium',
+  visitor_type: 'Visitor type',
 };
 function loadFilters() {
   try { filters = JSON.parse(localStorage.getItem(FILTER_KEY)) || []; } catch { filters = []; }
@@ -895,8 +936,12 @@ function renderFilters() {
   el.innerHTML = filters.map((f, i) => {
     const isExcl = f.op === 'exclude';
     return `<span class="chip${isExcl ? ' exclude' : ''}"><span>${isExcl ? '≠ ' : ''}${te(FILTER_LABEL[f.dim] || f.dim)}: <b title="${esc((f.values || [f.value]).join(', '))}">${esc(label(f))}</b></span><button class="x" data-i="${i}" aria-label="Remove filter" title="Remove">×</button></span>`;
-  }).join('') + (filters.length > 1 ? `<button class="clear">${te('Clear all')}</button>` : '');
+  }).join('')
+    + (filters.length ? `<button type="button" class="btn sm" id="saveSegBtn">💾 ${te('Save as segment')}</button>` : '')
+    + (filters.length > 1 ? `<button class="clear">${te('Clear all')}</button>` : '');
   el.querySelectorAll('.chip .x').forEach((b) => b.addEventListener('click', () => removeFilter(Number(b.dataset.i))));
+  const sv = el.querySelector('#saveSegBtn');
+  if (sv) sv.addEventListener('click', () => { if (window.PVPro) window.PVPro.openSaveSegmentModal(); });
   const c = el.querySelector('.clear');
   if (c) c.addEventListener('click', clearFilters);
 }
@@ -913,6 +958,10 @@ async function populateFilterSuggestions() {
   if (dim === 'channel') {
     dl.innerHTML = Object.keys(CHANNEL_LABEL).filter((k) => k !== '(unknown)')
       .map((k) => `<option value="${esc(k)}">${te(CHANNEL_LABEL[k])}</option>`).join('');
+    return;
+  }
+  if (dim === 'visitor_type') {
+    dl.innerHTML = `<option value="returning">${te('Returning visitors')}</option><option value="new">${te('New visitors')}</option>`;
     return;
   }
   const rows = dimValueCache[dim] || [];
@@ -1319,6 +1368,8 @@ document.getElementById('modal').addEventListener('click', (e) => { if (e.target
 function closePopovers() {
   document.getElementById('overflowPop').hidden = true;
   document.getElementById('filterPop').hidden = true;
+  const sp = document.getElementById('segPop');
+  if (sp) sp.hidden = true;
   document.getElementById('customRangePop').hidden = true;
   if (window.PVBriefing) window.PVBriefing.close();
   closeSwitch();
@@ -1379,72 +1430,90 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// Embed code modal (with Agent Onboarding Kit & Ingestion Self-Verify)
+// Embed code modal (Standard | First-Party Anti-AdBlocker Proxy Wizard | S2S Server-Side Events)
 document.getElementById('embedBtn').addEventListener('click', async () => {
   closePopovers();
   const s = allSites.find((x) => x.site_id === site) || { site_id: site };
-  openModal(t('Embed code'), `<p class="loading">${te('loading…')}</p>`);
-  const code = await snippetFor(s);
-  document.getElementById('modalBody').innerHTML = `
-    <p class="muted" style="margin:0 0 10px;font-size:13px">${te('Add this to every page, before </head> or at the end of <body>.')}</p>
-    <pre class="code-block" id="embedCode">${esc(code)}</pre>
-    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px">
-      <button class="btn primary" id="embedCopy">${te('Copy snippet')}</button>
-      <button class="btn" id="embedAgentPrompt">🤖 ${te('Copy Agent onboarding prompt')}</button>
-      <button class="btn" id="embedVerify">🔍 ${te('Verify ingestion')}</button>
-      <a class="btn" href="/health.html" target="_blank" rel="noopener">${te('Run self-check')} ↗</a>
-    </div>
-    <div id="embedVerifyOut"></div>`;
-  document.getElementById('embedCopy').onclick = async (ev) => {
-    try { await navigator.clipboard.writeText(code); ev.target.textContent = t('Copied!'); } catch { /* ignore */ }
-  };
-  document.getElementById('embedAgentPrompt').onclick = (ev) => {
-    if (window.PVAgent) window.PVAgent.copyAgentOnboardingSpec(site, ev.currentTarget);
-  };
-  document.getElementById('embedVerify').onclick = () => {
-    if (window.PVAgent) window.PVAgent.runVerifyIngestion(site, document.getElementById('embedVerifyOut'));
-  };
+  if (window.PVPro) { window.PVPro.openEmbedModal(s); return; }
+});
+document.getElementById('backupBtn').addEventListener('click', () => {
+  closePopovers();
+  if (window.PVPro) window.PVPro.openExportBackupModal();
 });
 
-// Share link modal
+// Share link modal (Build-in-Public with granular privacy toggles)
 function shareState() { const s = allSites.find((x) => x.site_id === site); return s ? s.public_token : null; }
+function shareConfig() {
+  const def = { hide_revenue: true, hide_bots: false, show_grade: true, show_growth: true, show_vitals: true };
+  const s = allSites.find((x) => x.site_id === site);
+  if (!s || !s.public_config) return def;
+  try { return { ...def, ...(typeof s.public_config === 'string' ? JSON.parse(s.public_config) : s.public_config) }; } catch { return def; }
+}
 function renderShareModal() {
   closePopovers();
   const tok = shareState();
+  const cfg = shareConfig();
+  const togglesHtml = `<div class="share-toggles">
+    <label><input type="checkbox" id="shHideRev"${cfg.hide_revenue ? ' checked' : ''}> ${te('Hide revenue & RPV (privacy default)')}</label>
+    <label><input type="checkbox" id="shHideBots"${cfg.hide_bots ? ' checked' : ''}> ${te('Hide suspicious / bot traffic details')}</label>
+    <label><input type="checkbox" id="shShowGrade"${cfg.show_grade ? ' checked' : ''}> ${te('Show Business Grade badge (S–D)')}</label>
+    <label><input type="checkbox" id="shShowGrowth"${cfg.show_growth ? ' checked' : ''}> ${te('Show Channel Growth section')}</label>
+    <label><input type="checkbox" id="shShowVitals"${cfg.show_vitals ? ' checked' : ''}> ${te('Show Core Web Vitals')}</label>
+  </div>`;
+  const readCfg = () => ({
+    hide_revenue: document.getElementById('shHideRev').checked,
+    hide_bots: document.getElementById('shHideBots').checked,
+    show_grade: document.getElementById('shShowGrade').checked,
+    show_growth: document.getElementById('shShowGrowth').checked,
+    show_vitals: document.getElementById('shShowVitals').checked,
+  });
+
   if (tok) {
     const shareUrl = `${location.origin}/public.html?site=${encodeURIComponent(site)}&k=${encodeURIComponent(tok)}`;
-    openModal(t('Public dashboard'), `<p style="margin:0 0 10px">${te('Sharing is ON — anyone with this link can view a read-only dashboard (aggregates only, no visitor-level data).')}</p>
-      <div style="display:flex;gap:8px;margin-bottom:14px">
+    openModal(t('Public dashboard'), `<p style="margin:0 0 10px">${te('Sharing is ON — anyone with this link can view a read-only Build-in-Public dashboard (aggregates only, zero visitor-level data).')}</p>
+      <div style="display:flex;gap:8px;margin-bottom:10px">
         <input id="shareUrl" readonly value="${esc(shareUrl)}" style="flex:1;font:12.5px var(--mono)">
         <button id="shareCopy" class="btn">${te('Copy')}</button>
+        <a class="btn" href="${esc(shareUrl)}" target="_blank" rel="noopener">${te('Open')} ↗</a>
       </div>
-      <div style="display:flex;gap:8px">
+      ${togglesHtml}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <button id="shareSaveCfg" class="btn primary">${te('Save privacy settings')}</button>
         <button id="shareRotate" class="btn">${te('Rotate link')}</button>
         <button id="shareOff" class="btn danger">${te('Disable sharing')}</button>
+        <span class="muted" id="shareMsg" style="font-size:12px"></span>
       </div>`);
     document.getElementById('shareCopy').addEventListener('click', async () => {
       const inp = document.getElementById('shareUrl'); inp.select();
       try { await navigator.clipboard.writeText(inp.value); } catch { document.execCommand('copy'); }
       document.getElementById('shareCopy').textContent = t('Copied!');
     });
-    document.getElementById('shareRotate').addEventListener('click', () => setShare(true));
-    document.getElementById('shareOff').addEventListener('click', () => setShare(false));
+    document.getElementById('shareSaveCfg').addEventListener('click', async () => {
+      await setShare({ enable: true, rotate: false, config: readCfg() }, false);
+      const m = document.getElementById('shareMsg'); if (m) m.textContent = t('saved');
+    });
+    document.getElementById('shareRotate').addEventListener('click', () => setShare({ enable: true, rotate: true, config: readCfg() }, true));
+    document.getElementById('shareOff').addEventListener('click', () => setShare({ enable: false, config: readCfg() }, true));
   } else {
-    openModal(t('Public dashboard'), `<p style="margin:0 0 14px">${te('Create a read-only public link for this site — overview, trend, top pages, channels, quality and Web Vitals. No visitor-level data is exposed, and you can revoke the link at any time.')}</p>
+    openModal(t('Public dashboard'), `<p style="margin:0 0 10px">${te('Create a read-only Build-in-Public link with granular privacy toggles — overview, trend, top pages, channels, optional Business Grade, Growth, and Web Vitals.')}</p>
+      ${togglesHtml}
       <button id="shareOn" class="btn primary">${te('Enable sharing')}</button>`);
-    document.getElementById('shareOn').addEventListener('click', () => setShare(true));
+    document.getElementById('shareOn').addEventListener('click', () => setShare({ enable: true, rotate: true, config: readCfg() }, true));
   }
 }
-async function setShare(enable) {
+async function setShare(payload, rerender = true) {
   try {
     const r = await guard(await fetch(`/api/sites/${site}/share`, {
-      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enable }),
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
     }));
     const d = await r.json();
     if (!r.ok) return;
     const s = allSites.find((x) => x.site_id === site);
-    if (s) s.public_token = enable ? d.token : null;
-    renderShareModal();
+    if (s) {
+      s.public_token = d.enabled ? d.token : null;
+      if (d.config) s.public_config = JSON.stringify(d.config);
+    }
+    if (rerender) renderShareModal();
   } catch { /* ignore */ }
 }
 document.getElementById('shareBtn').addEventListener('click', renderShareModal);
@@ -2203,7 +2272,7 @@ const LEGACY_HASH_ANCHOR = {
   campaigns: 'ov-utm-goals', goals: 'ov-utm-goals', quality: 'ov-ai-quality',
 };
 const BEHAVIOR_SUB_HASH = {
-  paths: 'paths', friction: 'friction', retention: 'retention', engagement: 'engagement', sessions: 'sessions', optimizations: 'optimizations',
+  paths: 'paths', friction: 'friction', retention: 'retention', engagement: 'engagement', forms: 'forms', sessions: 'sessions', optimizations: 'optimizations',
 };
 const SECTION_LOADERS = {
   overview: async () => {
@@ -2212,11 +2281,17 @@ const SECTION_LOADERS = {
       loadPanel('sources'), loadPanel('pages'),
       loadPanel('countries'), loadPanel('devices'),
       loadUtm(), loadGoalsAndCtit(),
+      window.PVPro ? window.PVPro.loadAutoEventsPanel() : Promise.resolve(),
       loadPanel('aiTraffic'), loadQuality(), loadCrawlers(), loadEdge(),
     ]);
   },
   behavior: () => window.PVDeep.loadBehavior(),
-  growth: () => window.PVModules.loadGrowth(),
+  growth: async () => {
+    await window.PVModules.loadGrowth();
+    if (document.getElementById('seoPanel') && !document.getElementById('seoPanel').hidden && window.PVPro) {
+      await window.PVPro.loadGscPanel();
+    }
+  },
   funnel: () => window.PVModules.loadFunnelTab(),
   experiments: () => window.PVModules.loadExperiments(),
   suspicious: async () => {
@@ -2250,14 +2325,19 @@ function renderSecNav() {
 async function showSection(sec, { push = true } = {}) {
   let scrollAnchor = null;
   let behaviorSub = null;
+  let growthSeo = false;
+  if (sec === 'seo') { growthSeo = true; sec = 'growth'; }
   if (LEGACY_HASH_ANCHOR[sec]) { scrollAnchor = LEGACY_HASH_ANCHOR[sec]; sec = 'overview'; }
   if (BEHAVIOR_SUB_HASH[sec]) { behaviorSub = BEHAVIOR_SUB_HASH[sec]; sec = 'behavior'; }
   if (!SECTION_LOADERS[sec]) sec = 'overview';
   activeSec = sec;
   document.querySelectorAll('section.sec').forEach((el) => { el.hidden = el.dataset.sec !== sec; });
   document.querySelectorAll('#secnav a').forEach((a) => a.classList.toggle('active', a.dataset.target === sec));
-  if (push) history.replaceState(null, '', '#' + sec);
-  if (behaviorSub && window.PVDeep) {
+  if (push) history.replaceState(null, '', '#' + (growthSeo ? 'seo' : sec));
+  if (growthSeo && window.PVPro) {
+    secLoadedAt.set('growth', dataGen);
+    window.PVPro.setGrowthSub('seo');
+  } else if (behaviorSub && window.PVDeep) {
     secLoadedAt.set('behavior', dataGen);
     try { await window.PVDeep.loadBehavior(behaviorSub); } catch { secLoadedAt.delete('behavior'); }
   } else if (secLoadedAt.get(sec) !== dataGen) {
@@ -2482,6 +2562,10 @@ window.PVSiteCtx = {
   sourceLabel, canonicalSource, flagEmoji, openModal, closeModal,
   closePopovers, showSection,
   getPeriod: () => activePeriod,
+  getFilters: () => filters.slice(),
+  applySegmentFilters: (next) => { filters = Array.isArray(next) ? next.slice(0, 8) : []; saveFilters(); renderFilters(); load(); },
+  getIngestHost: ingestHost,
+  getPrimaryDomain: () => { const s = allSites.find((x) => x.site_id === site); return (s && siteDomain(s)) || 'example.com'; },
   CRAWLER_CAT,
   CHANNEL_LABEL,
   onAnnotationsChanged: () => {
@@ -2503,6 +2587,7 @@ buildTabs();
 window.PVModules.init(window.PVSiteCtx);
 window.PVDeep.init(window.PVSiteCtx);
 if (window.PVBriefing) window.PVBriefing.init(window.PVSiteCtx);
+if (window.PVPro) window.PVPro.init(window.PVSiteCtx);
 
 loadBrand();
 window.PVI18N.mountSelect(document.getElementById('lang'));
@@ -2516,7 +2601,7 @@ document.addEventListener('pvuv:lang', () => {
 
 (async () => {
   const deep = location.hash.slice(1);
-  if (SECTION_LOADERS[deep] || LEGACY_HASH_ANCHOR[deep] || BEHAVIOR_SUB_HASH[deep]) activeSec = deep;
+  if (deep === 'seo' || SECTION_LOADERS[deep] || LEGACY_HASH_ANCHOR[deep] || BEHAVIOR_SUB_HASH[deep]) activeSec = deep;
   await loadSiteName();
   load();
   pollRealtime();

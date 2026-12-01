@@ -17,6 +17,7 @@ import {
   MAX_REQUEST_EVENTS, type IncomingEvent, type EventRow,
 } from '../../../shared/events';
 import { handleRevenueWebhook } from '../../../shared/revenue-webhook';
+import { handleS2sIngest } from './s2s';
 
 /**
  * Owner-imported crawler directory (§6.6), cached per isolate. Stored in KV by
@@ -51,6 +52,8 @@ export interface Env {
   INGEST_QUEUE: Queue<EventRow>;
   /** Secret via `wrangler secret put HMAC_KEY` — never in any file. */
   HMAC_KEY: string;
+  /** Optional deployment master token for S2S events. */
+  API_TOKEN?: string;
   /** Optional (§12): shared secret with a first-party reverse proxy. When a
    *  request carries x-pv-proxy matching this, its forwarded client-context
    *  headers (real IP/ASN/geo/tz) are trusted instead of the proxy-hop's own. */
@@ -116,7 +119,12 @@ export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
-    if (request.method === 'OPTIONS') return respond(204);
+    if (request.method === 'OPTIONS') {
+      if (url.pathname === '/v1/s2s/event' || url.pathname === '/v1/s2s/events') {
+        return handleS2sIngest(request, env, url.pathname.endsWith('s'));
+      }
+      return respond(204);
+    }
 
     if (request.method === 'POST' && url.pathname === '/in') {
       return handleIngest(request, env, ctx);
@@ -124,6 +132,13 @@ export default {
 
     if (request.method === 'POST' && url.pathname === '/v') {
       return handleVerdict(request, env);
+    }
+
+    if (url.pathname === '/v1/s2s/event') {
+      return handleS2sIngest(request, env, false);
+    }
+    if (url.pathname === '/v1/s2s/events') {
+      return handleS2sIngest(request, env, true);
     }
 
     const wh = url.pathname.match(/^\/v1\/webhooks\/revenue\/([A-Za-z0-9]{4,16})$/);

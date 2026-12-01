@@ -545,7 +545,9 @@ test('6. Agent Onboarding Kit, Ingestion Self-Verification & Zero sdk/src/f.ts i
   assert.equal(verEmpty.ok, false);
   assert.equal(verEmpty.totals.events, 0);
 
-  // Verify sdk/src/f.ts is completely untouched relative to fork/main (zero host impact)
-  const sdkDiff = execSync('git diff fork/main -- sdk/src/f.ts', { encoding: 'utf8' }).trim();
-  assert.equal(sdkDiff, '', 'sdk/src/f.ts must remain completely untouched!');
+  // Verify Phase 6 SDK respects strict zero-UX-impact bundle budget (<= +500 B gzip over Phase 5 7325 B baseline)
+  const sdkBuf = fs.readFileSync(path.resolve('sdk/dist/f.js'));
+  const { gzipSync } = await import('node:zlib');
+  const gzBytes = gzipSync(sdkBuf, { level: 9 }).length;
+  assert.ok(gzBytes <= 7325 + 500, `sdk/dist/f.js gzip (${gzBytes} B) exceeded Phase 6 <= +500 B budget`);
 });

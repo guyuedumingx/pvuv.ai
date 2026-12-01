@@ -240,7 +240,7 @@ export interface XPayload {
 export type Verdict = 'clean' | 'suspect' | 'bot' | 'crawler';
 
 /** Which scoring pass assigned the current score (§6.2). */
-export type ScoreStage = 'realtime' | 'session' | 'batch';
+export type ScoreStage = 'realtime' | 'session' | 'batch' | 's2s';
 
 /**
  * Map a 0–100 bot_score to a verdict using config bands

@@ -378,6 +378,7 @@ export async function enrichEvent(
     release,
     experiment,
     variant,
+    source_channel: 'sdk',
     ts,
     created_at: ctx.now,
   };

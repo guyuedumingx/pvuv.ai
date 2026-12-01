@@ -36,12 +36,32 @@ export default {
     if (!url.pathname.startsWith(prefix)) return new Response('not found', { status: 404 });
     const rest = url.pathname.slice(prefix.length) || '/';
 
+    if (request.method === 'OPTIONS') {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          'access-control-allow-origin': request.headers.get('origin') || '*',
+          'access-control-allow-methods': 'GET, POST, OPTIONS',
+          'access-control-allow-headers': 'content-type',
+          'access-control-max-age': '86400',
+        },
+      });
+    }
+
+    if (request.method === 'GET' && rest === '/health') {
+      return new Response(JSON.stringify({ ok: true, proxy: true, prefix }), {
+        status: 200,
+        headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
+      });
+    }
+
     // f.js — served first-party. The URL is fixed and unversioned, and we DO
     // upgrade it in place (scoring / ad-guard fixes), so it must NOT be treated
     // as immutable: serve it revalidating (bounded freshness + background
     // stale-while-revalidate) so a new build propagates within ~an hour.
-    if (request.method === 'GET' && (rest === '/f.js' || rest === '/f.js/')) {
+    if ((request.method === 'GET' || request.method === 'HEAD') && (rest === '/f.js' || rest === '/f.js/')) {
       const upstream = await fetch(`${trimSlash(env.UPSTREAM_ASSETS)}/f.js`, {
+        method: request.method,
         cf: { cacheEverything: true, cacheTtl: 3600 },
       });
       const h = new Headers(upstream.headers);
@@ -50,9 +70,10 @@ export default {
       return new Response(upstream.body, { status: upstream.status, headers: h });
     }
 
-    // /in and /v — forward with the real client context so server-side scoring
-    // (IP → /24 + blocklist, ASN → datacenter, timezone/geo) stays accurate.
-    if (request.method === 'POST' && (rest === '/in' || rest === '/v')) {
+    // /in, /v (plus /e, /e/in, /e/v aliases for data-api="/_pvuv/e") — forward
+    // with the real client context so server-side scoring stays accurate.
+    const mappedRest = rest === '/e' || rest === '/e/in' ? '/in' : rest === '/e/v' ? '/v' : rest;
+    if (request.method === 'POST' && (mappedRest === '/in' || mappedRest === '/v')) {
       const cf = (request as Request & { cf?: IncomingRequestCfProperties }).cf;
       const headers = new Headers(request.headers); // keep Origin/Referer/UA/Sec-Fetch/content-type
       // strip any client-supplied x-pv-* so only OUR trusted values reach ingest
@@ -82,7 +103,7 @@ export default {
       if (cfExtra?.tlsClientHelloLength != null) headers.set('x-pv-tlsl', String(cfExtra.tlsClientHelloLength));
       if (cfExtra?.verifiedBotCategory) headers.set('x-pv-botcat', String(cfExtra.verifiedBotCategory));
       // pass the ingest response straight through (its CORS headers included)
-      return fetch(`${trimSlash(env.UPSTREAM_INGEST)}${rest}`, {
+      return fetch(`${trimSlash(env.UPSTREAM_INGEST)}${mappedRest}`, {
         method: 'POST', headers, body: request.body,
       });
     }

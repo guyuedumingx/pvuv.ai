@@ -269,6 +269,12 @@ const EVENT_FILTER: Record<string, (v: string, ctx?: FilterCtx) => { sql: string
   ft_source: (v) => ({ sql: "COALESCE(ft_source, '') = ?", binds: [v] }),
   ft_medium: (v) => ({ sql: "COALESCE(ft_medium, '') = ?", binds: [v] }),
   ft_campaign: (v) => ({ sql: "COALESCE(ft_campaign, '') = ?", binds: [v] }),
+  source_channel: (v) => ({ sql: "COALESCE(source_channel, 'sdk') = ?", binds: [v] }),
+  visitor_type: (v, ctx) => ctx
+    ? (v === 'returning'
+      ? { sql: 'visitor_id IN (SELECT visitor_id FROM sessions WHERE site_id = ? GROUP BY visitor_id HAVING COUNT(*) >= 2)', binds: [ctx.siteId] }
+      : { sql: 'visitor_id NOT IN (SELECT visitor_id FROM sessions WHERE site_id = ? GROUP BY visitor_id HAVING COUNT(*) >= 2)', binds: [ctx.siteId] })
+    : { sql: '1=1', binds: [] },
 };
 
 /** dim → sessions WHERE fragment (+binds). Dims not stored on sessions
@@ -282,6 +288,11 @@ const SESSION_FILTER: Record<string, (v: string, ctx?: FilterCtx) => { sql: stri
   utm_source: (v) => ({ sql: "COALESCE(source, '') = ?", binds: [v] }),
   utm_campaign: (v) => ({ sql: "COALESCE(campaign, '') = ?", binds: [v] }),
   utm_medium: (v) => ({ sql: "COALESCE(medium, '') = ?", binds: [v] }),
+  visitor_type: (v, ctx) => ctx
+    ? (v === 'returning'
+      ? { sql: 'visitor_id IN (SELECT visitor_id FROM sessions WHERE site_id = ? GROUP BY visitor_id HAVING COUNT(*) >= 2)', binds: [ctx.siteId] }
+      : { sql: 'visitor_id NOT IN (SELECT visitor_id FROM sessions WHERE site_id = ? GROUP BY visitor_id HAVING COUNT(*) >= 2)', binds: [ctx.siteId] })
+    : { sql: '1=1', binds: [] },
 };
 
 /** Filterable dims the UI may send. */
@@ -411,7 +422,7 @@ async function siteAggHybrid(db: D1Database, siteId: string, period: Period, fil
  *  definitions (GA4 engagement-based + single-page) and avg dwell. */
 async function sessionAgg(db: D1Database, siteId: string, startTs: number, endTs: number, filters: Filter[] = []):
   Promise<{ bounce_rate: number | null; bounce_rate_single: number | null; avg_duration_ms: number | null; visit_duration_ms: number | null; sessions: number }> {
-  const sf = seFilter(filters);
+  const sf = seFilter(filters, undefined, { siteId, startTs, endTs });
   const row = await db.prepare(`
     SELECT
       COUNT(*) AS sessions,
@@ -766,7 +777,7 @@ function metricOf(a: Acc, metric: string): number | null {
 /** Raw session counts over a span (exact bounce/dwell numerators). */
 async function sessionRaw(db: D1Database, siteId: string, startTs: number, endTs: number, filters: Filter[] = []):
   Promise<{ sessions: number; bounces: number; bounces_single: number; duration_sum: number; visit_duration_sum: number; visit_duration_n: number }> {
-  const sf = seFilter(filters);
+  const sf = seFilter(filters, undefined, { siteId, startTs, endTs });
   const r = await db.prepare(`
     SELECT COUNT(*) AS sessions,
            COALESCE(SUM(is_bounce), 0) AS bounces,
@@ -1340,6 +1351,64 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
     return { dim, rows: rows.results };
   }
 
+  // Phase 6: auto-tracked outbound links, file downloads, and site search terms
+  if (dim === 'outbound' || dim === 'download' || dim === 'site_search') {
+    const tables = await eventTables(db, period.startTs, period.endTs);
+    if (tables.length === 0) return { dim, rows: [] };
+    const evPred = dim === 'outbound'
+      ? "event IN ('$outbound', 'outbound_click')"
+      : dim === 'download'
+        ? "event = '$download'"
+        : "event = '$site_search'";
+    const u = unionOver(tables, 'visitor_id, props', siteId, period.startTs, period.endTs,
+      `${evPred} AND verdict NOT IN ('bot','crawler')${ef.sql ? ` AND ${ef.sql}` : ''}`, ef.binds);
+    const raw = await db.prepare(`SELECT visitor_id, props FROM (${u.sql}) LIMIT 20000`).bind(...u.binds)
+      .all<{ visitor_id: string; props: string | null }>();
+    const map = new Map<string, { key: string; pv: number; vids: Set<string>; extra?: string; zero: number }>();
+    for (const r of raw.results) {
+      if (!r.props) continue;
+      let p: Record<string, unknown>;
+      try { p = JSON.parse(r.props) as Record<string, unknown>; } catch { continue; }
+      let k = '';
+      let extra: string | undefined;
+      let isZero = false;
+      if (dim === 'outbound') {
+        const href = String(p.href || '').trim();
+        if (!href) continue;
+        k = href.replace(/^https?:\/\//i, '').slice(0, 120);
+        extra = typeof p.host === 'string' ? p.host : k.split('/')[0];
+      } else if (dim === 'download') {
+        const file = String(p.file || '').trim();
+        if (!file) continue;
+        k = file.slice(0, 120);
+        extra = typeof p.ext === 'string' ? p.ext.toLowerCase() : (file.split('.').pop()?.toLowerCase() || '');
+      } else {
+        const q = String(p.q ?? p.query ?? '').trim().toLowerCase();
+        if (!q) continue;
+        k = q.slice(0, 80);
+        isZero = p.results === 0 || p.zero === true || p.zero === 1;
+      }
+      let agg = map.get(k);
+      if (!agg) { agg = { key: k, pv: 0, vids: new Set(), extra, zero: 0 }; map.set(k, agg); }
+      agg.pv++;
+      agg.vids.add(r.visitor_id);
+      if (isZero) agg.zero++;
+    }
+    const rows = [...map.values()]
+      .map((a) => ({
+        key: a.key,
+        pv: a.pv,
+        pv_clean: a.pv,
+        uv: a.vids.size,
+        ...(dim === 'outbound' ? { host: a.extra || '' } : {}),
+        ...(dim === 'download' ? { ext: a.extra || '' } : {}),
+        ...(dim === 'site_search' ? { zero_results: a.zero, zero_result_rate: a.pv > 0 ? Math.round((a.zero / a.pv) * 1000) / 1000 : 0 } : {}),
+      }))
+      .sort((a, b) => b.pv - a.pv)
+      .slice(0, limit);
+    return { dim, rows };
+  }
+
   throw new ApiError(400, `unknown dim: ${dim}`);
 }
 
@@ -1444,7 +1513,7 @@ export async function alerts(db: D1Database, siteId: string, period: Period, fil
   if (pv < A.min_pageviews) return { alerts: [] as Alert[], pv, stats, thresholds: A, muted: true, filtered: filters.length > 0 };
 
   const s = await sessionAgg(db, siteId, period.startTs, period.endTs, filters);
-  const sf = seFilter(filters);
+  const sf = seFilter(filters, undefined, { siteId, startTs: period.startTs, endTs: period.endTs });
   const topSrc = await db.prepare(
     `SELECT source AS key, COUNT(*) AS n FROM sessions
      WHERE site_id = ? AND started_at >= ? AND started_at < ? AND source IS NOT NULL${sf.sql ? ` AND ${sf.sql}` : ''}

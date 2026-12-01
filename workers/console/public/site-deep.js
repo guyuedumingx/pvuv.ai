@@ -970,6 +970,7 @@
       ['friction', 'Friction & errors'],
       ['retention', 'Retention & cohorts'],
       ['engagement', 'Scroll & clicks'],
+      ['forms', 'Form abandonment'],
       ['sessions', 'Visitor sessions'],
       ['optimizations', 'Optimization ledger'],
     ];
@@ -990,6 +991,7 @@
     if (activeSub === 'friction') return loadFriction();
     if (activeSub === 'retention') return loadRetention();
     if (activeSub === 'engagement') return loadEngagement();
+    if (activeSub === 'forms' && window.PVPro) return window.PVPro.loadFormsBehavior();
     if (activeSub === 'sessions') return loadSessions();
     if (activeSub === 'optimizations' && window.PVAgent) {
       return window.PVAgent.renderOptimizationLedger(document.getElementById('behBody'), C.site, false);
@@ -997,7 +999,7 @@
   }
 
   function loadBehavior(sub) {
-    if (sub && ['paths', 'friction', 'retention', 'engagement', 'sessions', 'optimizations'].indexOf(sub) >= 0) {
+    if (sub && ['paths', 'friction', 'retention', 'engagement', 'forms', 'sessions', 'optimizations'].indexOf(sub) >= 0) {
       activeSub = sub;
     }
     renderSubTabs();

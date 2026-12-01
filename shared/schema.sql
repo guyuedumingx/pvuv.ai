@@ -62,7 +62,8 @@ CREATE TABLE sites (
   shadow_until    INTEGER,                   -- record-only until this instant, then enforce ads (added by 0008)
   public_token    TEXT,                      -- non-NULL = read-only public dashboard enabled (added by 0016)
   deleted_at      INTEGER,                   -- non-NULL = soft-deleted into recycle bin (added by 0022)
-  webhook_secret  TEXT                       -- per-site signing secret for revenue webhooks (added by 0023)
+  webhook_secret  TEXT,                      -- per-site signing secret for revenue webhooks (added by 0023)
+  public_config   TEXT                       -- JSON privacy toggles for public share dashboard (added by 0025)
 );
 
 -- raw events (monthly-partitioned; initial month 202607)
@@ -107,6 +108,8 @@ CREATE TABLE events_202607 (
   tls_fp TEXT, tcp_rtt INTEGER, http_protocol TEXT,
   -- 404 tracking, app release tag, and A/B experiment exposure fields (0022)
   http_status INTEGER, release TEXT, experiment TEXT, variant TEXT,
+  -- ingestion channel: 'sdk' (browser) or 's2s' (server-side API) (0025)
+  source_channel TEXT,
   ts INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
@@ -421,3 +424,75 @@ CREATE TABLE alert_deliveries (
 );
 CREATE INDEX idx_alert_deliv_created ON alert_deliveries(created_at);
 CREATE INDEX idx_alert_deliv_rule    ON alert_deliveries(rule_id, created_at);
+
+-- Phase 6: Pro Analytics Suite (migration 0025)
+CREATE TABLE gsc_connections (
+  site_id         TEXT PRIMARY KEY,
+  property_url    TEXT NOT NULL,
+  auth_type       TEXT NOT NULL DEFAULT 'csv',
+  credentials_enc TEXT,
+  client_email    TEXT,
+  status          TEXT NOT NULL DEFAULT 'connected',
+  last_synced_at  INTEGER,
+  last_sync_rows  INTEGER NOT NULL DEFAULT 0,
+  last_error      TEXT,
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL
+);
+
+CREATE TABLE gsc_daily_metrics (
+  site_id      TEXT NOT NULL,
+  date         TEXT NOT NULL,
+  query        TEXT NOT NULL,
+  page         TEXT NOT NULL,
+  country      TEXT NOT NULL DEFAULT '',
+  device       TEXT NOT NULL DEFAULT '',
+  clicks       INTEGER NOT NULL DEFAULT 0,
+  impressions  INTEGER NOT NULL DEFAULT 0,
+  ctr          REAL NOT NULL DEFAULT 0,
+  position     REAL NOT NULL DEFAULT 0,
+  updated_at   INTEGER NOT NULL,
+  PRIMARY KEY (site_id, date, query, page, country, device)
+);
+CREATE INDEX idx_gsc_site_date  ON gsc_daily_metrics(site_id, date);
+CREATE INDEX idx_gsc_site_query ON gsc_daily_metrics(site_id, query, date);
+CREATE INDEX idx_gsc_site_page  ON gsc_daily_metrics(site_id, page, date);
+
+CREATE TABLE saved_segments (
+  id           TEXT PRIMARY KEY,
+  site_id      TEXT NOT NULL,
+  name         TEXT NOT NULL,
+  description  TEXT,
+  filters_json TEXT NOT NULL,
+  color        TEXT NOT NULL DEFAULT '#2563eb',
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE INDEX idx_segments_site ON saved_segments(site_id, created_at);
+
+CREATE TABLE site_s2s_keys (
+  id           TEXT PRIMARY KEY,
+  site_id      TEXT NOT NULL,
+  name         TEXT NOT NULL,
+  key_prefix   TEXT NOT NULL,
+  key_hash     TEXT NOT NULL UNIQUE,
+  last_used_at INTEGER,
+  revoked_at   INTEGER,
+  created_at   INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_s2s_keys_hash ON site_s2s_keys(key_hash);
+CREATE INDEX idx_s2s_keys_site        ON site_s2s_keys(site_id, created_at);
+
+CREATE TABLE backup_snapshots (
+  id           TEXT PRIMARY KEY,
+  site_id      TEXT NOT NULL,
+  snapshot_day TEXT NOT NULL,
+  storage_type TEXT NOT NULL DEFAULT 'r2',
+  object_key   TEXT NOT NULL,
+  row_counts   TEXT,
+  bytes        INTEGER NOT NULL DEFAULT 0,
+  status       TEXT NOT NULL DEFAULT 'ok',
+  error        TEXT,
+  created_at   INTEGER NOT NULL
+);
+CREATE INDEX idx_backup_site_day ON backup_snapshots(site_id, snapshot_day);

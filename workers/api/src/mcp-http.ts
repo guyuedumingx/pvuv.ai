@@ -35,10 +35,14 @@ import {
   verifySiteIngestion, listAlertRules, upsertAlertRule, ALERT_RULE_TYPES,
   type OptimizationItemRow,
 } from './agent-collab';
+import {
+  gscKeywordFusion, importGscData, listSegments, upsertSegment, compareSegments,
+  autoEventsAnalytics, formAbandonmentAnalytics,
+} from './pro-queries';
 import type { AgentScope } from '../../../shared/agent-keys';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
-export const MCP_SERVER_INFO = { name: 'pvuv.ai', version: '0.5.0' };
+export const MCP_SERVER_INFO = { name: 'pvuv.ai', version: '0.6.0' };
 
 export interface McpEnv extends AuthEnv {
   SITE_CONFIG?: KVNamespace;
@@ -463,6 +467,99 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
       required: ['rule_type', 'webhook_url'],
     },
   },
+  {
+    name: 'get_seo_opportunities',
+    description: 'Google Search Console (GSC) Keyword <-> Landing-Page Conversion Fusion: joins GSC impressions/clicks/CTR/position with real D1 visitors, bounce rate, conversions, and RPV, highlighting striking-distance Position 4–15 opportunities.',
+    requiredScope: 'read',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP, ...PERIOD_PROP,
+        search: { type: 'string', description: 'Optional keyword or page substring filter' },
+        limit: { type: 'number', description: 'Max queries/pages to return (default 50)' },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'import_gsc_data',
+    description: 'Import Google Search Console CSV export or JSON rows directly into gsc_daily_metrics for keyword-to-conversion fusion (requires annotate scope).',
+    requiredScope: 'annotate',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        csv: { type: 'string', description: 'Raw GSC CSV text (English or Chinese headers)' },
+        rows: { type: 'array', description: 'Structured array of {date, query, page, clicks, impressions, ctr, position, country?, device?}' },
+        default_date: { type: 'string', description: 'Fallback YYYY-MM-DD when CSV has no Date column' },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'list_segments',
+    description: 'List saved audience segments and built-in starter presets for a site.',
+    requiredScope: 'read',
+    inputSchema: { type: 'object', properties: { ...SITE_PROP }, required: ['site_id'] },
+  },
+  {
+    name: 'create_segment',
+    description: 'Create or update a saved audience segment with reusable filter rules (requires annotate scope).',
+    requiredScope: 'annotate',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        id: { type: 'string', description: 'Optional existing segment id (seg_...) to update' },
+        name: { type: 'string', description: 'Segment display name' },
+        description: { type: 'string' },
+        color: { type: 'string', description: 'Hex color e.g. #2563eb' },
+        filters: {
+          type: 'array',
+          description: 'Array of {dim, value, op?: "include"|"exclude"} filters',
+          items: { type: 'object', properties: { dim: { type: 'string' }, value: { type: 'string' }, op: { type: 'string' } }, required: ['dim', 'value'] },
+        },
+      },
+      required: ['site_id', 'name', 'filters'],
+    },
+  },
+  {
+    name: 'compare_segments',
+    description: 'Side-by-side comparison of two audience segments (saved ID, preset ID like preset_us_organic / preset_ai_assistants / preset_mobile / preset_returning, or inline JSON filters): KPIs, conversion rate, RPV, returning share, D7 retention, and dual time-series.',
+    requiredScope: 'read',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP, ...PERIOD_PROP,
+        segment_a: { type: 'string', description: 'Segment A ID, preset ID, "all", or JSON filter array' },
+        segment_b: { type: 'string', description: 'Segment B ID, preset ID, "all", or JSON filter array' },
+        metric: { type: 'string', description: 'pv | uv | sessions | bounce_rate | avg_duration_ms' },
+        interval: { type: 'string', enum: ['hour', 'day', 'week'] },
+      },
+      required: ['site_id', 'segment_a', 'segment_b'],
+    },
+  },
+  {
+    name: 'get_auto_events',
+    description: 'Auto-tracked Outbound Links ($outbound), File Downloads ($download), and Site Search queries ($site_search with zero-result rate).',
+    requiredScope: 'read',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP, ...PERIOD_PROP,
+        limit: { type: 'number', description: 'Max rows per leaderboard (default 25)' },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'get_form_abandonment',
+    description: 'Opt-in anonymous Form Abandonment funnel (form starts, submits, abandonment rate, and per-field focus/blur/last-touched drop-off — zero field values ever captured).',
+    requiredScope: 'read',
+    inputSchema: { type: 'object', properties: { ...SITE_PROP, ...PERIOD_PROP }, required: ['site_id'] },
+  },
 ];
 
 const TOOL_MAP = new Map(REMOTE_MCP_TOOLS.map((t) => [t.name, t]));
@@ -849,6 +946,66 @@ export async function executeMcpTool(
           throw new ApiError(403, 'site-restricted key cannot create wildcard (*) alert rules');
         }
         result = await upsertAlertRule(db, ownerId, args, now);
+        break;
+      }
+
+      case 'get_seo_opportunities': {
+        const { siteId, period } = await authSite();
+        result = await gscKeywordFusion(db, siteId, period, {
+          limit: typeof args.limit === 'number' ? args.limit : 50,
+          search: typeof args.search === 'string' ? args.search : null,
+        });
+        break;
+      }
+
+      case 'import_gsc_data': {
+        const { siteId } = await authSite();
+        result = await importGscData(db, siteId, {
+          csv: typeof args.csv === 'string' ? args.csv : undefined,
+          rows: Array.isArray(args.rows) ? args.rows : undefined,
+          default_date: typeof args.default_date === 'string' ? args.default_date : undefined,
+        }, now);
+        break;
+      }
+
+      case 'list_segments': {
+        const { siteId } = await authSite();
+        result = await listSegments(db, siteId);
+        break;
+      }
+
+      case 'create_segment': {
+        const { siteId } = await authSite();
+        result = await upsertSegment(db, siteId, {
+          id: typeof args.id === 'string' ? args.id : undefined,
+          name: typeof args.name === 'string' ? args.name : undefined,
+          description: typeof args.description === 'string' ? args.description : undefined,
+          color: typeof args.color === 'string' ? args.color : undefined,
+          filters: args.filters,
+        }, now);
+        break;
+      }
+
+      case 'compare_segments': {
+        const { siteId, period } = await authSite();
+        const aRaw = typeof args.segment_a === 'string' ? args.segment_a : JSON.stringify(args.segment_a ?? 'all');
+        const bRaw = typeof args.segment_b === 'string' ? args.segment_b : JSON.stringify(args.segment_b ?? 'all');
+        result = await compareSegments(db, siteId, period, aRaw, bRaw, {
+          metric: typeof args.metric === 'string' ? args.metric : 'uv',
+          interval: typeof args.interval === 'string' ? args.interval : 'day',
+        });
+        break;
+      }
+
+      case 'get_auto_events': {
+        const { siteId, period } = await authSite();
+        result = await autoEventsAnalytics(db, siteId, period, [], typeof args.limit === 'number' ? args.limit : 25);
+        break;
+      }
+
+      case 'get_form_abandonment': {
+        const { siteId, period } = await authSite();
+        result = await formAbandonmentAnalytics(db, siteId, period, []);
         break;
       }
 
