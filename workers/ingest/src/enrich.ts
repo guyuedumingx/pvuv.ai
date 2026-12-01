@@ -11,6 +11,7 @@ import type { IncomingEvent, EventRow } from '../../../shared/events';
 import { classifyAsn, type AsnType } from '../../../shared/asn';
 import { hmacSign } from '../../../shared/ids';
 import { canonicalSource } from '../../../shared/source';
+import { normalizeCurrency, toUsd } from '../../../shared/revenue';
 
 // ---------------------------------------------------------------------------
 // UA parsing (deliberately small — coarse buckets are enough for analytics;
@@ -262,11 +263,14 @@ export async function enrichEvent(
   // genuinely distinct events differ in at least one of these.
   const eid = (await hmacSign(secret, `eid|${ev.s}|${ev.vid}|${ev.sid}|${ev.e}|${urlInfo.path}|${ts}`)).slice(0, 32);
 
-  // revenue/currency are reserved props (§4.2); FX conversion to revenue_usd
-  // at the daily rate is M3 — M1 stores USD verbatim only.
-  const revenue = typeof ev.p?.revenue === 'number' ? (ev.p.revenue as number) : null;
-  const currency = typeof ev.p?.currency === 'string' ? (ev.p.currency as string).slice(0, 8) : null;
-  const revenue_usd = revenue !== null && (currency === null || currency.toUpperCase() === 'USD') ? revenue : null;
+  // revenue/amount/currency are reserved props (§4.2 + Phase 4 revenue attribution)
+  const rawRev = typeof ev.p?.revenue === 'number' ? ev.p.revenue
+    : typeof ev.p?.amount === 'number' ? ev.p.amount
+      : null;
+  const revenue = rawRev !== null && Number.isFinite(rawRev) && rawRev > 0 && rawRev <= 10_000_000
+    ? Math.round(rawRev * 100) / 100 : null;
+  const currency = revenue !== null ? normalizeCurrency(ev.p?.currency) : (typeof ev.p?.currency === 'string' ? normalizeCurrency(ev.p.currency) : null);
+  const revenue_usd = revenue !== null ? toUsd(revenue, currency || 'USD') : null;
 
   // store props only if the JSON fits — truncating a serialized object with
   // slice() would persist syntactically invalid JSON that breaks any later parse
@@ -364,6 +368,7 @@ export async function enrichEvent(
     err_count: smallCount(ev.er),
     rage_count: smallCount(ev.rg),
     dead_count: smallCount(ev.dc),
+    quick_back_count: smallCount(ev.qb),
     // tls_fp is request-level (one keyed hash per request) — the caller stamps
     // it after enrichment, like bot_category
     tls_fp: null,

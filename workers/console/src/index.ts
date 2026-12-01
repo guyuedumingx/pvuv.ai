@@ -20,10 +20,15 @@
  */
 
 import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, growth, trackingHealth, experiments, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep, type FunnelOptions } from '../../api/src/queries';
+import {
+  userPaths, pathNodeVisitors, frictionDiagnostics, retentionCohorts,
+  scrollAndClicks, sessionsFeed, sessionTimeline, revenueAnalytics,
+  listAnnotations, createAnnotation, updateAnnotation, deleteAnnotation,
+} from '../../api/src/deep-queries';
 import { parseBotDirectory } from '../../../shared/botdir';
-import { createToken } from '../../../shared/tokens';
+import { createToken, bearerFrom, hashToken, looksLikeApiToken } from '../../../shared/tokens';
 import { verifySession, SESSION_COOKIE } from '../../api/src/auth';
-import { generateSiteId, hmacSign, serializeCookie } from '../../../shared/ids';
+import { generateSiteId, generateWebhookSecret, hmacSign, serializeCookie } from '../../../shared/ids';
 import { runDiagnostics, probeEvent } from './diagnostics';
 import {
   isProvider, configuredProviders, oauthStart, oauthCallback,
@@ -283,6 +288,46 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     // modest shared cache: public pages may be embedded/linked widely
     resp.headers.set('cache-control', 'public, max-age=60');
     return resp;
+  }
+
+  // Timeline annotations API: accepts EITHER console session cookie OR a
+  // personal API token (Bearer pvuv_...) so CI/CD pipelines and Orca deploys
+  // can automatically drop release flags via POST /api/sites/:id/annotations.
+  const annApiMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/annotations(?:\/(\d+))?$/);
+  if (annApiMatch) {
+    const [, siteId, annId] = annApiMatch;
+    let owner: string | null = await verifySession(env.HMAC_KEY, request.headers.get('cookie'));
+    if (!owner) {
+      const tok = bearerFrom(request);
+      if (tok && looksLikeApiToken(tok)) {
+        const hash = await hashToken(env.HMAC_KEY, tok);
+        const tRow = await env.DB.prepare(
+          'SELECT owner_id, site_id, revoked_at FROM api_tokens WHERE token_hash = ?',
+        ).bind(hash).first<{ owner_id: string; site_id: string | null; revoked_at: number | null }>();
+        if (tRow && !tRow.revoked_at && (!tRow.site_id || tRow.site_id === siteId)) owner = tRow.owner_id;
+      }
+    }
+    if (!owner) throw new ApiError(401, 'auth required');
+    const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+    if (!site || site.owner_id !== owner) throw new ApiError(403, 'not your site');
+
+    if (request.method === 'GET' && !annId) {
+      return json(await listAnnotations(env.DB, siteId, url.searchParams.get('start'), url.searchParams.get('end')));
+    }
+    if (request.method === 'POST' && !annId) {
+      let body: Record<string, unknown>;
+      try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+      return json(await createAnnotation(env.DB, siteId, body), 201);
+    }
+    if ((request.method === 'PUT' || request.method === 'PATCH') && annId) {
+      let body: Record<string, unknown>;
+      try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+      return json(await updateAnnotation(env.DB, siteId, parseInt(annId, 10), body));
+    }
+    if (request.method === 'DELETE' && annId) {
+      return json(await deleteAnnotation(env.DB, siteId, parseInt(annId, 10)));
+    }
+    return json({ error: 'method not allowed' }, 405);
   }
 
   // everything below requires a session
@@ -670,6 +715,9 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       await env.DB.batch([
         env.DB.prepare('DELETE FROM funnels WHERE site_id = ?').bind(siteId),
         env.DB.prepare('DELETE FROM tracking_plans WHERE site_id = ?').bind(siteId),
+        env.DB.prepare('DELETE FROM annotations WHERE site_id = ?').bind(siteId),
+        env.DB.prepare('DELETE FROM revenue_events WHERE site_id = ?').bind(siteId),
+        env.DB.prepare('DELETE FROM visitor_daily WHERE site_id = ?').bind(siteId),
         env.DB.prepare('DELETE FROM sites WHERE site_id = ? AND owner_id = ?').bind(siteId, user),
       ]);
       await env.SITE_CONFIG.delete(`site:${siteId}`);
@@ -864,6 +912,25 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     }
   }
 
+  // Revenue webhook secret generation / rotation (migration 0023)
+  const revWhMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/revenue_webhook$/);
+  if (revWhMatch && request.method === 'POST') {
+    const siteId = revWhMatch[1];
+    const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+    if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
+    let body: { secret?: string } = {};
+    try { body = await request.json(); } catch { /* optional custom Stripe whsec_... */ }
+    const custom = typeof body.secret === 'string' ? body.secret.trim().slice(0, 128) : '';
+    const secret = custom || generateWebhookSecret();
+    await env.DB.prepare('UPDATE sites SET webhook_secret = ? WHERE site_id = ?').bind(secret, siteId).run();
+    const ingestHost = env.INGEST_HOST || 'in.pvuv.ai';
+    return json({
+      ok: true,
+      secret,
+      webhook_url: `https://${ingestHost}/v1/webhooks/revenue/${siteId}`,
+    });
+  }
+
   // site-scoped queries — reuse the api worker's query layer
   const m = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/([a-z_]+)(?:\/([^/]+)\/([a-z_]+))?$/);
   if (m && request.method === 'GET') {
@@ -875,9 +942,60 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const period = parsePeriod(url.searchParams.get('period'), site.timezone || 'UTC');
     const q = url.searchParams;
     const filters = parseFilters(q.get('filters'));
+    const compare = q.get('compare') === '1' || q.get('compare') === 'true';
     if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
-    if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters));
-    if (resource === 'timeseries') return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters));
+    if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters, compare));
+    if (resource === 'timeseries') return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters, compare));
+    if (resource === 'paths') {
+      return json(await userPaths(env.DB, siteId, period, {
+        direction: q.get('direction'),
+        mode: q.get('mode'),
+        anchor: q.get('anchor'),
+        depth: q.has('depth') ? parseInt(q.get('depth')!, 10) : undefined,
+        top: q.has('top') ? parseInt(q.get('top')!, 10) : undefined,
+      }, filters));
+    }
+    if (resource === 'paths_dropoff') {
+      return json(await pathNodeVisitors(env.DB, siteId, period, {
+        direction: q.get('direction'),
+        mode: q.get('mode'),
+        anchor: q.get('anchor'),
+        depth: q.has('depth') ? parseInt(q.get('depth')!, 10) : undefined,
+        node: q.get('node') ?? '',
+        col: parseInt(q.get('col') ?? '0', 10),
+        limit: parseInt(q.get('limit') ?? '50', 10),
+      }, filters));
+    }
+    if (resource === 'friction') return json(await frictionDiagnostics(env.DB, siteId, period, filters));
+    if (resource === 'retention') {
+      return json(await retentionCohorts(env.DB, siteId, period, {
+        granularity: q.get('granularity'),
+        channel: q.get('channel'),
+        entry_page: q.get('entry_page'),
+      }));
+    }
+    if (resource === 'engagement') {
+      return json(await scrollAndClicks(env.DB, siteId, period, {
+        path: q.get('path'),
+        limit: parseInt(q.get('limit') ?? '25', 10),
+      }, filters));
+    }
+    if (resource === 'sessions' && !subId) {
+      return json(await sessionsFeed(env.DB, siteId, period, {
+        preset: q.get('preset'),
+        intent: q.get('intent'),
+        path: q.get('path'),
+        limit: parseInt(q.get('limit') ?? '40', 10),
+      }, filters));
+    }
+    if (resource === 'sessions' && subId && subResource === 'timeline') {
+      return json(await sessionTimeline(env.DB, siteId, decodeURIComponent(subId), period));
+    }
+    if (resource === 'revenue') {
+      const data = await revenueAnalytics(env.DB, siteId, period);
+      const ingestHost = env.INGEST_HOST || 'in.pvuv.ai';
+      return json({ ...data, webhook_url: `https://${ingestHost}/v1/webhooks/revenue/${siteId}` });
+    }
     if (resource === 'breakdown') {
       return json(await breakdown(env.DB, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
     }

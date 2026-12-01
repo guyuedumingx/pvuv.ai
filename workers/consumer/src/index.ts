@@ -93,6 +93,8 @@ export default {
         const identity = identityUpsert(env.DB, row);
         if (identity) stmts.push(identity);
         stmts.push(profileUpsert(env.DB, row));
+        const rev = revenueInsert(env.DB, row);
+        if (rev) stmts.push(rev);
       }
       await env.DB.batch(stmts);
 
@@ -250,5 +252,65 @@ function profileUpsert(db: D1Database, row: EventRow): D1PreparedStatement {
     row.fp_hash, row.ip24_hash, row.asn,
     row.bot_score, row.verdict, row.ts,
     counted,
+  );
+}
+
+// ---------------------------------------------------------------------------
+// revenue_events: idempotent SDK revenue attribution (migration 0023).
+// Runs AFTER sessionUpsert in the same atomic batch, so session attribution
+// (source / channel / campaign / entry_page) is already available in D1.
+// ---------------------------------------------------------------------------
+
+function revenueInsert(db: D1Database, row: EventRow): D1PreparedStatement | null {
+  if (row.revenue_usd == null || !(row.revenue_usd > 0)) return null;
+  if (row.verdict === 'bot' || row.verdict === 'crawler') return null;
+
+  let orderId = `ev:${row.eid}`;
+  let product: string | null = null;
+  if (row.props) {
+    try {
+      const p = JSON.parse(row.props) as Record<string, unknown>;
+      const rawOid = p.order_id ?? p.orderId;
+      if (typeof rawOid === 'string' && rawOid.trim()) orderId = rawOid.trim().slice(0, 128);
+      const rawProd = p.product ?? p.plan;
+      if (typeof rawProd === 'string' && rawProd.trim()) product = rawProd.trim().slice(0, 120);
+    } catch { /* fallback to ev:eid */ }
+  }
+  const fallbackChannel = classifyChannel({
+    refDomain: row.ref_domain, utmSource: row.utm_source,
+    utmMedium: row.utm_medium, clickIdType: row.click_id_type,
+  });
+
+  return db.prepare(`
+    INSERT OR IGNORE INTO revenue_events (
+      site_id, order_id, visitor_id, session_id, user_id,
+      amount, currency, amount_usd, product,
+      source, channel, campaign, landing_page,
+      provider, metadata, ts, created_at
+    ) VALUES (
+      ?1, ?2, ?3, ?4, ?5,
+      ?6, ?7, ?8, ?9,
+      COALESCE((SELECT source FROM sessions WHERE site_id = ?1 AND session_id = ?4), ?10),
+      COALESCE((SELECT channel FROM sessions WHERE site_id = ?1 AND session_id = ?4), ?11),
+      COALESCE((SELECT campaign FROM sessions WHERE site_id = ?1 AND session_id = ?4), ?12),
+      COALESCE((SELECT entry_page FROM sessions WHERE site_id = ?1 AND session_id = ?4), ?13),
+      'sdk', NULL, ?14, ?15
+    )
+  `).bind(
+    row.site_id,
+    orderId,
+    row.visitor_id,
+    row.session_id,
+    row.user_id,
+    row.revenue ?? row.revenue_usd,
+    row.currency || 'USD',
+    row.revenue_usd,
+    product,
+    row.utm_source ?? row.ref_domain,
+    fallbackChannel,
+    row.utm_campaign,
+    row.path,
+    row.ts,
+    row.created_at,
   );
 }

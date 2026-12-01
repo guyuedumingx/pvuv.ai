@@ -219,6 +219,52 @@
   .ai-md strong { color: var(--text); }
   .kbd-tbl td:first-child { width: 120px; }
   .kbd-key { display: inline-block; padding: 2px 7px; border-radius: 5px; border: 1px solid var(--border-2); background: var(--surface-2); font: 600 12px var(--mono); color: var(--text); }
+
+  /* Phase 4: Compare toggle, KPI deltas, Revenue strip, Behavior sub-views, Sankey, Cohorts, Diary */
+  .cmp-btn.active { background: var(--info-bg); border-color: var(--info-border); color: var(--info); font-weight: 600; }
+  .delta-badge {
+    display: inline-block; margin-left: 6px; padding: 1px 6px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; vertical-align: middle;
+  }
+  .delta-badge.up { background: var(--good-bg); color: var(--good-text); }
+  .delta-badge.down { background: var(--bad-bg); color: var(--bad-text); }
+  .delta-badge.flat { background: var(--surface-2); color: var(--muted); }
+  .rev-strip {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    margin: 10px 0 4px; padding: 8px 14px; border-radius: var(--radius);
+    border: 1px solid var(--border); background: var(--surface); font-size: 12.5px;
+  }
+  .rev-strip.compact { background: var(--surface); padding: 6px 12px; color: var(--muted); }
+  .rev-strip .rev-stat { display: inline-flex; align-items: baseline; gap: 5px; }
+  .rev-strip .rev-stat b { color: var(--text); font-size: 14px; font-variant-numeric: tabular-nums; }
+  .rev-strip .rev-act { margin-left: auto; }
+  .deep-ctrls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .beh-subnav { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 14px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 5px; }
+  .beh-subnav button { background: none; border: 0; color: var(--muted); font-size: 13px; font-weight: 500; padding: 6px 12px; border-radius: 7px; }
+  .beh-subnav button:hover { color: var(--text); background: var(--surface-2); }
+  .beh-subnav button.active { color: var(--link); background: var(--info-bg); font-weight: 600; }
+  .ch-pill.active-pill { border-color: var(--accent-2); background: var(--info-bg); color: var(--info); font-weight: 600; }
+  .seg-bar { display: flex; height: 10px; border-radius: 6px; overflow: hidden; background: var(--surface-2); margin: 4px 0 12px; gap: 2px; }
+  .cohort-tbl td, .cohort-tbl th { padding: 7px 9px; }
+  .cohort-tbl .cohort-avg td { border-bottom: 2px solid var(--border-2); }
+  .sk-link { transition: opacity .12s; cursor: pointer; }
+  .ux-btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    width: 22px; height: 20px; border: 0; background: none; color: var(--muted);
+    border-radius: 4px; font-size: 12px; padding: 0; opacity: .55; transition: opacity .1s, background .1s;
+  }
+  tr:hover .ux-btn, .ux-btn:focus-visible { opacity: 1; }
+  .ux-btn:hover { background: var(--info-bg); color: var(--info); }
+  .diary-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; font-size: 13px; }
+  .diary-summary { padding: 8px 12px; border-radius: 8px; background: var(--surface-2); font-family: var(--mono); font-size: 12px; color: var(--text-2); margin-bottom: 12px; word-break: break-word; line-height: 1.5; }
+  .diary-tl { list-style: none; margin: 0; padding: 4px 0; }
+  .diary-tl li { position: relative; display: flex; gap: 12px; padding: 7px 0 7px 18px; border-left: 2px solid var(--border); margin-left: 6px; }
+  .diary-tl li::before { content: ''; position: absolute; left: -6px; top: 12px; width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+  .diary-tl li.ev-good::before { background: var(--good); }
+  .diary-tl li.ev-bad::before { background: var(--bad); }
+  .diary-tl .dt { flex: 0 0 44px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .diary-tl .db { flex: 1; min-width: 0; }
+  .diary-tl .dm { color: var(--muted); font-size: 12px; margin-top: 2px; line-height: 1.5; }
 </style>
 </head>
 <body>
@@ -274,6 +320,7 @@
   </div>
   <div class="hdr-right">
     <button type="button" class="anom-btn" id="anomBadge" hidden title="Anomalies & alerts" data-i18n-title="Anomalies & alerts">⚠ <span id="anomCount">0</span></button>
+    <button type="button" class="btn sm cmp-btn" id="compareBtn" title="Compare with previous period" data-i18n-title="Compare with previous period">⇄ <span data-i18n="Compare">Compare</span></button>
     <div class="period-wrap" id="periodWrap">
       <select id="period" aria-label="Date range">
         <optgroup label="Rolling" data-i18n-label="Rolling">
@@ -346,10 +393,12 @@
   <!-- ══ 1. OVERVIEW (unified workspace) ═════════════════════════════════ -->
   <section class="sec" data-sec="overview" hidden>
     <div class="cards" id="cards"></div>
+    <div id="revStrip" class="rev-strip compact" hidden></div>
 
     <div class="chart-head">
       <h2 id="chartTitle">Pageviews</h2>
       <div class="chart-ctrls">
+        <button type="button" class="btn sm" id="annBtn">🚩 <span data-i18n="Annotate">Annotate</span></button>
         <select id="metric" aria-label="Metric"></select>
         <select id="interval" aria-label="Interval"></select>
       </div>
@@ -460,11 +509,22 @@
     </div>
   </section>
 
+  <!-- ══ 1b. BEHAVIOR & POST-MORTEM (Paths · Friction · Retention · Scroll · Sessions) ══ -->
+  <section class="sec" data-sec="behavior" hidden>
+    <div class="chart-head" style="margin-top:4px">
+      <h2 data-i18n="Behavior & UX">Behavior &amp; UX</h2>
+    </div>
+    <p class="sec-desc" data-i18n="behavior-desc">Trace how real visitors move across pages, diagnose UX friction &amp; JS errors, measure retention cohorts, inspect scroll &amp; click zones, and replay high-intent sessions.</p>
+    <div class="beh-subnav" id="behTabs"></div>
+    <div id="behBody"><div class="panel"><p class="loading" data-i18n="loading…">loading…</p></div></div>
+  </section>
+
   <!-- ══ 2. GROWTH ═══════════════════════════════════════════════════════ -->
   <section class="sec" data-sec="growth" hidden>
     <div class="chart-head" style="margin-top:4px">
       <h2 data-i18n="Channel growth">Channel growth</h2>
       <div class="chart-ctrls">
+        <button type="button" class="btn sm" id="grAnnBtn">🚩 <span data-i18n="Annotate">Annotate</span></button>
         <select id="grRange" aria-label="Growth range">
           <option value="launch" data-i18n="Since launch">Since launch</option>
           <option value="30d" data-i18n="First 30 days">First 30 days</option>
@@ -643,6 +703,7 @@
 </div>
 
 <script src="/site-modules.js"></script>
+<script src="/site-deep.js"></script>
 <script>
 const site = new URLSearchParams(location.search).get('id');
 if (!site) location.href = '/sites.html';
@@ -947,16 +1008,27 @@ function breakdownTableHTML(dim, rows) {
   const cfg = dimConfig[dim];
   const fDim = filterDimFor(dim);
   const clickable = !!fDim;
+  const isPage = dim === 'page';
+  const showRev = (dim === 'source' || dim === 'channel' || dim === 'page' || dim === 'utm_campaign')
+    && rows.some((r) => Number(r.revenue || 0) > 0);
+  const headers = showRev ? [...cfg.headers, 'Revenue', 'RPV'] : cfg.headers;
   const max = Math.max(1, ...rows.map((r) => Number(cfg.bar(r)) || 0));
-  return `<table><tr>${cfg.headers.map((h, i) => `<th${i ? ' class="num"' : ''}>${te(h)}</th>`).join('')}${clickable ? '<th style="width:26px"></th>' : ''}</tr>`
+  const actColW = isPage ? '54px' : '26px';
+  return `<table><tr>${headers.map((h, i) => `<th${i ? ' class="num"' : ''}>${te(h)}</th>`).join('')}${clickable ? `<th style="width:${actColW}"></th>` : ''}</tr>`
     + rows.map((r, idx) => {
-        const cells = cfg.cells(r);
+        const baseCells = cfg.cells(r);
+        const cells = showRev
+          ? [...baseCells, r.revenue ? money(r.revenue) : '<span class="muted">–</span>', r.rpv ? money(r.rpv) : '<span class="muted">–</span>']
+          : baseCells;
         const pct = Math.max(2, (Number(cfg.bar(r)) || 0) / max * 100);
         const icon = cfg.icon ? cfg.icon(r) : '';
         const lead = `<td class="lead"><span class="bar" style="width:${pct.toFixed(1)}%"></span>`
           + `<span class="lead-in">${icon}<span class="txt">${cells[0]}</span></span></td>`;
+        const uxBtn = isPage
+          ? `<button type="button" class="ux-btn" data-ux="${idx}" title="${te('Page UX & click map')}" aria-label="${te('Page UX & click map')}">📊</button>`
+          : '';
         const exclCell = clickable
-          ? `<td style="padding:2px 4px;text-align:right"><button type="button" class="excl-btn" data-excl="${idx}" title="${te('Exclude from dashboard')}" aria-label="${te('Exclude')}">⊘</button></td>`
+          ? `<td style="padding:2px 4px;text-align:right;white-space:nowrap">${uxBtn}<button type="button" class="excl-btn" data-excl="${idx}" title="${te('Exclude from dashboard')}" aria-label="${te('Exclude')}">⊘</button></td>`
           : '';
         return `<tr${clickable ? ' class="clickable"' : ''} data-i="${idx}">${lead}${cells.slice(1).map((c) => `<td class="num">${c}</td>`).join('')}${exclCell}</tr>`;
       }).join('') + '</table>'
@@ -970,7 +1042,10 @@ function mergeSources(rows) {
     const m = out.get(c);
     if (!m) { out.set(c, { ...r, key: c, keys: [r.key] }); continue; }
     m.keys.push(r.key);
-    for (const k of ['sessions', 'pv', 'pv_clean', 'uv']) if (r[k] != null) m[k] = (Number(m[k]) || 0) + Number(r[k]);
+    for (const k of ['sessions', 'pv', 'pv_clean', 'uv', 'revenue', 'paying_visitors']) {
+      if (r[k] != null) m[k] = (Number(m[k]) || 0) + Number(r[k]);
+    }
+    if (m.revenue != null) m.rpv = m.uv > 0 ? Math.round((m.revenue / m.uv) * 100) / 100 : 0;
   }
   return [...out.values()].sort((a, b) => (Number(b.pv) || 0) - (Number(a.pv) || 0));
 }
@@ -982,10 +1057,16 @@ function bindBreakdownClicks(container, dim, rows, onSelect) {
   const cfg = dimConfig[dim];
   container.querySelectorAll('tr.clickable').forEach((tr) =>
     tr.addEventListener('click', (e) => {
-      if (e.target.closest('.excl-btn')) return;
+      if (e.target.closest('.excl-btn,.ux-btn')) return;
       const r = rows[Number(tr.dataset.i)];
       addFilter(fDim, cfg.val(r), r.keys, 'include');
       if (onSelect) onSelect();
+    }));
+  container.querySelectorAll('.ux-btn').forEach((btn) =>
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const r = rows[Number(btn.dataset.ux)];
+      if (r && r.path && window.PVDeep) window.PVDeep.openPageDrilldown(r.path);
     }));
   container.querySelectorAll('.excl-btn').forEach((btn) =>
     btn.addEventListener('click', (e) => {
@@ -1158,9 +1239,10 @@ document.getElementById('menuConnectAi').addEventListener('click', () => {
 function openShortcutsModal() {
   closePopovers();
   const rows = [
-    ['1 – 8', 'Switch dashboard tabs'],
+    ['1 – 9', 'Switch dashboard tabs'],
     ['/', 'Open site switcher & search'],
     ['f', 'Open Filter builder'],
+    ['c', 'Toggle period comparison'],
     ['r', 'Refresh current view'],
     ['?', 'Show keyboard shortcuts'],
     ['Esc', 'Close modals and menus'],
@@ -1176,12 +1258,13 @@ document.addEventListener('keydown', (e) => {
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === '?') { e.preventDefault(); openShortcutsModal(); }
   else if (e.key === '/') { e.preventDefault(); openSwitch(); }
+  else if (e.key === 'c' || e.key === 'C') { e.preventDefault(); toggleCompare(); }
   else if (e.key === 'f' || e.key === 'F') {
     e.preventDefault();
     const pop = document.getElementById('filterPop');
     pop.hidden = false; populateFilterSuggestions(); document.getElementById('fbVal').focus();
   } else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); load(); pollRealtime(); }
-  else if (/^[1-8]$/.test(e.key)) {
+  else if (/^[1-9]$/.test(e.key)) {
     const idx = Number(e.key) - 1;
     if (SECTION_ORDER[idx]) { e.preventDefault(); showSection(SECTION_ORDER[idx]); }
   }
@@ -1282,22 +1365,42 @@ function niceScale(max) {
   return { top: Math.ceil(max / step) * step, step };
 }
 
+let compareMode = false;
+function syncCompareBtn() {
+  const btn = document.getElementById('compareBtn');
+  if (!btn) return;
+  btn.classList.toggle('active', compareMode);
+  btn.setAttribute('aria-pressed', compareMode ? 'true' : 'false');
+}
+function toggleCompare() {
+  compareMode = !compareMode;
+  syncCompareBtn();
+  savePrefs();
+  load();
+}
+document.getElementById('compareBtn').addEventListener('click', toggleCompare);
+document.getElementById('annBtn').addEventListener('click', () => window.PVDeep && window.PVDeep.openAnnotationsModal());
+document.getElementById('grAnnBtn').addEventListener('click', () => window.PVDeep && window.PVDeep.openAnnotationsModal());
+
 let lastChartData = null;
-function lineChart(points, metric) {
-  lastChartData = { points, metric };
+function lineChart(points, metric, prevSeries) {
+  lastChartData = { points, metric, prevSeries: prevSeries || null };
   const el = document.getElementById('chart');
   const drawn = (points || []).filter((p) => p.status !== 'future');
-  const hasData = drawn.some((p) => p.value != null && p.value !== 0);
+  const prevPts = (compareMode && prevSeries && Array.isArray(prevSeries.points)) ? prevSeries.points : [];
+  const hasData = drawn.some((p) => p.value != null && p.value !== 0) || prevPts.some((p) => p.value != null && p.value !== 0);
   if (!drawn.length || !hasData) { el.innerHTML = `<p class="muted">${te('no data yet')}</p>`; return; }
 
   const cs = getComputedStyle(document.documentElement);
   const gridCol = cs.getPropertyValue('--chart-grid').trim() || '#eceff3';
   const surfCol = cs.getPropertyValue('--surface').trim() || '#ffffff';
   const lineCol = '#2563eb';
+  const prevCol = '#8b5cf6';
   const badCol = '#dc2626';
 
-  const W = 980, H = 200, P = 52, PT = 14;
-  const max = Math.max(...drawn.map((p) => p.value ?? 0), metric === 'human_share' ? 1 : 1);
+  const W = 980, H = 200, P = 52, PT = 18;
+  const allVals = [...drawn.map((p) => p.value ?? 0), ...prevPts.map((p) => p.value ?? 0)];
+  const max = Math.max(...allVals, metric === 'human_share' ? 1 : 1);
   const { top, step } = niceScale(max);
   const xs = (i) => P + (i * (W - P - 16)) / Math.max(points.length - 1, 1);
   const ys = (v) => H - P - ((v ?? 0) * (H - P - PT)) / top;
@@ -1307,6 +1410,18 @@ function lineChart(points, metric) {
     const y = ys(g).toFixed(1);
     grid.push(`<line x1="${P}" y1="${y}" x2="${W - 16}" y2="${y}" stroke="${gridCol}" stroke-width="1"/>`
       + `<text x="${P - 10}" y="${(Number(y) + 3.5).toFixed(1)}" text-anchor="end">${esc(fmtMetric(metric, g))}</text>`);
+  }
+
+  let prevLine = '';
+  if (compareMode && prevPts.length) {
+    const pxs = (i) => P + (i * (W - P - 16)) / Math.max(prevPts.length - 1, 1);
+    const pPoly = prevPts
+      .map((p, i) => p.value != null ? `${pxs(i).toFixed(1)},${ys(p.value).toFixed(1)}` : null)
+      .filter(Boolean)
+      .join(' ');
+    if (pPoly) {
+      prevLine = `<polyline points="${pPoly}" fill="none" stroke="${prevCol}" stroke-width="1.8" stroke-dasharray="5 4" opacity="0.72"/>`;
+    }
   }
 
   const complete = points.map((p, i) => ({ p, i })).filter((x) => x.p.status === 'complete');
@@ -1322,6 +1437,9 @@ function lineChart(points, metric) {
     `<circle cx="${xs(i).toFixed(1)}" cy="${ys(p.value).toFixed(1)}" r="2.8" fill="${p.status === 'partial' ? surfCol : lineCol}" stroke="${lineCol}" stroke-width="1.6"/>`;
   const lstep = Math.max(1, Math.ceil(points.length / 8));
   const labels = points.filter((_, i) => i % lstep === 0);
+
+  // Timeline annotations flag pins
+  const annSvg = window.PVDeep ? window.PVDeep.buildAnnotationSvg(points, xs, PT, H - P) : '';
 
   // Red Invalid heatmap strip right under X-axis
   const hasInvalid = drawn.some((p) => (p.invalid ?? 0) > 0);
@@ -1339,12 +1457,21 @@ function lineChart(points, metric) {
     }).join('');
   }
 
+  const legendHtml = (compareMode && prevSeries && prevSeries.period)
+    ? `<div class="legend" style="margin:0 0 6px;font-size:12px">
+        <span><i class="dot" style="background:${lineCol}"></i>${te('Current period')}</span>
+        <span><i style="display:inline-block;width:14px;height:0;border-top:2px dashed ${prevCol};vertical-align:middle"></i>${te('Previous period')} (${esc(prevSeries.period.start)} → ${esc(prevSeries.period.end)})</span>
+      </div>`
+    : '';
+
   const VH = H + (hasInvalid ? 24 : 4);
-  el.innerHTML = `<svg viewBox="0 0 ${W} ${VH}" style="width:100%;display:block">
+  el.innerHTML = `${legendHtml}<svg viewBox="0 0 ${W} ${VH}" style="width:100%;display:block">
     ${grid.join('')}
+    ${prevLine}
     ${solid ? `<polyline points="${solid}" fill="none" stroke="${lineCol}" stroke-width="2"/>` : ''}
     ${dashed ? `<polyline points="${dashed}" fill="none" stroke="${lineCol}" stroke-width="2" stroke-dasharray="4 3" opacity="0.75"/>` : ''}
     ${points.map(dot).join('')}
+    ${annSvg}
     ${strip}
     ${hasInvalid ? `<text x="${P - 10}" y="${SY + SH - 1}" text-anchor="end">${esc(t('Invalid'))}</text>` : ''}
     ${labels.map((p) => `<text x="${xs(points.indexOf(p))}" y="${VH - 6}" text-anchor="middle" ${p.status === 'future' ? 'opacity="0.4"' : ''}>${esc(p.label)}</text>`).join('')}
@@ -1356,10 +1483,10 @@ function lineChart(points, metric) {
   </svg>
   <div class="tt" id="chartTip" hidden></div>`;
 
-  attachChartHover(el, points, metric, { W, VH, P, xs, ys });
+  attachChartHover(el, points, metric, { W, VH, P, xs, ys }, prevPts);
 }
 
-function attachChartHover(el, points, metric, geo) {
+function attachChartHover(el, points, metric, geo, prevPts) {
   const svg = el.querySelector('svg');
   const hit = el.querySelector('#chairHit');
   const g = el.querySelector('#chairG');
@@ -1387,18 +1514,37 @@ function attachChartHover(el, points, metric, geo) {
     dotEl.setAttribute('cx', x.toFixed(1)); dotEl.setAttribute('cy', y.toFixed(1));
     g.setAttribute('opacity', '1');
     const rows = [
-      `<div class="tl">${esc(p.label)}${p.status === 'partial' ? ` <span class="tp">${esc(t('in progress'))}</span>` : ''}</div>`,
+      `<div class="tl">${esc(p.day || p.label)}${p.day && p.label !== p.day ? ' · ' + esc(p.label) : ''}${p.status === 'partial' ? ` <span class="tp">${esc(t('in progress'))}</span>` : ''}</div>`,
       `<div class="tv">${esc(t(METRIC_LABEL[metric] || metric))}: ${esc(fmtMetric(metric, p.value))}</div>`,
     ];
+    if (compareMode && prevPts && prevPts.length) {
+      const pIdx = Math.min(prevPts.length - 1, Math.round(idx * (prevPts.length - 1) / Math.max(points.length - 1, 1)));
+      const pp = prevPts[pIdx];
+      if (pp && pp.value != null) {
+        const dPct = pp.value > 0 && p.value != null ? ((p.value - pp.value) / pp.value * 100) : null;
+        const dStr = dPct != null ? ` (${dPct >= 0 ? '+' : ''}${dPct.toFixed(1)}%)` : '';
+        rows.push(`<div class="tl" style="color:#c4b5fd">${esc(t('Previous'))} (${esc(pp.label)}): ${esc(fmtMetric(metric, pp.value))}${esc(dStr)}</div>`);
+      }
+    }
     if (p.pv) {
       const share = (p.invalid || 0) / p.pv;
       rows.push(`<div class="${share > 0 ? 'ti' : 'tl'}">${esc(t('Invalid'))}: ${pctf(share)} <span class="tl">(${fmt(p.invalid || 0)}/${fmt(p.pv)})</span></div>`);
+    }
+    if (window.PVDeep && p.day) {
+      const anns = window.PVDeep.annotationsForBucket(p.day, p.day_end);
+      if (anns.length) {
+        const am = window.PVDeep.ANN_META || {};
+        anns.forEach((a) => {
+          const ico = (am[a.category] || { icon: '📝' }).icon;
+          rows.push(`<div class="tl" style="color:#93c5fd;margin-top:2px">${ico} ${esc(a.title)}</div>`);
+        });
+      }
     }
     tip.innerHTML = rows.join('');
     tip.hidden = false;
     const rect = svg.getBoundingClientRect();
     const sx = rect.width / geo.W;
-    tip.style.left = Math.max(70, Math.min(rect.width - 70, x * sx)) + 'px';
+    tip.style.left = Math.max(85, Math.min(rect.width - 85, x * sx)) + 'px';
     tip.style.top = Math.max(tip.offsetHeight + 4, y * (rect.height / geo.VH) - 10) + 'px';
   };
   const hide = () => { g.setAttribute('opacity', '0'); tip.hidden = true; };
@@ -1420,6 +1566,40 @@ function populateControls() {
   iSel.value = opts.includes(cur) ? cur : opts[0];
 }
 
+function deltaBadgeHtml(delta, invertGood) {
+  if (!compareMode || delta == null) return '';
+  const sign = delta > 0 ? '+' : '';
+  const cls = Math.abs(delta) < 0.05 ? 'flat' : ((delta > 0) !== !!invertGood ? 'up' : 'down');
+  return `<span class="delta-badge ${cls}">${sign}${Number(delta).toFixed(1)}%</span>`;
+}
+
+function renderRevenueStrip(o) {
+  const strip = document.getElementById('revStrip');
+  if (!strip) return;
+  const rev = Number(o.revenue || 0);
+  strip.hidden = false;
+  if (rev > 0) {
+    strip.className = 'rev-strip';
+    const revDelta = o.deltas ? deltaBadgeHtml(o.deltas.revenue, false) : '';
+    const rpvDelta = o.deltas ? deltaBadgeHtml(o.deltas.rpv, false) : '';
+    strip.innerHTML = `
+      <div class="rev-item"><span class="rl">💰 ${te('Revenue')}</span><span class="rv">${money(rev)}${revDelta}</span></div>
+      <div class="rev-item"><span class="rl">${te('Paying visitors')}</span><span class="rv">${fmt(o.paying_visitors || 0)}</span></div>
+      <div class="rev-item"><span class="rl">${te('RPV')}</span><span class="rv">${money(o.rpv || 0)}${rpvDelta}</span></div>
+      <div class="rev-item"><span class="rl">${te('Pay conv.')}</span><span class="rv">${pctf(o.revenue_conversion_rate || 0)}</span></div>
+      <button type="button" class="btn sm" id="revSetupBtn" style="margin-left:auto">${te('Attribution & webhooks')} →</button>`;
+  } else {
+    strip.className = 'rev-strip compact';
+    strip.innerHTML = `
+      <span style="font-weight:600">💰 ${te('Revenue & RPV')}</span>
+      <span class="muted">· ${money(0)}</span>
+      <span class="muted" style="font-size:12px">${te('Connect Stripe webhook or pvuv("revenue") to attribute revenue & RPV per channel and page.')}</span>
+      <button type="button" class="btn sm" id="revSetupBtn" style="margin-left:auto">${te('Set up revenue')} →</button>`;
+  }
+  const btn = document.getElementById('revSetupBtn');
+  if (btn) btn.addEventListener('click', () => window.PVDeep && window.PVDeep.openRevenueModal());
+}
+
 let lastOverview = null;
 function renderCards(o) {
   lastOverview = o;
@@ -1431,19 +1611,20 @@ function renderCards(o) {
   if (o.uv_suspect > 0) extraParts.push(`+${fmt(o.uv_suspect)} ${t('suspect')}`);
   if ((o.uv_bot || 0) + (o.uv_crawler || 0) > 0) extraParts.push(`+${fmt((o.uv_bot || 0) + (o.uv_crawler || 0))} ${t('bots')}`);
   const visitorSub = extraParts.length ? `<span class="kpi-sub">${esc(extraParts.join(' · '))}</span>` : '';
+  const dl = o.deltas || {};
 
   const kpis = [
-    { metric: 'uv', label: 'Visitors', val: fmt(humanVisitors || o.uv), extra: visitorSub,
+    { metric: 'uv', label: 'Visitors', val: fmt(humanVisitors || o.uv), extra: visitorSub, delta: dl.uv, invert: false,
       help: `Clean visitors: ${fmt(o.uv_clean ?? o.uv)} · Suspect: ${fmt(o.uv_suspect ?? 0)} · Bots: ${fmt(o.uv_bot ?? 0)} · Crawlers: ${fmt(o.uv_crawler ?? 0)}` },
-    { metric: 'sessions', label: 'Sessions', val: fmt(o.sessions), extra: '',
+    { metric: 'sessions', label: 'Sessions', val: fmt(o.sessions), extra: '', delta: dl.sessions, invert: false,
       help: 'Visits — a new session starts after 30 minutes idle or at midnight' },
-    { metric: 'pv', label: 'Pageviews', val: fmt(o.pv), extra: '',
+    { metric: 'pv', label: 'Pageviews', val: fmt(o.pv), extra: '', delta: dl.pv, invert: false,
       help: 'Every recorded pageview in this period' },
-    { metric: 'bounce_rate', label: 'Bounce rate', val: pct(o.bounce_rate), extra: '',
+    { metric: 'bounce_rate', label: 'Bounce rate', val: pct(o.bounce_rate), extra: '', delta: dl.bounce_rate, invert: true,
       help: `GA4 engaged bounce: ${pct(o.bounce_rate)} · 1-page bounce: ${pct(o.bounce_rate_single)}` },
-    { metric: 'visit_duration_ms', label: 'Visit duration', val: dur(o.visit_duration_ms), extra: '',
+    { metric: 'visit_duration_ms', label: 'Visit duration', val: dur(o.visit_duration_ms), extra: '', delta: dl.visit_duration_ms, invert: false,
       help: `Visit duration: ${dur(o.visit_duration_ms)} · Visible engaged time: ${dur(o.avg_duration_ms)}` },
-    { metric: 'human_share', label: 'Human share', val: o.pv ? cleanShare.toFixed(1) + '%' : '–', extra: '',
+    { metric: 'human_share', label: 'Human share', val: o.pv ? cleanShare.toFixed(1) + '%' : '–', extra: '', delta: dl.human_share, invert: false,
       help: 'Share of pageviews not judged bot or crawler' },
   ];
 
@@ -1451,7 +1632,7 @@ function renderCards(o) {
   host.innerHTML = kpis.map((c) => {
     const active = activeMetric === c.metric;
     return `<button type="button" class="card kpi-btn${active ? ' active' : ''}" data-kpi="${c.metric}" title="${esc(t(c.help))}">
-      <div class="v">${c.val}</div>
+      <div class="v">${c.val}${deltaBadgeHtml(c.delta, c.invert)}</div>
       <div class="k">${te(c.label)}${c.extra}</div>
     </button>`;
   }).join('');
@@ -1463,6 +1644,8 @@ function renderCards(o) {
     renderCards(o);
     loadChart();
   }));
+
+  renderRevenueStrip(o);
 }
 
 async function loadChart() {
@@ -1470,8 +1653,8 @@ async function loadChart() {
   const interval = document.getElementById('interval').value;
   document.getElementById('chartTitle').textContent = t(METRIC_LABEL[metric] || metric);
   setTitle();
-  const ts = await get('timeseries', `&metric=${metric}&interval=${interval}`);
-  lineChart(ts.points || [], metric);
+  const ts = await get('timeseries', `&metric=${metric}&interval=${interval}${compareMode ? '&compare=1' : ''}`);
+  lineChart(ts.points || [], metric, ts.previous || null);
 }
 
 // ── quality / health / crawlers / edge ─────────────────────────────────────
@@ -1891,15 +2074,18 @@ document.getElementById('dlCsvBtn').addEventListener('click', async () => {
   saveBlob(lines.join('\n'), 'text/csv;charset=utf-8', `pvuv-${site}-${activePeriod}-${stamp}.csv`);
 });
 
-// ── 8-tab navigation (with backward-compatible hash aliases) ───────────────
-const SECTION_ORDER = ['overview', 'growth', 'funnel', 'experiments', 'suspicious', 'adguard', 'vitals', 'ai'];
+// ── 9-tab navigation (with backward-compatible hash aliases) ───────────────
+const SECTION_ORDER = ['overview', 'behavior', 'growth', 'funnel', 'experiments', 'suspicious', 'adguard', 'vitals', 'ai'];
 const SEC_LABEL = {
-  overview: 'Overview', growth: 'Growth', funnel: 'Funnel', experiments: 'Experiments',
+  overview: 'Overview', behavior: 'Behavior', growth: 'Growth', funnel: 'Funnel', experiments: 'Experiments',
   suspicious: 'Suspicious', adguard: 'Ad protection', vitals: 'Web Vitals', ai: 'AI report',
 };
 const LEGACY_HASH_ANCHOR = {
   sources: 'ov-sources-pages', audience: 'ov-geo-devices',
   campaigns: 'ov-utm-goals', goals: 'ov-utm-goals', quality: 'ov-ai-quality',
+};
+const BEHAVIOR_SUB_HASH = {
+  paths: 'paths', friction: 'friction', retention: 'retention', engagement: 'engagement', sessions: 'sessions',
 };
 const SECTION_LOADERS = {
   overview: async () => {
@@ -1911,6 +2097,7 @@ const SECTION_LOADERS = {
       loadPanel('aiTraffic'), loadQuality(), loadCrawlers(), loadEdge(),
     ]);
   },
+  behavior: () => window.PVDeep.loadBehavior(),
   growth: () => window.PVModules.loadGrowth(),
   funnel: () => window.PVModules.loadFunnelTab(),
   experiments: () => window.PVModules.loadExperiments(),
@@ -1941,13 +2128,18 @@ function renderSecNav() {
 
 async function showSection(sec, { push = true } = {}) {
   let scrollAnchor = null;
+  let behaviorSub = null;
   if (LEGACY_HASH_ANCHOR[sec]) { scrollAnchor = LEGACY_HASH_ANCHOR[sec]; sec = 'overview'; }
+  if (BEHAVIOR_SUB_HASH[sec]) { behaviorSub = BEHAVIOR_SUB_HASH[sec]; sec = 'behavior'; }
   if (!SECTION_LOADERS[sec]) sec = 'overview';
   activeSec = sec;
   document.querySelectorAll('section.sec').forEach((el) => { el.hidden = el.dataset.sec !== sec; });
   document.querySelectorAll('#secnav a').forEach((a) => a.classList.toggle('active', a.dataset.target === sec));
   if (push) history.replaceState(null, '', '#' + sec);
-  if (secLoadedAt.get(sec) !== dataGen) {
+  if (behaviorSub && window.PVDeep) {
+    secLoadedAt.set('behavior', dataGen);
+    try { await window.PVDeep.loadBehavior(behaviorSub); } catch { secLoadedAt.delete('behavior'); }
+  } else if (secLoadedAt.get(sec) !== dataGen) {
     secLoadedAt.set(sec, dataGen);
     try { await SECTION_LOADERS[sec](); } catch { secLoadedAt.delete(sec); }
   }
@@ -1960,7 +2152,10 @@ async function showSection(sec, { push = true } = {}) {
 async function load() {
   dataGen += 1;
   secLoadedAt.clear();
-  const ov = await get('overview');
+  const [ov] = await Promise.all([
+    get('overview', compareMode ? '&compare=1' : ''),
+    window.PVDeep ? window.PVDeep.loadAnnotations().catch(() => []) : Promise.resolve([]),
+  ]);
   renderCards(ov);
   renderShadowBanner(ov);
   renderSecNav();
@@ -1998,6 +2193,7 @@ function savePrefs() {
       period: activePeriod,
       metric: document.getElementById('metric').value,
       interval: document.getElementById('interval').value,
+      compare: compareMode,
     }));
   } catch { /* ignore */ }
 }
@@ -2006,6 +2202,8 @@ function restorePrefs() {
   try { p = JSON.parse(localStorage.getItem(PREF_KEY)) || {}; } catch { p = {}; }
   if (p.period && p.period !== '__custom__') setPeriodOption(p.period);
   else setPeriodOption('today');
+  compareMode = !!p.compare;
+  syncCompareBtn();
   populateControls();
   const mSel = document.getElementById('metric'), iSel = document.getElementById('interval');
   if (p.metric && [...mSel.options].some((o) => o.value === p.metric)) mSel.value = p.metric;
@@ -2152,17 +2350,22 @@ document.getElementById('metric').addEventListener('change', () => { savePrefs()
 document.getElementById('interval').addEventListener('change', () => { savePrefs(); loadChart(); });
 window.addEventListener('hashchange', () => showSection(location.hash.slice(1), { push: false }));
 
-// Expose shared helpers for site-modules.js (Growth, Funnel+TrackingHealth, Experiments)
+// Expose shared helpers for site-modules.js & site-deep.js
 window.PVSiteCtx = {
   site, get, guard, esc, t, te, fmt, pctf, dur, money,
   sourceLabel, canonicalSource, flagEmoji, openModal, closeModal,
   getPeriod: () => activePeriod,
   CRAWLER_CAT,
+  CHANNEL_LABEL,
+  onAnnotationsChanged: () => {
+    if (lastChartData) lineChart(lastChartData.points, lastChartData.metric, lastChartData.prevSeries);
+    if (window.PVModules && window.PVModules.rerenderTheme) window.PVModules.rerenderTheme();
+  },
 };
 
 // Re-render SVG charts when theme changes so grid/fill tokens stay crisp
 document.addEventListener('pvuv:theme', () => {
-  if (lastChartData) lineChart(lastChartData.points, lastChartData.metric);
+  if (lastChartData) lineChart(lastChartData.points, lastChartData.metric, lastChartData.prevSeries);
   if (window.PVModules && window.PVModules.rerenderTheme) window.PVModules.rerenderTheme();
 });
 
@@ -2171,6 +2374,7 @@ loadFilters();
 renderFilters();
 buildTabs();
 window.PVModules.init(window.PVSiteCtx);
+window.PVDeep.init(window.PVSiteCtx);
 
 loadBrand();
 window.PVI18N.mountSelect(document.getElementById('lang'));
@@ -2183,7 +2387,7 @@ document.addEventListener('pvuv:lang', () => {
 
 (async () => {
   const deep = location.hash.slice(1);
-  if (SECTION_LOADERS[deep] || LEGACY_HASH_ANCHOR[deep]) activeSec = deep;
+  if (SECTION_LOADERS[deep] || LEGACY_HASH_ANCHOR[deep] || BEHAVIOR_SUB_HASH[deep]) activeSec = deep;
   await loadSiteName();
   load();
   pollRealtime();

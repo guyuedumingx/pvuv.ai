@@ -59,6 +59,8 @@ export interface IncomingEvent {
   rg?: number;
   /** dead clicks since the last report */
   dc?: number;
+  /** quick-back (<3s rapid bounce/back) count since the last report */
+  qb?: number;
   /** HTTP status code of the document (e.g. 404 for Not Found pages) */
   st?: number;
   /** optional app release/version tag (data-release) */
@@ -146,6 +148,7 @@ export interface EventRow {
   err_count: number | null;
   rage_count: number | null;
   dead_count: number | null;
+  quick_back_count: number | null;
   /** transport fingerprint (JA4-inspired, own implementation): keyed hash of
    *  TLS version|cipher|extensions-sha1|hello-length|http protocol. Server-
    *  observed, spoof-resistant; clusters sessions across rotating IPs. */
@@ -181,7 +184,7 @@ export const EVENT_COLUMNS = [
   'ft_source', 'ft_medium', 'ft_campaign', 'ft_referrer',
   'bot_score', 'verdict', 'bot_flags', 'score_stage', 'bot_category',
   'lcp_ms', 'cls', 'inp_ms', 'fcp_ms', 'ttfb_ms',
-  'err_count', 'rage_count', 'dead_count',
+  'err_count', 'rage_count', 'dead_count', 'quick_back_count',
   'tls_fp', 'tcp_rtt', 'http_protocol',
   'http_status', 'release', 'experiment', 'variant',
   'ts', 'created_at',
@@ -286,6 +289,8 @@ export const EVENT_LATE_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = 
   { name: 'release', ddl: 'TEXT' },
   { name: 'experiment', ddl: 'TEXT' },
   { name: 'variant', ddl: 'TEXT' },
+  // quick-back friction signal — migration 0023
+  { name: 'quick_back_count', ddl: 'INTEGER' },
 ];
 
 /** Minimal structural shape of what this helper needs from D1, so shared/ does
@@ -344,7 +349,7 @@ export function eventsTableDDL(suffix: string): string[] {
       score_stage TEXT DEFAULT 'realtime',
       bot_category TEXT,
       lcp_ms INTEGER, cls REAL, inp_ms INTEGER, fcp_ms INTEGER, ttfb_ms INTEGER,
-      err_count INTEGER, rage_count INTEGER, dead_count INTEGER,
+      err_count INTEGER, rage_count INTEGER, dead_count INTEGER, quick_back_count INTEGER,
       tls_fp TEXT, tcp_rtt INTEGER, http_protocol TEXT,
       http_status INTEGER, release TEXT, experiment TEXT, variant TEXT,
       ts INTEGER NOT NULL,
