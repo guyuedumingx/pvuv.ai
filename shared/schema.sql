@@ -60,7 +60,8 @@ CREATE TABLE sites (
   timezone        TEXT DEFAULT 'UTC',        -- display/aggregation tz, IMMUTABLE (added by 0004)
   engaged_seconds INTEGER NOT NULL DEFAULT 15, -- GA4 engagement dwell threshold, set at creation (added by 0006)
   shadow_until    INTEGER,                   -- record-only until this instant, then enforce ads (added by 0008)
-  public_token    TEXT                       -- non-NULL = read-only public dashboard enabled (added by 0016)
+  public_token    TEXT,                      -- non-NULL = read-only public dashboard enabled (added by 0016)
+  deleted_at      INTEGER                    -- non-NULL = soft-deleted into recycle bin (added by 0022)
 );
 
 -- raw events (monthly-partitioned; initial month 202607)
@@ -103,6 +104,8 @@ CREATE TABLE events_202607 (
   err_count INTEGER, rage_count INTEGER, dead_count INTEGER,
   -- transport fingerprint: JA4-inspired own-implementation hash + RTT + protocol (0018)
   tls_fp TEXT, tcp_rtt INTEGER, http_protocol TEXT,
+  -- 404 tracking, app release tag, and A/B experiment exposure fields (0022)
+  http_status INTEGER, release TEXT, experiment TEXT, variant TEXT,
   ts INTEGER NOT NULL,
   created_at INTEGER NOT NULL
 );
@@ -114,6 +117,7 @@ CREATE INDEX idx_ev202607_session ON events_202607(session_id);
 CREATE INDEX idx_ev202607_verdict ON events_202607(site_id, verdict, ts);
 CREATE INDEX idx_ev202607_path    ON events_202607(site_id, path);
 CREATE INDEX idx_ev202607_botcat ON events_202607(site_id, bot_category, ts);
+CREATE INDEX idx_ev202607_exp    ON events_202607(site_id, experiment, ts);
 
 -- sessions
 CREATE TABLE sessions (
@@ -250,3 +254,15 @@ CREATE TABLE ai_reports (
   site_id TEXT, period TEXT, kind TEXT,
   content TEXT, data_snapshot TEXT, created_at INTEGER
 );
+
+-- expected tracking plan events per site (migration 0022)
+CREATE TABLE tracking_plans (
+  site_id        TEXT NOT NULL,
+  event_name     TEXT NOT NULL,
+  description    TEXT,
+  required_props TEXT,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL,
+  PRIMARY KEY (site_id, event_name)
+);
+CREATE INDEX idx_tracking_plans_site ON tracking_plans(site_id, updated_at);

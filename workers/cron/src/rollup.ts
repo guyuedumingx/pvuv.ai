@@ -53,7 +53,7 @@ export async function runHourlyRollup(env: Env): Promise<void> {
   const idleCutoff = now - SESSION_IDLE_MS;
 
   const sites = await env.DB
-    .prepare("SELECT site_id, COALESCE(timezone, 'UTC') AS timezone FROM sites WHERE status = 'active'")
+    .prepare("SELECT site_id, COALESCE(timezone, 'UTC') AS timezone FROM sites WHERE status = 'active' AND deleted_at IS NULL")
     .all<{ site_id: string; timezone: string }>();
 
   for (const site of sites.results) {

@@ -8,6 +8,9 @@
  */
 
 const HOST_CANON: ReadonlyArray<[RegExp, string]> = [
+  [/^gemini\.google\.com$/, 'gemini.google.com'],
+  [/^notebooklm\.google\.com$/, 'notebooklm.google.com'],
+  [/^mail\.google\.com$/, 'mail.google.com'],
   [/(^|\.)google\.[a-z.]+$/, 'google.com'],
   [/^com\.google\.android\.googlequicksearchbox$/, 'google.com'],
   [/^com\.google\.android\.gm$/, 'mail.google.com'],
@@ -32,6 +35,15 @@ const HOST_CANON: ReadonlyArray<[RegExp, string]> = [
   [/(^|\.)chatgpt\.com$/, 'chatgpt.com'],
   [/^chat\.openai\.com$/, 'chatgpt.com'],
   [/(^|\.)perplexity\.ai$/, 'perplexity.ai'],
+  [/(^|\.)claude\.ai$/, 'claude.ai'],
+  [/^copilot\.(microsoft\.com|cloud\.microsoft)$/, 'copilot.microsoft.com'],
+  [/(^|\.)deepseek\.com$/, 'deepseek.com'],
+  [/(^|\.)grok\.com$/, 'grok.com'],
+  [/^kimi\.(com|moonshot\.cn)$/, 'kimi.com'],
+  [/(^|\.)doubao\.com$/, 'doubao.com'],
+  [/(^|\.)mistral\.ai$/, 'mistral.ai'],
+  [/(^|\.)qwen\.ai$/, 'qwen.ai'],
+  [/(^|\.)meta\.ai$/, 'meta.ai'],
   [/(^|\.)bilibili\.com$/, 'bilibili.com'],
   [/^b23\.tv$/, 'bilibili.com'],
   [/(^|\.)weibo\.(com|cn)$/, 'weibo.com'],

@@ -15,8 +15,11 @@
 
 import { FLAG, ALL_FLAGS, FAKE_SEARCH_MASK, searchRefDomainSql, type FlagName } from '../../../shared/flags';
 import { localYMD, localMidnightUtc, localDaySpan, addDays, weekdayMon0, dayStr, tzOffsetMs } from '../../../shared/tz';
-import { monthSuffix, RESERVED_EVENTS_SQL } from '../../../shared/events';
+import { monthSuffix, ensureEventColumns, RESERVED_EVENTS_SQL } from '../../../shared/events';
 import { CONFIG } from '../../../shared/config.gen';
+import { canonicalSource } from '../../../shared/source';
+import { AI_DOMAINS, isAiDomain } from '../../../shared/channel';
+import { matchBuiltinBot, isAiCrawlerCategory } from '../../../shared/botdir';
 
 // ---------------------------------------------------------------------------
 // periods: "7d" | "30d" | "90d" | calendar presets → inclusive day range
@@ -67,8 +70,31 @@ export function parsePeriod(raw: string | null, tz = 'UTC', now: number = Date.n
   let start: YMD = today;
   let end: YMD = today;
 
+  const custom = token.match(/^(?:custom:)?(\d{4}-\d{2}-\d{2})(?::|\.\.)(\d{4}-\d{2}-\d{2})$/);
   const rolling = token.match(/^(\d{1,4})d$/);
-  if (rolling) {
+  if (custom) {
+    const parseYmd = (s: string): YMD | null => {
+      const [y, m, d] = s.split('-').map(Number);
+      if (!y || m < 1 || m > 12 || d < 1 || d > 31) return null;
+      const dt = new Date(Date.UTC(y, m - 1, d));
+      if (dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+      return { y, m0: m - 1, d };
+    };
+    const s = parseYmd(custom[1]);
+    const e = parseYmd(custom[2]);
+    if (s && e) {
+      const sMs = Date.UTC(s.y, s.m0, s.d);
+      const eMs = Date.UTC(e.y, e.m0, e.d);
+      const lo = sMs <= eMs ? s : e;
+      const hi = sMs <= eMs ? e : s;
+      // cap span at 730 days to keep D1 queries bounded
+      const maxStart = addDays(hi.y, hi.m0, hi.d, -729);
+      start = Date.UTC(lo.y, lo.m0, lo.d) < Date.UTC(maxStart.y, maxStart.m0, maxStart.d) ? maxStart : lo;
+      end = hi;
+    } else {
+      start = addDays(today.y, today.m0, today.d, -29);
+    }
+  } else if (rolling) {
     const days = Math.min(parseInt(rolling[1], 10) || 30, 730);
     start = addDays(today.y, today.m0, today.d, -(days - 1));
   } else {
@@ -128,6 +154,8 @@ export async function siteTimezone(db: D1Database, siteId: string): Promise<stri
 // of after the TTL, and the TTL only covers the case where nothing can change.
 let partitionCache: { names: string[]; at: number } | null = null;
 const PARTITION_TTL_MS = 60_000;
+/** Partitions whose late columns (0013..0022) have been verified in this isolate. */
+const ensuredPartitions = new Set<string>();
 
 /** Existing events_YYYYMM tables overlapping a UTC [startTs, endTs) span. */
 async function eventTables(db: D1Database, startTs: number, endTs: number): Promise<string[]> {
@@ -143,9 +171,17 @@ async function eventTables(db: D1Database, startTs: number, endTs: number): Prom
   }
   const lo = monthSuffix(startTs);
   const hi = monthSuffix(endTs - 1);
-  return partitionCache!.names
+  const matched = partitionCache!.names
     .filter((n) => { const s = n.slice(7); return s >= lo && s <= hi; })
     .sort();
+  for (const tbl of matched) {
+    if (ensuredPartitions.has(tbl)) continue;
+    try {
+      await ensureEventColumns(db, tbl.slice(7));
+      ensuredPartitions.add(tbl);
+    } catch { /* non-fatal — table may be read-only or migrated by consumer */ }
+  }
+  return matched;
 }
 
 /** A UNION-ALL over month partitions scoped to one site + UTC span, so a
@@ -167,71 +203,89 @@ function unionOver(tables: string[], cols: string, siteId: string, startTs: numb
 
 /** `values` (optional) widens the match to any of several raw keys — the
  *  console sends it when one display row folds several stored sources
- *  (www.google.com + google.com.hk + google → "Google"). */
-export interface Filter { dim: string; value: string; values?: string[]; }
+ *  (www.google.com + google.com.hk + google → "Google").
+ *  `op` defaults to 'include'; 'exclude' negates the filter NULL-safely. */
+export interface Filter { dim: string; value: string; values?: string[]; op?: 'include' | 'exclude'; }
 
-/** dim → raw-events WHERE fragment (+binds). */
-const EVENT_FILTER: Record<string, (v: string) => { sql: string; binds: unknown[] }> = {
-  page: (v) => ({ sql: 'path = ?', binds: [v] }),
-  country: (v) => v === '(unknown)' ? { sql: 'country IS NULL', binds: [] } : { sql: 'country = ?', binds: [v] },
-  device: (v) => ({ sql: 'device_type = ?', binds: [v] }),
-  browser: (v) => v === '(unknown)' ? { sql: 'browser IS NULL', binds: [] } : { sql: 'browser = ?', binds: [v] },
-  os: (v) => v === '(unknown)' ? { sql: 'os IS NULL', binds: [] } : { sql: 'os = ?', binds: [v] },
-  region: (v) => v === '(unknown)' ? { sql: 'region IS NULL', binds: [] } : { sql: 'region = ?', binds: [v] },
-  city: (v) => v === '(unknown)' ? { sql: 'city IS NULL', binds: [] } : { sql: 'city = ?', binds: [v] },
+interface FilterCtx { siteId: string; startTs: number; endTs: number }
+
+/** dim → raw-events WHERE fragment (+binds). Every predicate is written so
+ *  wrapping it in `NOT (...)` for exclude filters preserves NULL rows rather
+ *  than dropping them under SQL three-valued logic. */
+const EVENT_FILTER: Record<string, (v: string, ctx?: FilterCtx) => { sql: string; binds: unknown[] }> = {
+  page: (v) => ({ sql: "COALESCE(path, '') = ?", binds: [v] }),
+  country: (v) => v === '(unknown)' ? { sql: "(country IS NULL OR country = '')", binds: [] } : { sql: "COALESCE(country, '') = ?", binds: [v] },
+  device: (v) => v === '(unknown)' ? { sql: "(device_type IS NULL OR device_type = '')", binds: [] } : { sql: "COALESCE(device_type, '') = ?", binds: [v] },
+  browser: (v) => v === '(unknown)' ? { sql: "(browser IS NULL OR browser = '')", binds: [] } : { sql: "COALESCE(browser, '') = ?", binds: [v] },
+  os: (v) => v === '(unknown)' ? { sql: "(os IS NULL OR os = '')", binds: [] } : { sql: "COALESCE(os, '') = ?", binds: [v] },
+  region: (v) => v === '(unknown)' ? { sql: "(region IS NULL OR region = '')", binds: [] } : { sql: "COALESCE(region, '') = ?", binds: [v] },
+  city: (v) => v === '(unknown)' ? { sql: "(city IS NULL OR city = '')", binds: [] } : { sql: "COALESCE(city, '') = ?", binds: [v] },
   source: (v) => v === '(direct)'
-    ? { sql: '(utm_source IS NULL AND ref_domain IS NULL)', binds: [] }
-    : { sql: 'COALESCE(utm_source, ref_domain) = ?', binds: [v] },
-  utm_campaign: (v) => ({ sql: 'utm_campaign = ?', binds: [v] }),
-  utm_medium: (v) => ({ sql: 'utm_medium = ?', binds: [v] }),
-  utm_term: (v) => ({ sql: 'utm_term = ?', binds: [v] }),
-  utm_content: (v) => ({ sql: 'utm_content = ?', binds: [v] }),
-  ft_source: (v) => ({ sql: 'ft_source = ?', binds: [v] }),
-  ft_medium: (v) => ({ sql: 'ft_medium = ?', binds: [v] }),
-  ft_campaign: (v) => ({ sql: 'ft_campaign = ?', binds: [v] }),
+    ? { sql: "(utm_source IS NULL AND ref_domain IS NULL)", binds: [] }
+    : { sql: "COALESCE(utm_source, ref_domain, '') = ?", binds: [v] },
+  channel: (v, ctx) => ctx
+    ? {
+        sql: "session_id IN (SELECT session_id FROM sessions WHERE site_id = ? AND started_at >= ? AND started_at < ? AND COALESCE(channel, '(unknown)') = ?)",
+        binds: [ctx.siteId, ctx.startTs - 86_400_000, ctx.endTs, v],
+      }
+    : { sql: '1=1', binds: [] },
+  utm_source: (v) => ({ sql: "COALESCE(utm_source, '') = ?", binds: [v] }),
+  utm_campaign: (v) => ({ sql: "COALESCE(utm_campaign, '') = ?", binds: [v] }),
+  utm_medium: (v) => ({ sql: "COALESCE(utm_medium, '') = ?", binds: [v] }),
+  utm_term: (v) => ({ sql: "COALESCE(utm_term, '') = ?", binds: [v] }),
+  utm_content: (v) => ({ sql: "COALESCE(utm_content, '') = ?", binds: [v] }),
+  ft_source: (v) => ({ sql: "COALESCE(ft_source, '') = ?", binds: [v] }),
+  ft_medium: (v) => ({ sql: "COALESCE(ft_medium, '') = ?", binds: [v] }),
+  ft_campaign: (v) => ({ sql: "COALESCE(ft_campaign, '') = ?", binds: [v] }),
 };
 
 /** dim → sessions WHERE fragment (+binds). Dims not stored on sessions
  *  (utm_term/content, ft_*) can't constrain session-derived metrics. */
-const SESSION_FILTER: Record<string, (v: string) => { sql: string; binds: unknown[] }> = {
-  page: (v) => ({ sql: 'entry_page = ?', binds: [v] }),
-  country: (v) => v === '(unknown)' ? { sql: 'country IS NULL', binds: [] } : { sql: 'country = ?', binds: [v] },
-  device: (v) => ({ sql: 'device_type = ?', binds: [v] }),
-  source: (v) => v === '(direct)' ? { sql: 'source IS NULL', binds: [] } : { sql: 'source = ?', binds: [v] },
-  utm_campaign: (v) => ({ sql: 'campaign = ?', binds: [v] }),
-  utm_medium: (v) => ({ sql: 'medium = ?', binds: [v] }),
+const SESSION_FILTER: Record<string, (v: string, ctx?: FilterCtx) => { sql: string; binds: unknown[] }> = {
+  page: (v) => ({ sql: "COALESCE(entry_page, '') = ?", binds: [v] }),
+  country: (v) => v === '(unknown)' ? { sql: "(country IS NULL OR country = '')", binds: [] } : { sql: "COALESCE(country, '') = ?", binds: [v] },
+  device: (v) => v === '(unknown)' ? { sql: "(device_type IS NULL OR device_type = '')", binds: [] } : { sql: "COALESCE(device_type, '') = ?", binds: [v] },
+  source: (v) => v === '(direct)' ? { sql: 'source IS NULL', binds: [] } : { sql: "COALESCE(source, '') = ?", binds: [v] },
+  channel: (v) => ({ sql: "COALESCE(channel, '(unknown)') = ?", binds: [v] }),
+  utm_source: (v) => ({ sql: "COALESCE(source, '') = ?", binds: [v] }),
+  utm_campaign: (v) => ({ sql: "COALESCE(campaign, '') = ?", binds: [v] }),
+  utm_medium: (v) => ({ sql: "COALESCE(medium, '') = ?", binds: [v] }),
 };
 
 /** Filterable dims the UI may send. */
 export const FILTERABLE = new Set(Object.keys(EVENT_FILTER));
 
 /** Build a combined AND WHERE fragment for the given target, optionally
- *  skipping one dim (used by breakdown so a dimension isn't self-filtered). */
+ *  skipping include-filters on one dim (used by breakdown so a dimension isn't
+ *  self-filtered when clicking an item; exclude-filters ALWAYS apply so
+ *  clicking ⊘ hides that row everywhere immediately). */
 function buildWhere(
-  map: Record<string, (v: string) => { sql: string; binds: unknown[] }>,
-  filters: Filter[], skipDim?: string,
+  map: Record<string, (v: string, ctx?: FilterCtx) => { sql: string; binds: unknown[] }>,
+  filters: Filter[], skipDim?: string, ctx?: FilterCtx,
 ): { sql: string; binds: unknown[] } {
   const parts: string[] = [];
   const binds: unknown[] = [];
   for (const f of filters) {
-    if (skipDim && f.dim === skipDim) continue;
+    if (skipDim && f.dim === skipDim && f.op !== 'exclude') continue;
     const fn = map[f.dim];
     if (!fn) continue; // dim not representable on this target → not constrained
     const vals = f.values && f.values.length ? f.values : [f.value];
-    const alts = vals.map(fn);
-    parts.push(alts.length === 1 ? alts[0].sql : `(${alts.map((a) => a.sql).join(' OR ')})`);
+    const alts = vals.map((v) => fn(v, ctx));
+    const expr = alts.length === 1 ? alts[0].sql : `(${alts.map((a) => a.sql).join(' OR ')})`;
+    parts.push(f.op === 'exclude' ? `NOT (${expr})` : expr);
     for (const a of alts) binds.push(...a.binds);
   }
   return { sql: parts.join(' AND '), binds };
 }
 
-const evFilter = (filters: Filter[], skipDim?: string) => buildWhere(EVENT_FILTER, filters, skipDim);
-const seFilter = (filters: Filter[], skipDim?: string) => buildWhere(SESSION_FILTER, filters, skipDim);
+const evFilter = (filters: Filter[], skipDim?: string, ctx?: FilterCtx) => buildWhere(EVENT_FILTER, filters, skipDim, ctx);
+const seFilter = (filters: Filter[], skipDim?: string, ctx?: FilterCtx) => buildWhere(SESSION_FILTER, filters, skipDim, ctx);
 
 /** Site-level pageview aggregates over a UTC span, live from raw events.
  *  Mirrors the rollup's definitions exactly (clean = verdict NOT bot/crawler). */
 interface SiteAgg {
   pv: number; uv: number; sessions: number;
+  uv_clean: number; uv_suspect: number; uv_bot: number; uv_crawler: number;
   clean_count: number; suspect_count: number; bot_count: number; crawler_count: number;
   conversions: number; revenue: number;
   // hot flag tallies (mirror rollup_site_daily columns) — computed in the same
@@ -239,18 +293,24 @@ interface SiteAgg {
   dc: number; zero: number; fake: number; search_ref: number;
 }
 const zeroAgg = (): SiteAgg => ({
-  pv: 0, uv: 0, sessions: 0, clean_count: 0, suspect_count: 0, bot_count: 0, crawler_count: 0,
+  pv: 0, uv: 0, sessions: 0,
+  uv_clean: 0, uv_suspect: 0, uv_bot: 0, uv_crawler: 0,
+  clean_count: 0, suspect_count: 0, bot_count: 0, crawler_count: 0,
   conversions: 0, revenue: 0, dc: 0, zero: 0, fake: 0, search_ref: 0,
 });
 async function eventsSiteAgg(db: D1Database, siteId: string, startTs: number, endTs: number, filters: Filter[] = []): Promise<SiteAgg> {
   const tables = await eventTables(db, startTs, endTs);
   if (tables.length === 0) return zeroAgg();
-  const ef = evFilter(filters);
+  const ef = evFilter(filters, undefined, { siteId, startTs, endTs });
   const u = unionOver(tables, 'event, visitor_id, session_id, verdict, revenue_usd, bot_flags, ref_domain', siteId, startTs, endTs, ef.sql, ef.binds);
   const row = await db.prepare(`
     SELECT
       COALESCE(SUM(event = 'pageview'), 0) AS pv,
       COUNT(DISTINCT CASE WHEN event = 'pageview' THEN visitor_id END) AS uv,
+      COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'clean' THEN visitor_id END) AS uv_clean,
+      COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'suspect' THEN visitor_id END) AS uv_suspect,
+      COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'bot' THEN visitor_id END) AS uv_bot,
+      COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'crawler' THEN visitor_id END) AS uv_crawler,
       COUNT(DISTINCT CASE WHEN event = 'pageview' THEN session_id END) AS sessions,
       COALESCE(SUM(event = 'pageview' AND verdict = 'clean'), 0) AS clean_count,
       COALESCE(SUM(event = 'pageview' AND verdict = 'suspect'), 0) AS suspect_count,
@@ -477,6 +537,8 @@ export async function overview(db: D1Database, siteId: string, period: Period, f
   return {
     period: { start: period.start, end: period.end },
     pv: ev.pv, uv: ev.uv, sessions: ev.sessions,
+    uv_clean: ev.uv_clean, uv_suspect: ev.uv_suspect,
+    uv_bot: ev.uv_bot, uv_crawler: ev.uv_crawler,
     bounce_rate: s.bounce_rate, bounce_rate_single: s.bounce_rate_single,
     avg_duration_ms: s.avg_duration_ms, visit_duration_ms: s.visit_duration_ms,
     clean_count: ev.clean_count, suspect_count: ev.suspect_count,
@@ -490,10 +552,11 @@ export async function overview(db: D1Database, siteId: string, period: Period, f
 // ---------------------------------------------------------------------------
 
 /** Distinct human visitors + pageviews in the last `windowMin` minutes, with a
- *  per-minute pageview sparkline. Always live (independent of the period). */
+ *  per-minute pageview sparkline plus a 5-minute active count (`online_5m`). */
 export async function realtime(db: D1Database, siteId: string, now: number, windowMin = 30) {
   const startTs = now - windowMin * 60_000;
-  const empty = { window_minutes: windowMin, online: 0, pageviews: 0, minutes: new Array(windowMin).fill(0) };
+  const start5m = now - 5 * 60_000;
+  const empty = { window_minutes: windowMin, online: 0, online_5m: 0, pageviews: 0, minutes: new Array(windowMin).fill(0) };
   const tables = await eventTables(db, startTs, now + 1);
   if (tables.length === 0) return empty;
   // The clean-only predicate is pushed into the partition scan (every figure on
@@ -501,12 +564,6 @@ export async function realtime(db: D1Database, siteId: string, now: number, wind
   // rather than carried into the aggregate.
   const u = unionOver(tables, 'event, visitor_id, ts', siteId, startTs, now + 1, "verdict NOT IN ('bot','crawler')");
 
-  // ONE statement, ONE scan. The totals and the sparkline used to be two
-  // queries over the same 30-minute window — the same rows read twice, two
-  // round-trips, and together the most database time of any pair on the
-  // dashboard. A materialised CTE reads the window once and both aggregates
-  // run off the temp table; the two result shapes are stitched back together
-  // with a compound SELECT and told apart by the sentinel m = -1.
   const rows = await db.prepare(`
     WITH ev AS MATERIALIZED (${u.sql})
     SELECT -1 AS m,
@@ -514,19 +571,26 @@ export async function realtime(db: D1Database, siteId: string, now: number, wind
            COALESCE(SUM(event = 'pageview'), 0) AS pv
       FROM ev
     UNION ALL
+    SELECT -2 AS m,
+           COUNT(DISTINCT CASE WHEN ts >= ? THEN visitor_id END) AS n,
+           0 AS pv
+      FROM ev
+    UNION ALL
     SELECT CAST((ts - ?) / 60000 AS INTEGER) AS m, COUNT(*) AS n, 0 AS pv
       FROM ev WHERE event = 'pageview'
      GROUP BY m
-  `).bind(...u.binds, startTs).all<{ m: number; n: number; pv: number }>();
+  `).bind(...u.binds, start5m, startTs).all<{ m: number; n: number; pv: number }>();
 
   const minutes = new Array(windowMin).fill(0);
   let online = 0;
+  let online5m = 0;
   let pageviews = 0;
   for (const r of rows.results) {
     if (r.m === -1) { online = r.n; pageviews = r.pv; }
+    else if (r.m === -2) { online5m = r.n; }
     else if (r.m >= 0 && r.m < windowMin) minutes[r.m] = r.n;
   }
-  return { window_minutes: windowMin, online, pageviews, minutes };
+  return { window_minutes: windowMin, online, online_5m: online5m, pageviews, minutes };
 }
 
 // ---------------------------------------------------------------------------
@@ -535,7 +599,7 @@ export async function realtime(db: D1Database, siteId: string, now: number, wind
 
 const TS_METRICS = new Set([
   'pv', 'uv', 'sessions', 'bounce_rate', 'bounce_rate_single',
-  'avg_duration_ms', 'visit_duration_ms', 'pv_per_visitor',
+  'avg_duration_ms', 'visit_duration_ms', 'pv_per_visitor', 'human_share',
   'bot_count', 'suspect_count', 'crawler_count', 'clean_count',
 ]);
 const TS_INTERVALS = new Set(['minute', 'hour', 'day', 'week', 'month']);
@@ -581,6 +645,7 @@ function metricOf(a: Acc, metric: string): number | null {
     case 'avg_duration_ms': return a.dur_den ? Math.round(a.dur_num / a.dur_den) : null;
     case 'visit_duration_ms': return a.vdur_den ? Math.round(a.vdur_num / a.vdur_den) : null;
     case 'pv_per_visitor': return a.uv ? Math.round((a.pv / a.uv) * 100) / 100 : null;
+    case 'human_share': return a.pv ? Math.round(((a.clean + a.suspect) / a.pv) * 1e4) / 1e4 : null;
     default: return 0;
   }
 }
@@ -627,8 +692,9 @@ async function subDaySeries(db: D1Database, siteId: string, period: Period, inte
   const n = Math.round((period.endTs - period.startTs) / step);
   if (n > 2000) throw new ApiError(400, 'range too large for this interval');
   const accs = Array.from({ length: n }, emptyAcc);
-  const ef = evFilter(filters);
-  const sf = seFilter(filters);
+  const fctx = { siteId, startTs: period.startTs, endTs: period.endTs };
+  const ef = evFilter(filters, undefined, fctx);
+  const sf = seFilter(filters, undefined, fctx);
 
   const tables = await eventTables(db, period.startTs, period.endTs);
   if (tables.length) {
@@ -820,8 +886,9 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
   limit = Math.min(Math.max(Number.isFinite(limit) ? limit : 20, 1), 1000); // NaN → default; cap high so full-data exports aren't truncated
   // active filters narrow every row; the grouped dim itself is excluded so the
   // list still shows all of its values within the other filters.
-  const ef = evFilter(filters, dim);
-  const sf = seFilter(filters, dim);
+  const fctx = { siteId, startTs: period.startTs, endTs: period.endTs };
+  const ef = evFilter(filters, dim, fctx);
+  const sf = seFilter(filters, dim, fctx);
 
   // referrer drill-down: the specific referring URLs behind ONE source (the
   // `key`), from the live sessions table. '(direct)' means no referrer.
@@ -884,8 +951,8 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
       WHERE site_id = ? AND is_bounce = 1 AND started_at >= ? AND started_at < ?${narrow.sql}${sf.sql ? ` AND ${sf.sql}` : ''}
       GROUP BY entry_host, entry_page
     `).bind(siteId, period.startTs, period.endTs, ...narrow.binds, ...sf.binds).all<{ hostname: string; path: string; bounces: number }>();
-    const bmap = new Map(bounceRows.results.map((r) => [`${r.hostname} ${r.path}`, r.bounces]));
-    const rows = res.results.map((r) => ({ ...r, bounces: bmap.get(`${r.hostname} ${r.path}`) ?? 0 }));
+    const bmap = new Map(bounceRows.results.map((r) => [`${r.hostname}\0${r.path}`, r.bounces]));
+    const rows = res.results.map((r) => ({ ...r, bounces: bmap.get(`${r.hostname}\0${r.path}`) ?? 0 }));
     return { dim, rows };
   }
 
@@ -914,7 +981,7 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
   // (only rows actually tagged with that param; the huge untagged bucket is
   // excluded). utm_source/utm_campaign come from the sessions table above.
   const EVENT_DIMS: Record<string, string> = {
-    utm_medium: 'utm_medium', utm_term: 'utm_term', utm_content: 'utm_content',
+    utm_source: 'utm_source', utm_medium: 'utm_medium', utm_term: 'utm_term', utm_content: 'utm_content',
     ft_source: 'ft_source', ft_medium: 'ft_medium', ft_campaign: 'ft_campaign',
     // crawler category from the imported directory (§6.6). NULL/'' is excluded
     // by the shared predicate below, so this lists only identified crawlers —
@@ -997,6 +1064,95 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
     return { dim, rows: rows.results };
   }
 
+  // 404 pages: pageviews carrying http_status = 404 OR explicit '404' events,
+  // with top referring URL so the owner can fix broken links immediately.
+  if (dim === 'page_404' || dim === '404') {
+    const tables = await eventTables(db, period.startTs, period.endTs);
+    if (tables.length === 0) return { dim, rows: [] };
+    const extra = `(http_status = 404 OR event = '404')${ef.sql ? ` AND ${ef.sql}` : ''}`;
+    const u = unionOver(tables, 'hostname, path, visitor_id, verdict, referrer', siteId, period.startTs, period.endTs, extra, ef.binds);
+    const rows = await db.prepare(`
+      SELECT path, hostname,
+             COUNT(*) AS pv,
+             COUNT(DISTINCT visitor_id) AS uv,
+             COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS pv_clean,
+             MAX(CASE WHEN referrer IS NOT NULL AND referrer != '' THEN referrer END) AS top_referrer
+      FROM (${u.sql})
+      GROUP BY hostname, path ORDER BY pv DESC LIMIT ?
+    `).bind(...u.binds, limit).all();
+    return { dim, rows: rows.results };
+  }
+
+  // AI assistants referrals: sessions whose channel = 'ai' OR whose source
+  // matches a known AI assistant domain (ChatGPT, Perplexity, Claude, Gemini,
+  // Copilot, DeepSeek, Grok, Kimi, etc.).
+  if (dim === 'ai_assistant') {
+    const aiPlaceholders = AI_DOMAINS.map(() => '?').join(',');
+    const rows = await db.prepare(`
+      SELECT COALESCE(source, '(unknown)') AS key,
+             COALESCE(SUM(pageviews), 0) AS pv,
+             COUNT(DISTINCT visitor_id) AS uv,
+             COUNT(*) AS sessions,
+             COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN pageviews ELSE 0 END), 0) AS pv_clean
+      FROM sessions
+      WHERE site_id = ? AND started_at >= ? AND started_at < ?
+        AND (channel = 'ai' OR LOWER(COALESCE(source, '')) IN (${aiPlaceholders}))
+        ${sf.sql ? ` AND ${sf.sql}` : ''}
+      GROUP BY key ORDER BY pv DESC LIMIT ?
+    `).bind(siteId, period.startTs, period.endTs, ...AI_DOMAINS, ...sf.binds, limit).all<{
+      key: string; pv: number; uv: number; sessions: number; pv_clean: number;
+    }>();
+    // canonicalize and merge legacy host variants (chat.openai.com -> chatgpt.com)
+    const merged = new Map<string, { key: string; pv: number; uv: number; sessions: number; pv_clean: number }>();
+    for (const r of rows.results) {
+      const c = canonicalSource(r.key) || r.key;
+      const cur = merged.get(c);
+      if (!cur) merged.set(c, { ...r, key: c });
+      else { cur.pv += r.pv; cur.uv += r.uv; cur.sessions += r.sessions; cur.pv_clean += r.pv_clean; }
+    }
+    return { dim, rows: [...merged.values()].sort((a, b) => b.pv - a.pv).slice(0, limit) };
+  }
+
+  // AI crawlers & verified bots: merges JS-observed crawlers (events_YYYYMM)
+  // with Cloudflare edge HTML user agents (rollup_edge_agent_daily) so both
+  // JS-executing and HTML-only AI crawlers (GPTBot, ClaudeBot, PerplexityBot,
+  // OAI-SearchBot, Applebot-Extended, Bytespider, Verified Googlebot) show up.
+  if (dim === 'ai_crawler') {
+    type CrawlerRow = { key: string; category: string; pv: number; uv: number; edge_requests: number; ai: boolean };
+    const map = new Map<string, CrawlerRow>();
+    const add = (key: string, category: string, pv: number, uv: number, edgeReq: number) => {
+      const cur = map.get(key);
+      if (!cur) map.set(key, { key, category, pv, uv, edge_requests: edgeReq, ai: isAiCrawlerCategory(category) });
+      else { cur.pv += pv; cur.uv += uv; cur.edge_requests += edgeReq; }
+    };
+    const tables = await eventTables(db, period.startTs, period.endTs);
+    if (tables.length > 0) {
+      const u = unionOver(tables, 'bot_category, verdict, visitor_id', siteId, period.startTs, period.endTs,
+        `event = 'pageview' AND (bot_category IS NOT NULL AND bot_category != '' OR verdict = 'crawler')${ef.sql ? ` AND ${ef.sql}` : ''}`, ef.binds);
+      const evRows = await db.prepare(`
+        SELECT COALESCE(NULLIF(bot_category, ''), 'crawler') AS cat,
+               COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv
+        FROM (${u.sql}) GROUP BY cat ORDER BY pv DESC LIMIT 40
+      `).bind(...u.binds).all<{ cat: string; pv: number; uv: number }>();
+      for (const r of evRows.results) add(r.cat, r.cat, r.pv, r.uv, 0);
+    }
+    try {
+      const edgeAgents = await db.prepare(`
+        SELECT user_agent, COALESCE(SUM(requests), 0) AS reqs
+        FROM rollup_edge_agent_daily WHERE site_id = ? AND day BETWEEN ? AND ?
+        GROUP BY user_agent ORDER BY reqs DESC LIMIT 120
+      `).bind(siteId, period.start, period.end).all<{ user_agent: string; reqs: number }>();
+      for (const a of edgeAgents.results) {
+        const hit = matchBuiltinBot(a.user_agent);
+        if (hit) add(hit.name, hit.category, 0, 0, a.reqs);
+      }
+    } catch { /* edge table optional */ }
+    const rows = [...map.values()]
+      .sort((a, b) => (b.pv + b.edge_requests) - (a.pv + a.edge_requests))
+      .slice(0, limit);
+    return { dim, rows };
+  }
+
   // goals: custom (non-lifecycle) event names — fires, visitors, revenue
   if (dim === 'goal') {
     const tables = await eventTables(db, period.startTs, period.endTs);
@@ -1023,7 +1179,7 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
 // ---------------------------------------------------------------------------
 
 export async function quality(db: D1Database, siteId: string, period: Period, filters: Filter[] = []) {
-  const ef = evFilter(filters);
+  const ef = evFilter(filters, undefined, { siteId, startTs: period.startTs, endTs: period.endTs });
   // verdict totals: live from raw events over the whole span
   const ev = await eventsSiteAgg(db, siteId, period.startTs, period.endTs, filters);
   const totals = { clean: ev.clean_count, suspect: ev.suspect_count, bot: ev.bot_count, crawler: ev.crawler_count };
@@ -1220,22 +1376,48 @@ export async function anomalies(db: D1Database, siteId: string, limit = 40) {
 
 export interface FunnelStep { type: 'page' | 'event'; value: string }
 
+export interface FunnelOptions {
+  breakdown?: string | null;
+  /** 'ordered' (default: t0 <= t1 <= ... <= tk) or 'any' (all steps 0..k matched in any order) */
+  order?: 'ordered' | 'any' | string | null;
+  /** conversion window from step 0: 'period' (default) | '1h' | '1d' | '7d' | '30d' */
+  window?: 'period' | '1h' | '1d' | '7d' | '30d' | string | null;
+  /** 'clean' (verdict='clean', default) or 'human' (verdict NOT IN ('bot','crawler')) */
+  traffic?: 'clean' | 'human' | string | null;
+  /** 'all' (default) or 'new' (first_seen within this period) */
+  visitors?: 'all' | 'new' | string | null;
+}
+
+const FUNNEL_WINDOW_MS: Record<string, number> = {
+  '1h': 3_600_000,
+  '1d': 86_400_000,
+  '7d': 7 * 86_400_000,
+  '30d': 30 * 86_400_000,
+};
+
 /** Event columns the funnel CTE needs: step matching, the behaviour deltas that
  *  explain a drop, and the dimensions a segment breakdown can group by. */
 const FUNNEL_EV_COLS = [
   'visitor_id', 'ts', 'event', 'path', 'duration_ms', 'scroll_depth',
   'err_count', 'rage_count', 'dead_count',
-  'country', 'device_type', 'browser', 'os', 'utm_source', 'ref_domain',
+  'country', 'device_type', 'browser', 'os',
+  'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'ref_domain',
+  'release', 'props',
 ].join(', ');
 
 /** Segment dimensions a funnel can be broken down by (all live on the event
  *  row, so one CTE covers them). A visitor's value is the FIRST one seen. */
 const FUNNEL_SEG: Record<string, string> = {
   source: "COALESCE(utm_source, ref_domain, '(direct)')",
-  country: "COALESCE(country, '(unknown)')",
-  device: "COALESCE(device_type, '(unknown)')",
-  browser: "COALESCE(browser, '(unknown)')",
-  os: "COALESCE(os, '(unknown)')",
+  medium: "COALESCE(NULLIF(utm_medium, ''), '(none)')",
+  campaign: "COALESCE(NULLIF(utm_campaign, ''), '(none)')",
+  keyword: "COALESCE(NULLIF(utm_term, ''), '(none)')",
+  landing: "COALESCE(NULLIF(path, ''), '(unknown)')",
+  country: "COALESCE(NULLIF(country, ''), '(unknown)')",
+  device: "COALESCE(NULLIF(device_type, ''), '(unknown)')",
+  browser: "COALESCE(NULLIF(browser, ''), '(unknown)')",
+  os: "COALESCE(NULLIF(os, ''), '(unknown)')",
+  release: "COALESCE(NULLIF(release, ''), NULLIF(json_extract(props, '$.release'), ''), '(none)')",
 };
 export const FUNNEL_BREAKDOWNS = Object.keys(FUNNEL_SEG);
 
@@ -1247,30 +1429,46 @@ const firstBy = (expr: string, cond?: string) =>
 /** SQL that matches one funnel step (one bind: the step value). */
 const stepMatch = (s: FunnelStep) => (s.type === 'page' ? "event = 'pageview' AND path = ?" : 'event = ?');
 
-/** "Reached step k" — every step up to k matched, in non-decreasing time. */
-function reachedSQL(k: number): string {
+/** "Reached step k" — ordered or any-order, optionally bounded by a conversion window. */
+function reachedSQL(k: number, order: 'ordered' | 'any', windowMs: number | null): string {
   const c = ['t0 IS NOT NULL'];
-  for (let j = 1; j <= k; j++) c.push(`t${j} IS NOT NULL`, `t${j} >= t${j - 1}`);
+  for (let j = 1; j <= k; j++) {
+    c.push(`t${j} IS NOT NULL`);
+    if (order === 'ordered') {
+      c.push(`t${j} >= t${j - 1}`);
+      if (windowMs != null) c.push(`(t${j} - t0) <= ${windowMs}`);
+    } else if (windowMs != null) {
+      c.push(`ABS(t${j} - t0) <= ${windowMs}`);
+    }
+  }
   return c.join(' AND ');
 }
 
-/**
- * Shared CTE head for every funnel query: the period's clean events, one row
- * per visitor carrying the timestamp `t{i}` and page `p{i}` at which they
- * matched each step, and `last_step` = the furthest step they reached (-1 =
- * never entered).
- *
- * Conversion is measured over CLEAN traffic only — bot and crawler hits are
- * excluded exactly as they are for goals, revenue and conversion timing, so a
- * scraped funnel can't quietly inflate the top of it.
- */
+function normalizeFunnelOpts(opts: FunnelOptions = {}) {
+  const order: 'ordered' | 'any' = opts.order === 'any' ? 'any' : 'ordered';
+  const windowKey = opts.window && opts.window in FUNNEL_WINDOW_MS ? opts.window : 'period';
+  const windowMs = windowKey in FUNNEL_WINDOW_MS ? FUNNEL_WINDOW_MS[windowKey] : null;
+  const traffic: 'clean' | 'human' = opts.traffic === 'human' ? 'human' : 'clean';
+  const visitors: 'all' | 'new' = opts.visitors === 'new' ? 'new' : 'all';
+  const segDim = opts.breakdown && FUNNEL_SEG[opts.breakdown] ? opts.breakdown : null;
+  return { order, windowKey, windowMs, traffic, visitors, segDim };
+}
+
 function funnelCte(
   steps: FunnelStep[], tables: string[], siteId: string, period: Period,
-  filters: Filter[], segDim?: string,
+  filters: Filter[], opts: FunnelOptions = {}, segDim?: string | null,
 ): { sql: string; binds: unknown[] } {
-  const ef = evFilter(filters);
-  const where = ef.sql ? `verdict NOT IN ('bot','crawler') AND ${ef.sql}` : "verdict NOT IN ('bot','crawler')";
-  const u = unionOver(tables, FUNNEL_EV_COLS, siteId, period.startTs, period.endTs, where, ef.binds);
+  const norm = normalizeFunnelOpts(opts);
+  const ef = evFilter(filters, undefined, { siteId, startTs: period.startTs, endTs: period.endTs });
+  const conds: string[] = [];
+  const extraBinds: unknown[] = [];
+  conds.push(norm.traffic === 'human' ? "verdict NOT IN ('bot','crawler')" : "verdict = 'clean'");
+  if (norm.visitors === 'new') {
+    conds.push('visitor_id IN (SELECT visitor_id FROM visitor_profiles WHERE site_id = ? AND first_seen >= ? AND first_seen < ?)');
+    extraBinds.push(siteId, period.startTs, period.endTs);
+  }
+  if (ef.sql) { conds.push(ef.sql); extraBinds.push(...ef.binds); }
+  const u = unionOver(tables, FUNNEL_EV_COLS, siteId, period.startTs, period.endTs, conds.join(' AND '), extraBinds);
 
   const binds: unknown[] = [...u.binds];
   const cols: string[] = [];
@@ -1283,14 +1481,17 @@ function funnelCte(
   });
   cols.push(`${firstBy("COALESCE(country,'')")} AS v_country`);
   cols.push(`${firstBy("COALESCE(device_type,'')")} AS v_device`);
-  if (segDim) cols.push(`${firstBy(FUNNEL_SEG[segDim])} AS seg`);
+  if (segDim) {
+    const segCond = segDim === 'landing' ? "event = 'pageview'" : undefined;
+    cols.push(`${firstBy(FUNNEL_SEG[segDim], segCond)} AS seg`);
+  }
 
   const ladder = steps.map((_, i) => i).reverse()
-    .map((k) => `WHEN ${reachedSQL(k)} THEN ${k}`).join(' ');
+    .map((k) => `WHEN ${reachedSQL(k, norm.order, norm.windowMs)} THEN ${k}`).join(' ');
 
   return {
     binds,
-    sql: `WITH ev AS (${u.sql}),
+    sql: `WITH RECURSIVE ev AS (${u.sql}),
       per AS (SELECT visitor_id, ${cols.join(', ')} FROM ev GROUP BY visitor_id),
       reach AS (SELECT *, CASE ${ladder} ELSE -1 END AS last_step FROM per)`,
   };
@@ -1304,60 +1505,45 @@ export interface FunnelFriction {
   rage: number; dead: number; err: number;
 }
 
-/**
- * Ordered conversion funnel (M3), now answering *why* as well as *how many*.
- * A step is { type:'page', value:'/path' } or { type:'event', value:'signup' }.
- * A visitor reaches step k when the FIRST occurrence of each step 0..k is
- * non-decreasing in time (t0 ≤ t1 ≤ … ≤ tk) — "first-occurrence" ordering,
- * computed entirely in SQL.
- *
- * Per step it returns:
- *   visitors       — reached this step
- *   dropped        — reached this step and never the next one
- *   median_gap_ms  — from the previous step (hesitation vs friction)
- *   friction       — what the people who dropped here actually did on this
- *                    step's page: dwell, scroll depth, and the frustration
- *                    signals the SDK collects (rage clicks, dead clicks, JS
- *                    errors). This is the part that turns "we lose 61% here"
- *                    into "and 23% of them rage-clicked", which is what an
- *                    optimisation (human or AI) can act on.
- *
- * With `breakdown` it also returns the same ladder per segment (traffic
- * source / country / device / browser / OS), so a step that only leaks for
- * one segment is visible instead of averaged away.
- */
 export async function funnel(
   db: D1Database, siteId: string, period: Period, steps: FunnelStep[],
-  filters: Filter[] = [], opts: { breakdown?: string | null } = {},
+  filters: Filter[] = [], opts: FunnelOptions = {},
 ) {
   const clean = steps
     .filter((s) => s && (s.type === 'page' || s.type === 'event') && typeof s.value === 'string' && s.value)
     .slice(0, 8);
   if (clean.length < 2) throw new ApiError(400, 'funnel needs 2–8 steps');
-  const segDim = opts.breakdown && FUNNEL_SEG[opts.breakdown] ? opts.breakdown : null;
+  const norm = normalizeFunnelOpts(opts);
+  const segDim = norm.segDim;
 
   const empty = {
     steps: clean.map((s) => ({ ...s, visitors: 0, dropped: 0, median_gap_ms: null, friction: null })),
-    breakdown: null, clean_only: true,
+    breakdown: null,
+    clean_only: norm.traffic === 'clean',
+    options: { order: norm.order, window: norm.windowKey, traffic: norm.traffic, visitors: norm.visitors },
   };
   const tables = await eventTables(db, period.startTs, period.endTs);
   if (tables.length === 0) return empty;
 
   const N = clean.length;
-  const cte = funnelCte(clean, tables, siteId, period, filters);
+  const cte = funnelCte(clean, tables, siteId, period, filters, opts);
 
-  // ── counts per step + median gap from the previous step, in one pass.
-  // NTILE(2) splits each step's gaps in half; the max of the lower half is the
-  // median (same trick vitals() uses for p75, and it needs no window funcs D1
-  // lacks).
-  const cnt = clean.map((_, i) => `SELECT ${i} AS i, SUM(last_step >= ${i}) AS c FROM reach`).join(' UNION ALL ');
-  const gaps = clean.slice(1).map((_, k) => {
+  const gapCase = clean.slice(1).map((_, k) => {
     const i = k + 1;
-    return `SELECT ${i} AS i, t${i} - t${i - 1} AS gp FROM reach WHERE last_step >= ${i}`;
-  }).join(' UNION ALL ');
+    const expr = norm.order === 'any' ? `ABS(r.t${i} - r.t${i - 1})` : `r.t${i} - r.t${i - 1}`;
+    return `WHEN ${i} THEN ${expr}`;
+  }).join(' ');
   const ladderRows = await db.prepare(`${cte.sql},
-    cnt AS (${cnt}),
-    g AS (${gaps}),
+    idx(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM idx WHERE i < ${N - 1}),
+    cnt AS (
+      SELECT idx.i AS i, COALESCE(SUM(CASE WHEN r.last_step >= idx.i THEN 1 ELSE 0 END), 0) AS c
+      FROM idx LEFT JOIN reach r ON r.last_step >= idx.i
+      GROUP BY idx.i
+    ),
+    g AS (
+      SELECT idx.i AS i, CASE idx.i ${gapCase} END AS gp
+      FROM idx JOIN reach r ON idx.i >= 1 AND r.last_step >= idx.i
+    ),
     gm AS (SELECT i, MAX(CASE WHEN q <= 1 THEN gp END) AS med
            FROM (SELECT i, gp, NTILE(2) OVER (PARTITION BY i ORDER BY gp) AS q FROM g)
            GROUP BY i)
@@ -1368,10 +1554,6 @@ export async function funnel(
   const gapMs: Array<number | null> = new Array(N).fill(null);
   for (const r of ladderRows.results) { counts[r.i] = r.c ?? 0; gapMs[r.i] = r.med ?? null; }
 
-  // ── friction: for the visitors who stopped at step i, aggregate their
-  // behaviour on THAT step's page from the step's timestamp onward. The
-  // behaviour columns arrived with migration 0017, so a partition older than
-  // it makes this fail — the funnel itself must still work, hence the catch.
   const frictionByStep = new Map<number, FunnelFriction>();
   try {
     const pathCase = clean.map((_, i) => `WHEN ${i} THEN r.p${i}`).join(' ');
@@ -1413,15 +1595,13 @@ export async function funnel(
     visitors: counts[i],
     dropped: i < N - 1 ? Math.max(counts[i] - counts[i + 1], 0) : 0,
     median_gap_ms: gapMs[i],
-    // friction belongs to the people who LEFT here, so the final step (which
-    // nobody can drop out of) never carries one
     friction: i < N - 1 ? frictionByStep.get(i) ?? null : null,
   }));
 
   // ── optional per-segment ladder
   let breakdown: { dim: string; rows: Array<{ key: string; counts: number[]; conv: number }> } | null = null;
   if (segDim) {
-    const segCte = funnelCte(clean, tables, siteId, period, filters, segDim);
+    const segCte = funnelCte(clean, tables, siteId, period, filters, opts, segDim);
     const sums = clean.map((_, i) => `SUM(last_step >= ${i}) AS c${i}`).join(', ');
     const rows = await db.prepare(`${segCte.sql}
       SELECT COALESCE(NULLIF(seg, ''), '(unknown)') AS key, ${sums}
@@ -1436,17 +1616,17 @@ export async function funnel(
     };
   }
 
-  return { steps: stepsOut, breakdown, clean_only: true };
+  return {
+    steps: stepsOut,
+    breakdown,
+    clean_only: norm.traffic === 'clean',
+    options: { order: norm.order, window: norm.windowKey, traffic: norm.traffic, visitors: norm.visitors },
+  };
 }
 
-/**
- * The visitors who reached one funnel step and never the next — the list
- * behind a drop-off number, so the trail of a real person who gave up is one
- * click away (the journey page renders it).
- */
 export async function funnelDropoff(
   db: D1Database, siteId: string, period: Period, steps: FunnelStep[],
-  stepIndex: number, filters: Filter[] = [], limit = 50,
+  stepIndex: number, filters: Filter[] = [], limit = 50, opts: FunnelOptions = {},
 ) {
   const clean = steps
     .filter((s) => s && (s.type === 'page' || s.type === 'event') && typeof s.value === 'string' && s.value)
@@ -1458,7 +1638,7 @@ export async function funnelDropoff(
   const tables = await eventTables(db, period.startTs, period.endTs);
   if (tables.length === 0) return { step: i, rows: [] };
 
-  const cte = funnelCte(clean, tables, siteId, period, filters);
+  const cte = funnelCte(clean, tables, siteId, period, filters, opts);
   const rows = await db.prepare(`${cte.sql}
     SELECT visitor_id, t${i} AS reached_at, v_country AS country, v_device AS device_type
     FROM reach WHERE last_step = ${i} ORDER BY reached_at DESC LIMIT ?
@@ -1559,7 +1739,7 @@ export async function vitals(db: D1Database, siteId: string, period: Period, fil
   const tables = await eventTables(db, period.startTs, period.endTs);
   const empty = { metrics: {}, pages: [], samples: 0 };
   if (tables.length === 0) return empty;
-  const ef = evFilter(filters);
+  const ef = evFilter(filters, undefined, { siteId, startTs: period.startTs, endTs: period.endTs });
   // one measured load per row: behavior carriers (pulse or leave) that carried
   // at least one vital, from traffic not judged bot/crawler
   const base = `event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler')
@@ -1619,7 +1799,7 @@ export async function traffic(
     conds.push('bot_score >= ?');
     binds.push(opts.minScore);
   }
-  const ef = evFilter(filters);
+  const ef = evFilter(filters, undefined, { siteId, startTs: period.startTs, endTs: period.endTs });
   if (ef.sql) { conds.push(ef.sql); binds.push(...ef.binds); }
 
   // Aggregate by VISITOR (not per event): worst score/verdict, OR'd evidence
@@ -2076,6 +2256,934 @@ export async function edge(db: D1Database, siteId: string, period: Period) {
     },
     days,
     agents: agentRows.results,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// GET /sites/:id/growth — Phase 2: Channel growth, compare, arrival, milestones
+// ---------------------------------------------------------------------------
+
+export interface GrowthOptions {
+  range?: string | null;   // 'launch' | '30d' | '90d' | '180d' | 'period'
+  metric?: string | null;  // 'uv' | 'pv'
+  mode?: string | null;    // 'daily' | 'avg7' | 'cumulative'
+  scale?: string | null;   // 'actual' | 'peak'
+}
+
+export async function growth(
+  db: D1Database, siteId: string, period: Period, opts: GrowthOptions = {},
+) {
+  const tz = period.tz || 'UTC';
+  const now = period.now;
+  const todayYmd = localYMD(now, tz);
+  const todayStr = dayStr(todayYmd.y, todayYmd.m0, todayYmd.d);
+
+  const range = ['launch', '30d', '90d', '180d', 'period'].includes(opts.range ?? '') ? opts.range! : 'launch';
+  const metric = opts.metric === 'pv' ? 'pv' : 'uv';
+  const mode = ['daily', 'avg7', 'cumulative'].includes(opts.mode ?? '') ? opts.mode! : 'daily';
+  const scale = opts.scale === 'peak' ? 'peak' : 'actual';
+
+  // Discover launch date from earliest observed data (rollup, sessions, or site.created_at)
+  const [siteRow, minRollup, minSess] = await Promise.all([
+    db.prepare('SELECT created_at FROM sites WHERE site_id = ?').bind(siteId).first<{ created_at: number }>(),
+    db.prepare('SELECT MIN(day) AS d FROM rollup_site_daily WHERE site_id = ? AND pv > 0').bind(siteId).first<{ d: string | null }>(),
+    db.prepare("SELECT MIN(started_at) AS ts FROM sessions WHERE site_id = ? AND verdict NOT IN ('bot','crawler')").bind(siteId).first<{ ts: number | null }>(),
+  ]);
+
+  const candidates: string[] = [];
+  if (minRollup?.d) candidates.push(minRollup.d);
+  if (minSess?.ts) {
+    const y = localYMD(minSess.ts, tz);
+    candidates.push(dayStr(y.y, y.m0, y.d));
+  }
+  if (!candidates.length && siteRow?.created_at) {
+    const y = localYMD(siteRow.created_at, tz);
+    candidates.push(dayStr(y.y, y.m0, y.d));
+  }
+  candidates.sort();
+  const launchDay = candidates[0] || todayStr;
+
+  const parseDay = (s: string) => {
+    const [y, m, d] = s.split('-').map(Number);
+    return { y, m0: m - 1, d };
+  };
+  let startDay = launchDay;
+  let endDay = todayStr;
+  if (range === 'period') {
+    startDay = period.start;
+    endDay = period.end > todayStr ? todayStr : period.end;
+  } else if (range === '30d' || range === '90d' || range === '180d') {
+    const span = range === '30d' ? 29 : range === '90d' ? 89 : 179;
+    const ld = parseDay(launchDay);
+    const cap = addDays(ld.y, ld.m0, ld.d, span);
+    const capStr = dayStr(cap.y, cap.m0, cap.d);
+    endDay = capStr < todayStr ? capStr : todayStr;
+  }
+  if (startDay > endDay) startDay = endDay;
+
+  let days = enumerateDays(startDay, endDay);
+  if (days.length > 366) {
+    days = days.slice(days.length - 366);
+    startDay = days[0];
+  }
+  const dayIndex = new Map(days.map((d, i) => [d, i]));
+
+  const sd = parseDay(startDay);
+  const ed = parseDay(endDay);
+  const edNext = addDays(ed.y, ed.m0, ed.d, 1);
+  const startTs = localMidnightUtc(tz, sd.y, sd.m0, sd.d);
+  const endTs = localMidnightUtc(tz, edNext.y, edNext.m0, edNext.d);
+
+  // Pull clean daily source numbers from rollup_source_daily for past days
+  const rollupRows = await db.prepare(`
+    SELECT day, source, COALESCE(SUM(uv_clean), 0) AS uv, COALESCE(SUM(pv_clean), 0) AS pv
+    FROM rollup_source_daily
+    WHERE site_id = ? AND day BETWEEN ? AND ? AND (uv_clean > 0 OR pv_clean > 0)
+    GROUP BY day, source
+  `).bind(siteId, startDay, endDay).all<{ day: string; source: string; uv: number; pv: number }>();
+
+  const rollupDays = new Set<string>();
+  const channelMap = new Map<string, { uv: number[]; pv: number[]; firstTs?: number }>();
+  const ensureChan = (key: string) => {
+    let entry = channelMap.get(key);
+    if (!entry) {
+      entry = { uv: new Array(days.length).fill(0), pv: new Array(days.length).fill(0) };
+      channelMap.set(key, entry);
+    }
+    return entry;
+  };
+  const normSource = (raw: string | null | undefined): string => {
+    if (!raw || raw === '(direct)') return 'Direct';
+    return canonicalSource(raw) || raw;
+  };
+
+  for (const r of rollupRows.results) {
+    if (r.day === todayStr) continue; // always compute today live below
+    const idx = dayIndex.get(r.day);
+    if (idx === undefined) continue;
+    rollupDays.add(r.day);
+    const c = ensureChan(normSource(r.source));
+    c.uv[idx] += r.uv;
+    c.pv[idx] += r.pv;
+  }
+
+  // Live sessions fallback for today AND any days in range not yet present in rollup_source_daily
+  const missingDays = days.filter((d) => d === todayStr || !rollupDays.has(d));
+  if (missingDays.length > 0) {
+    const mStart = parseDay(missingDays[0]);
+    const mEnd = parseDay(missingDays[missingDays.length - 1]);
+    const mEndNext = addDays(mEnd.y, mEnd.m0, mEnd.d, 1);
+    const liveStart = localMidnightUtc(tz, mStart.y, mStart.m0, mStart.d);
+    const liveEnd = localMidnightUtc(tz, mEndNext.y, mEndNext.m0, mEndNext.d);
+    const missingSet = new Set(missingDays);
+
+    const sessRows = await db.prepare(`
+      SELECT source, visitor_id, pageviews, started_at
+      FROM sessions
+      WHERE site_id = ? AND started_at >= ? AND started_at < ? AND verdict NOT IN ('bot','crawler')
+      ORDER BY started_at ASC
+      LIMIT 25000
+    `).bind(siteId, liveStart, liveEnd).all<{ source: string | null; visitor_id: string; pageviews: number; started_at: number }>();
+
+    // Track distinct visitors per (day, canonical source)
+    const seen = new Map<string, Set<string>>();
+    for (const s of sessRows.results) {
+      const y = localYMD(s.started_at, tz);
+      const d = dayStr(y.y, y.m0, y.d);
+      if (!missingSet.has(d)) continue;
+      const idx = dayIndex.get(d);
+      if (idx === undefined) continue;
+      const key = normSource(s.source);
+      const c = ensureChan(key);
+      if (c.firstTs == null || s.started_at < c.firstTs) c.firstTs = s.started_at;
+      c.pv[idx] += Math.max(s.pageviews || 0, 1);
+      const dk = `${d}\0${key}`;
+      let set = seen.get(dk);
+      if (!set) { set = new Set(); seen.set(dk, set); }
+      if (!set.has(s.visitor_id)) {
+        set.add(s.visitor_id);
+        c.uv[idx] += 1;
+      }
+    }
+  }
+
+  // Build channel summaries (first_day, regular_day, totals, peaks)
+  const dayDiff = (a: string, b: string) => {
+    const pa = parseDay(a), pb = parseDay(b);
+    return Math.round((Date.UTC(pb.y, pb.m0, pb.d) - Date.UTC(pa.y, pa.m0, pa.d)) / 86_400_000);
+  };
+
+  type ChannelSeries = {
+    key: string;
+    total_uv: number; total_pv: number;
+    peak_uv: number; peak_pv: number;
+    days_active: number;
+    first_day: string | null;
+    regular_day: string | null;
+    major: boolean;
+    uv: number[]; pv: number[];
+  };
+  const allChannels: ChannelSeries[] = [];
+  for (const [key, data] of channelMap.entries()) {
+    const total_uv = data.uv.reduce((a, b) => a + b, 0);
+    const total_pv = data.pv.reduce((a, b) => a + b, 0);
+    if (total_uv === 0 && total_pv === 0) continue;
+    let firstIdx = -1;
+    let regularIdx = -1;
+    let daysActive = 0;
+    for (let i = 0; i < days.length; i++) {
+      if (data.uv[i] > 0 || data.pv[i] > 0) {
+        if (firstIdx < 0) firstIdx = i;
+        daysActive++;
+      }
+      if (regularIdx < 0) {
+        let winActive = 0;
+        for (let j = Math.max(0, i - 6); j <= i; j++) {
+          if (data.uv[j] > 0 || data.pv[j] > 0) winActive++;
+        }
+        if (winActive >= 3) regularIdx = i;
+      }
+    }
+    allChannels.push({
+      key,
+      total_uv, total_pv,
+      peak_uv: Math.max(...data.uv, 0),
+      peak_pv: Math.max(...data.pv, 0),
+      days_active: daysActive,
+      first_day: firstIdx >= 0 ? days[firstIdx] : null,
+      regular_day: regularIdx >= 0 ? days[regularIdx] : null,
+      major: false,
+      uv: data.uv, pv: data.pv,
+    });
+  }
+  allChannels.sort((a, b) => b.total_uv - a.total_uv || b.total_pv - a.total_pv);
+  const grandUv = allChannels.reduce((s, c) => s + c.total_uv, 0) || 1;
+  allChannels.forEach((c, idx) => {
+    c.major = idx < 5 || (idx < 8 && c.total_uv / grandUv >= 0.03);
+  });
+  const channels = allChannels.slice(0, 20);
+
+  // Crawler first sightings (events_YYYYMM + rollup_edge_agent_daily)
+  type CrawlerSighting = { name: string; category: string; first_day: string; hits: number };
+  const crawlerMap = new Map<string, CrawlerSighting>();
+  const noteCrawler = (name: string, category: string, day: string, hits: number) => {
+    if (!dayIndex.has(day)) return;
+    const cur = crawlerMap.get(name);
+    if (!cur) crawlerMap.set(name, { name, category, first_day: day, hits });
+    else {
+      if (day < cur.first_day) cur.first_day = day;
+      cur.hits += hits;
+    }
+  };
+  const tables = await eventTables(db, startTs, endTs);
+  if (tables.length > 0) {
+    const u = unionOver(tables, 'bot_category, ts', siteId, startTs, endTs,
+      "(verdict = 'crawler' OR (bot_category IS NOT NULL AND bot_category != ''))");
+    const cRows = await db.prepare(`
+      SELECT COALESCE(NULLIF(bot_category, ''), 'crawler') AS cat, MIN(ts) AS first_ts, COUNT(*) AS n
+      FROM (${u.sql}) GROUP BY cat
+    `).bind(...u.binds).all<{ cat: string; first_ts: number; n: number }>();
+    for (const r of cRows.results) {
+      if (!r.first_ts) continue;
+      const y = localYMD(r.first_ts, tz);
+      noteCrawler(r.cat, r.cat, dayStr(y.y, y.m0, y.d), r.n);
+    }
+  }
+  try {
+    const eRows = await db.prepare(`
+      SELECT user_agent, MIN(day) AS first_day, SUM(requests) AS n
+      FROM rollup_edge_agent_daily WHERE site_id = ? AND day BETWEEN ? AND ?
+      GROUP BY user_agent ORDER BY n DESC LIMIT 100
+    `).bind(siteId, startDay, endDay).all<{ user_agent: string; first_day: string; n: number }>();
+    for (const r of eRows.results) {
+      const hit = matchBuiltinBot(r.user_agent);
+      if (hit && r.first_day) noteCrawler(hit.name, hit.category, r.first_day, r.n);
+    }
+  } catch { /* edge table optional */ }
+  const crawlers = [...crawlerMap.values()].sort((a, b) => a.first_day.localeCompare(b.first_day) || b.hits - a.hits);
+
+  // Order of arrival: chronological merge of sources & crawlers
+  const orderOfArrival = [
+    ...channels.filter((c) => c.first_day).map((c) => ({
+      kind: 'source' as const,
+      name: c.key,
+      category: isAiDomain(c.key) ? 'ai' : c.key === 'Direct' ? 'direct' : 'referral',
+      first_day: c.first_day!,
+      regular_day: c.regular_day,
+      days_since_launch: Math.max(0, dayDiff(launchDay, c.first_day!)),
+      total_uv: c.total_uv,
+      total_pv: c.total_pv,
+    })),
+    ...crawlers.map((cr) => ({
+      kind: 'crawler' as const,
+      name: cr.name,
+      category: cr.category,
+      first_day: cr.first_day,
+      regular_day: null as string | null,
+      days_since_launch: Math.max(0, dayDiff(launchDay, cr.first_day)),
+      total_uv: cr.hits,
+      total_pv: cr.hits,
+    })),
+  ].sort((a, b) => a.first_day.localeCompare(b.first_day) || b.total_uv - a.total_uv);
+
+  // Automatic milestones
+  const milestones: Array<{ id: string; title: string; day: string; detail: string; value?: number }> = [];
+  // Aggregate daily clean visitors across all channels
+  const dailyTotalUv = days.map((_, i) => channels.reduce((s, c) => s + c.uv[i], 0));
+  const firstDayIdx = dailyTotalUv.findIndex((v) => v > 0);
+  if (firstDayIdx >= 0) {
+    const topFirst = channels.filter((c) => c.uv[firstDayIdx] > 0).sort((a, b) => b.uv[firstDayIdx] - a.uv[firstDayIdx])[0];
+    milestones.push({
+      id: 'first_visitor',
+      title: 'First clean visitor',
+      day: days[firstDayIdx],
+      detail: topFirst ? topFirst.key : 'Direct',
+      value: dailyTotalUv[firstDayIdx],
+    });
+  }
+  let cum = 0;
+  const targets = [10, 100, 1000, 10000];
+  let ti = 0;
+  let peakVal = 0, peakIdx = -1;
+  for (let i = 0; i < days.length; i++) {
+    cum += dailyTotalUv[i];
+    if (dailyTotalUv[i] > peakVal) { peakVal = dailyTotalUv[i]; peakIdx = i; }
+    while (ti < targets.length && cum >= targets[ti]) {
+      milestones.push({
+        id: `cum_${targets[ti]}`,
+        title: `${targets[ti].toLocaleString('en-US')} cumulative visitors`,
+        day: days[i],
+        detail: `${Math.max(0, dayDiff(launchDay, days[i]))}d after launch`,
+        value: targets[ti],
+      });
+      ti++;
+    }
+  }
+  // First organic search / first AI assistant / first social from sessions
+  try {
+    const chFirst = await db.prepare(`
+      SELECT channel, MIN(started_at) AS first_ts, source
+      FROM sessions
+      WHERE site_id = ? AND verdict NOT IN ('bot','crawler')
+        AND channel IN ('organic_search', 'ai', 'organic_social')
+      GROUP BY channel
+    `).bind(siteId).all<{ channel: string; first_ts: number; source: string | null }>();
+    for (const r of chFirst.results) {
+      if (!r.first_ts) continue;
+      const y = localYMD(r.first_ts, tz);
+      const d = dayStr(y.y, y.m0, y.d);
+      if (r.channel === 'organic_search') {
+        milestones.push({ id: 'first_search', title: 'First organic search visit', day: d, detail: normSource(r.source) });
+      } else if (r.channel === 'ai') {
+        milestones.push({ id: 'first_ai', title: 'First AI assistant referral', day: d, detail: normSource(r.source) });
+      } else if (r.channel === 'organic_social') {
+        milestones.push({ id: 'first_social', title: 'First social referral', day: d, detail: normSource(r.source) });
+      }
+    }
+  } catch { /* non-fatal */ }
+  if (crawlers.length > 0) {
+    milestones.push({
+      id: 'first_crawler',
+      title: 'First crawler sighting',
+      day: crawlers[0].first_day,
+      detail: crawlers[0].name,
+      value: crawlers[0].hits,
+    });
+  }
+  if (peakIdx >= 0 && peakVal > 0) {
+    milestones.push({
+      id: 'peak_day',
+      title: 'Best single day',
+      day: days[peakIdx],
+      detail: `${peakVal.toLocaleString('en-US')} clean visitors`,
+      value: peakVal,
+    });
+  }
+  milestones.sort((a, b) => a.day.localeCompare(b.day));
+
+  return {
+    range, metric, mode, scale,
+    launch_day: launchDay,
+    period: { start: startDay, end: endDay },
+    days,
+    channels,
+    crawlers,
+    order_of_arrival: orderOfArrival,
+    milestones,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// GET /sites/:id/tracking_health — Phase 2: Tracking plan vs live telemetry
+// ---------------------------------------------------------------------------
+
+export async function trackingHealth(db: D1Database, siteId: string, period: Period) {
+  const now = period.now;
+  const recent7d = now - 7 * 86_400_000;
+  const recent30d = now - 30 * 86_400_000;
+  const scanStart = Math.min(period.startTs, recent30d);
+  const scanEnd = Math.max(period.endTs, now + 1);
+  const tables = await eventTables(db, scanStart, scanEnd);
+
+  // 1. Load tracking_plans (gracefully handles pre-migration state)
+  let planned: Array<{ event_name: string; description: string | null; required_props: string | null }> = [];
+  try {
+    const r = await db.prepare(
+      'SELECT event_name, description, required_props FROM tracking_plans WHERE site_id = ? ORDER BY created_at',
+    ).bind(siteId).all<{ event_name: string; description: string | null; required_props: string | null }>();
+    planned = r.results;
+  } catch { /* table not yet created */ }
+
+  // 2. Load saved funnels' event steps
+  const funnelEventNames = new Map<string, string[]>();
+  try {
+    const fRows = await db.prepare('SELECT name, steps FROM funnels WHERE site_id = ?').bind(siteId).all<{ name: string; steps: string }>();
+    for (const f of fRows.results) {
+      let steps: FunnelStep[] = [];
+      try { steps = JSON.parse(f.steps); } catch { continue; }
+      for (const s of steps) {
+        if (s && s.type === 'event' && s.value) {
+          const list = funnelEventNames.get(s.value) ?? [];
+          list.push(f.name);
+          funnelEventNames.set(s.value, list);
+        }
+      }
+    }
+  } catch { /* non-fatal */ }
+
+  // 3. Core telemetry checks + observed custom events
+  type CoreCheck = { key: string; label: string; status: 'healthy' | 'stale' | 'missing'; count: number; last_seen: number | null };
+  const core: CoreCheck[] = [
+    { key: 'pageview', label: 'Pageviews', status: 'missing', count: 0, last_seen: null },
+    { key: 'behavior', label: 'Dwell & scroll', status: 'missing', count: 0, last_seen: null },
+    { key: 'vitals', label: 'Web Vitals', status: 'missing', count: 0, last_seen: null },
+    { key: 'page_404', label: '404 tracking', status: 'missing', count: 0, last_seen: null },
+    { key: 'experiments', label: 'Experiment exposures', status: 'missing', count: 0, last_seen: null },
+  ];
+
+  type ObsEvent = {
+    count_period: number; visitors_period: number; count_30d: number;
+    last_seen: number | null; props_seen: Set<string>;
+  };
+  const observed = new Map<string, ObsEvent>();
+  let topPages: Array<{ path: string; uv: number }> = [];
+
+  if (tables.length > 0) {
+    const uAll = unionOver(tables, 'event, visitor_id, path, verdict, lcp_ms, cls, inp_ms, http_status, experiment, props, ts', siteId, scanStart, scanEnd);
+
+    const coreRow = await db.prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN event = 'pageview' AND ts >= ? AND ts < ? THEN 1 ELSE 0 END), 0) AS pv_n,
+        MAX(CASE WHEN event = 'pageview' THEN ts END) AS pv_last,
+        COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND ts >= ? AND ts < ? THEN 1 ELSE 0 END), 0) AS bh_n,
+        MAX(CASE WHEN event IN ('page_leave','page_pulse') THEN ts END) AS bh_last,
+        COALESCE(SUM(CASE WHEN (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL) AND ts >= ? AND ts < ? THEN 1 ELSE 0 END), 0) AS wv_n,
+        MAX(CASE WHEN lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL THEN ts END) AS wv_last,
+        COALESCE(SUM(CASE WHEN (http_status = 404 OR event = '404') AND ts >= ? AND ts < ? THEN 1 ELSE 0 END), 0) AS st404_n,
+        MAX(CASE WHEN http_status = 404 OR event = '404' THEN ts END) AS st404_last,
+        COALESCE(SUM(CASE WHEN (experiment IS NOT NULL OR event IN ('$experiment','exposure','experiment_exposure')) AND ts >= ? AND ts < ? THEN 1 ELSE 0 END), 0) AS exp_n,
+        MAX(CASE WHEN experiment IS NOT NULL OR event IN ('$experiment','exposure','experiment_exposure') THEN ts END) AS exp_last
+      FROM (${uAll.sql})
+    `).bind(
+      period.startTs, period.endTs,
+      period.startTs, period.endTs,
+      period.startTs, period.endTs,
+      period.startTs, period.endTs,
+      period.startTs, period.endTs,
+      ...uAll.binds,
+    ).first<Record<string, number | null>>();
+
+    const setCore = (idx: number, count: number | null, last: number | null) => {
+      core[idx].count = count ?? 0;
+      core[idx].last_seen = last ?? null;
+      core[idx].status = last && last >= recent7d ? 'healthy' : last ? 'stale' : 'missing';
+    };
+    if (coreRow) {
+      setCore(0, coreRow.pv_n, coreRow.pv_last);
+      setCore(1, coreRow.bh_n, coreRow.bh_last);
+      setCore(2, coreRow.wv_n, coreRow.wv_last);
+      setCore(3, coreRow.st404_n, coreRow.st404_last);
+      setCore(4, coreRow.exp_n, coreRow.exp_last);
+    }
+
+    const evRows = await db.prepare(`
+      SELECT event,
+             COALESCE(SUM(CASE WHEN ts >= ? AND ts < ? THEN 1 ELSE 0 END), 0) AS n_period,
+             COUNT(DISTINCT CASE WHEN ts >= ? AND ts < ? THEN visitor_id END) AS uv_period,
+             COUNT(*) AS n_30d,
+             MAX(ts) AS last_seen
+      FROM (${uAll.sql})
+      WHERE event NOT IN (${RESERVED_EVENTS_SQL}) AND verdict NOT IN ('bot','crawler')
+      GROUP BY event ORDER BY n_30d DESC LIMIT 60
+    `).bind(period.startTs, period.endTs, period.startTs, period.endTs, ...uAll.binds)
+      .all<{ event: string; n_period: number; uv_period: number; n_30d: number; last_seen: number | null }>();
+
+    for (const r of evRows.results) {
+      observed.set(r.event, {
+        count_period: r.n_period, visitors_period: r.uv_period,
+        count_30d: r.n_30d, last_seen: r.last_seen, props_seen: new Set(),
+      });
+    }
+
+    // Sample props keys from the most recent custom events
+    const propSamples = await db.prepare(`
+      SELECT event, props FROM (${uAll.sql})
+      WHERE event NOT IN (${RESERVED_EVENTS_SQL}) AND props IS NOT NULL
+      ORDER BY ts DESC LIMIT 120
+    `).bind(...uAll.binds).all<{ event: string; props: string }>();
+    for (const r of propSamples.results) {
+      const o = observed.get(r.event);
+      if (!o) continue;
+      try {
+        const obj = JSON.parse(r.props);
+        if (obj && typeof obj === 'object') {
+          for (const k of Object.keys(obj)) o.props_seen.add(k);
+        }
+      } catch { /* ignore */ }
+    }
+
+    // Top pages for auto-suggested funnels
+    const pgRows = await db.prepare(`
+      SELECT path, COUNT(DISTINCT visitor_id) AS uv
+      FROM (${uAll.sql})
+      WHERE event = 'pageview' AND verdict NOT IN ('bot','crawler') AND ts >= ? AND ts < ?
+      GROUP BY path ORDER BY uv DESC LIMIT 5
+    `).bind(...uAll.binds, period.startTs, period.endTs).all<{ path: string; uv: number }>();
+    topPages = pgRows.results;
+  }
+
+  // Merge planned + funnel + detected events
+  type HealthItem = {
+    event_name: string;
+    source: 'plan' | 'funnel' | 'detected';
+    description: string;
+    required_props: string[];
+    props_seen: string[];
+    count_period: number;
+    visitors_period: number;
+    count_30d: number;
+    last_seen: number | null;
+    status: 'healthy' | 'stale' | 'missing';
+    issues: string[];
+  };
+  const items = new Map<string, HealthItem>();
+
+  const buildItem = (
+    name: string, source: 'plan' | 'funnel' | 'detected', description: string, reqProps: string[],
+  ): HealthItem => {
+    const obs = observed.get(name);
+    const propsSeen = obs ? [...obs.props_seen].slice(0, 12) : [];
+    const issues: string[] = [];
+    let status: 'healthy' | 'stale' | 'missing';
+    if (!obs || obs.count_30d === 0) {
+      status = 'missing';
+      issues.push('No events received in the last 30 days');
+    } else if (!obs.last_seen || obs.last_seen < recent7d) {
+      status = 'stale';
+      issues.push('No events received in the last 7 days');
+    } else {
+      status = 'healthy';
+    }
+    const missingProps = reqProps.filter((p) => !obs || !obs.props_seen.has(p));
+    if (missingProps.length > 0) {
+      issues.push(`Missing properties: ${missingProps.join(', ')}`);
+      if (status === 'healthy') status = 'stale';
+    }
+    return {
+      event_name: name, source, description, required_props: reqProps, props_seen: propsSeen,
+      count_period: obs?.count_period ?? 0, visitors_period: obs?.visitors_period ?? 0,
+      count_30d: obs?.count_30d ?? 0, last_seen: obs?.last_seen ?? null,
+      status, issues,
+    };
+  };
+
+  for (const p of planned) {
+    let req: string[] = [];
+    if (p.required_props) {
+      try { const arr = JSON.parse(p.required_props); if (Array.isArray(arr)) req = arr.map(String); } catch { /* ignore */ }
+    }
+    items.set(p.event_name, buildItem(p.event_name, 'plan', p.description || '', req));
+  }
+  for (const [evName, fNames] of funnelEventNames.entries()) {
+    if (!items.has(evName)) {
+      items.set(evName, buildItem(evName, 'funnel', `Used in funnel: ${fNames.join(', ')}`, []));
+    }
+  }
+  for (const evName of observed.keys()) {
+    if (!items.has(evName)) {
+      items.set(evName, buildItem(evName, 'detected', 'Auto-detected custom event', []));
+    }
+  }
+
+  const events = [...items.values()].sort((a, b) => {
+    const rank = { missing: 0, stale: 1, healthy: 2 };
+    return rank[a.status] - rank[b.status] || b.count_30d - a.count_30d;
+  });
+
+  // Suggested funnels built from what the site actually sends
+  const suggested: Array<{ name: string; steps: FunnelStep[] }> = [];
+  const homePath = topPages.find((p) => p.path === '/')?.path ?? topPages[0]?.path ?? '/';
+  const liveGoals = [...observed.entries()].sort((a, b) => b[1].visitors_period - a[1].visitors_period);
+  for (const [goalName] of liveGoals.slice(0, 3)) {
+    suggested.push({
+      name: `${homePath} → ${goalName}`,
+      steps: [{ type: 'page', value: homePath }, { type: 'event', value: goalName }],
+    });
+  }
+  if (suggested.length === 0 && topPages.length >= 2) {
+    suggested.push({
+      name: `${topPages[0].path} → ${topPages[1].path}`,
+      steps: [{ type: 'page', value: topPages[0].path }, { type: 'page', value: topPages[1].path }],
+    });
+  }
+
+  const healthy = events.filter((e) => e.status === 'healthy').length;
+  const stale = events.filter((e) => e.status === 'stale').length;
+  const missing = events.filter((e) => e.status === 'missing').length;
+
+  return {
+    summary: { healthy, stale, missing, total: events.length },
+    core,
+    events,
+    suggested_funnels: suggested,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// GET /sites/:id/experiments — Phase 3: A/B Testing + Significance + Bandit
+// ---------------------------------------------------------------------------
+
+export interface ExperimentsOptions {
+  experiment?: string | null;
+  goal?: string | null;
+  window_days?: number;
+  split?: 'even' | 'bandit' | string | null;
+  traffic?: 'clean' | 'human' | string | null;
+  where?: string | null;
+}
+
+/** Standard normal CDF via Abramowitz & Stegun 7.1.26 (error < 1.5e-7). */
+function normalCdf(z: number): number {
+  const x = z / Math.SQRT2;
+  const sign = x < 0 ? -1 : 1;
+  const ax = Math.abs(x);
+  const t = 1 / (1 + 0.3275911 * ax);
+  const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-ax * ax);
+  return 0.5 * (1 + sign * y);
+}
+
+/** Two-sided p-value from two-proportion z-test. */
+function twoPropTest(c1: number, n1: number, c2: number, n2: number): { z: number; p: number } {
+  if (n1 <= 0 || n2 <= 0) return { z: 0, p: 1 };
+  const p1 = c1 / n1;
+  const p2 = c2 / n2;
+  const pooled = (c1 + c2) / (n1 + n2);
+  const se = Math.sqrt(pooled * (1 - pooled) * (1 / n1 + 1 / n2));
+  if (se <= 0) return { z: 0, p: 1 };
+  const z = (p2 - p1) / se;
+  const p = Math.max(0, Math.min(1, 2 * (1 - normalCdf(Math.abs(z)))));
+  return { z, p };
+}
+
+/** 95% Wilson score confidence interval for a binomial proportion. */
+function wilsonCI(c: number, n: number): [number, number] {
+  if (n <= 0) return [0, 0];
+  const z = 1.959963984540054;
+  const p = c / n;
+  const denom = 1 + (z * z) / n;
+  const center = (p + (z * z) / (2 * n)) / denom;
+  const half = (z * Math.sqrt((p * (1 - p) + (z * z) / (4 * n)) / n)) / denom;
+  return [Math.max(0, center - half), Math.min(1, center + half)];
+}
+
+/** Deterministic Thompson-sampling probabilities via Beta(alpha, beta) draws
+ *  using Marsaglia-Tsang Gamma sampling seeded from observed counts so
+ *  refreshing the page gives stable recommendations. */
+function thompsonProbs(variants: Array<{ conversions: number; visitors: number }>, samples = 1500): number[] {
+  const k = variants.length;
+  if (k === 0) return [];
+  if (k === 1) return [1];
+  let seed = 2166136261;
+  for (const v of variants) {
+    seed = Math.imul(seed ^ (v.visitors + 1), 16777619) >>> 0;
+    seed = Math.imul(seed ^ (v.conversions + 1), 16777619) >>> 0;
+  }
+  const rand = () => {
+    seed = (seed + 0x6D2B79F5) >>> 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const randNormal = () => {
+    const u1 = Math.max(rand(), 1e-12);
+    const u2 = rand();
+    return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+  };
+  const sampleGamma = (shape: number): number => {
+    if (shape < 1) return sampleGamma(shape + 1) * Math.pow(Math.max(rand(), 1e-12), 1 / shape);
+    const d = shape - 1 / 3;
+    const c = 1 / Math.sqrt(9 * d);
+    for (let iter = 0; iter < 50; iter++) {
+      const z = randNormal();
+      const v = 1 + c * z;
+      if (v <= 0) continue;
+      const v3 = v * v * v;
+      const u = rand();
+      if (u < 1 - 0.0331 * z * z * z * z) return d * v3;
+      if (Math.log(Math.max(u, 1e-12)) < 0.5 * z * z + d * (1 - v3 + Math.log(v3))) return d * v3;
+    }
+    return shape;
+  };
+  const wins = new Array(k).fill(0);
+  for (let s = 0; s < samples; s++) {
+    let bestI = 0, bestVal = -1;
+    for (let i = 0; i < k; i++) {
+      const a = 1 + Math.max(0, variants[i].conversions);
+      const b = 1 + Math.max(0, variants[i].visitors - variants[i].conversions);
+      const ga = sampleGamma(a);
+      const gb = sampleGamma(b);
+      const val = ga / (ga + gb);
+      if (val > bestVal) { bestVal = val; bestI = i; }
+    }
+    wins[bestI]++;
+  }
+  return wins.map((w) => w / samples);
+}
+
+/** Parse `where key=val1,val2` property filter clauses (e.g. `product=unlock_699,single`). */
+function parseWhereFilter(raw: string | null | undefined): Array<{ key: string; values: string[] }> {
+  if (!raw || !raw.trim()) return [];
+  const cleaned = raw.trim().replace(/^where\s+/i, '');
+  const clauses: Array<{ key: string; values: string[] }> = [];
+  for (const part of cleaned.split(/[;&\s]+/).filter(Boolean)) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const key = part.slice(0, eq).trim();
+    if (!/^[a-zA-Z0-9_.-]{1,64}$/.test(key)) continue;
+    const vals = part.slice(eq + 1).split(',').map((v) => v.trim()).filter(Boolean);
+    if (vals.length) clauses.push({ key, values: vals });
+  }
+  return clauses.slice(0, 5);
+}
+
+function matchesWhere(propsJson: string | null, clauses: Array<{ key: string; values: string[] }>): boolean {
+  if (clauses.length === 0) return true;
+  if (!propsJson) return false;
+  let obj: Record<string, unknown>;
+  try { obj = JSON.parse(propsJson); } catch { return false; }
+  if (!obj || typeof obj !== 'object') return false;
+  for (const c of clauses) {
+    const val = obj[c.key];
+    if (val === undefined || val === null) return false;
+    const strVal = String(val);
+    if (!c.values.includes(strVal)) return false;
+  }
+  return true;
+}
+
+export async function experiments(
+  db: D1Database, siteId: string, period: Period, opts: ExperimentsOptions = {},
+) {
+  const windowDays = [1, 2, 3, 7].includes(Number(opts.window_days)) ? Number(opts.window_days) : 3;
+  const windowMs = windowDays * 86_400_000;
+  const split: 'even' | 'bandit' = opts.split === 'bandit' ? 'bandit' : 'even';
+  const traffic: 'clean' | 'human' = opts.traffic === 'human' ? 'human' : 'clean';
+  const verdictCond = traffic === 'human' ? "verdict NOT IN ('bot','crawler')" : "verdict = 'clean'";
+  const whereClauses = parseWhereFilter(opts.where);
+
+  // Discover experiments & goals over the period (plus a 90d lookback for experiment names)
+  const lookbackStart = Math.min(period.startTs, period.now - 90 * 86_400_000);
+  const discoveryTables = await eventTables(db, lookbackStart, period.endTs);
+  if (discoveryTables.length === 0) {
+    return {
+      experiments: [], available_goals: [], selected_experiment: null, selected_goal: null,
+      options: { window_days: windowDays, split, traffic, where: opts.where || '' },
+      variants: [], daily: [], srm_warning: false, total_exposed: 0,
+    };
+  }
+
+  const uDisc = unionOver(discoveryTables, 'event, experiment, variant, props, ts', siteId, lookbackStart, period.endTs, verdictCond);
+  const [expListRows, goalListRows] = await Promise.all([
+    db.prepare(`
+      SELECT COALESCE(NULLIF(experiment, ''), json_extract(props, '$.experiment'), json_extract(props, '$.exp')) AS exp_name,
+             COUNT(*) AS hits, MAX(ts) AS last_ts
+      FROM (${uDisc.sql})
+      WHERE experiment IS NOT NULL
+         OR (event IN ('$experiment', 'exposure', 'experiment_exposure') AND props IS NOT NULL)
+      GROUP BY exp_name
+      HAVING exp_name IS NOT NULL AND exp_name != ''
+      ORDER BY last_ts DESC LIMIT 50
+    `).bind(...uDisc.binds).all<{ exp_name: string; hits: number; last_ts: number }>(),
+    db.prepare(`
+      SELECT event AS goal_name, COUNT(*) AS hits
+      FROM (${uDisc.sql})
+      WHERE event NOT IN (${RESERVED_EVENTS_SQL})
+      GROUP BY event ORDER BY hits DESC LIMIT 40
+    `).bind(...uDisc.binds).all<{ goal_name: string; hits: number }>(),
+  ]);
+
+  const experimentsList = expListRows.results.map((r) => ({ name: r.exp_name, exposures: r.hits, last_seen: r.last_ts }));
+  const availableGoals = goalListRows.results.map((r) => r.goal_name);
+
+  const selectedExp = opts.experiment && experimentsList.some((e) => e.name === opts.experiment)
+    ? opts.experiment
+    : (experimentsList[0]?.name ?? null);
+  const selectedGoal = opts.goal && opts.goal.trim()
+    ? opts.goal.trim()
+    : (availableGoals.find((g) => /purchase|buy|checkout|subscribe|signup/i.test(g)) ?? availableGoals[0] ?? 'purchase');
+
+  if (!selectedExp) {
+    return {
+      experiments: experimentsList,
+      available_goals: availableGoals,
+      selected_experiment: null,
+      selected_goal: selectedGoal,
+      options: { window_days: windowDays, split, traffic, where: opts.where || '' },
+      variants: [], daily: [], srm_warning: false, total_exposed: 0,
+    };
+  }
+
+  // Pull first exposure per visitor within [period.startTs, period.endTs)
+  const expTables = await eventTables(db, period.startTs, period.endTs);
+  if (expTables.length === 0) {
+    return {
+      experiments: experimentsList, available_goals: availableGoals,
+      selected_experiment: selectedExp, selected_goal: selectedGoal,
+      options: { window_days: windowDays, split, traffic, where: opts.where || '' },
+      variants: [], daily: [], srm_warning: false, total_exposed: 0,
+    };
+  }
+
+  const expCond = `${verdictCond} AND COALESCE(NULLIF(experiment, ''), json_extract(props, '$.experiment'), json_extract(props, '$.exp')) = ?`;
+  const uExp = unionOver(expTables, 'visitor_id, variant, props, ts', siteId, period.startTs, period.endTs, expCond, [selectedExp]);
+  const expRows = await db.prepare(`
+    SELECT visitor_id,
+           COALESCE(NULLIF(variant, ''), json_extract(props, '$.variant'), json_extract(props, '$.variation'), json_extract(props, '$.arm')) AS var_name,
+           ts
+    FROM (${uExp.sql})
+    ORDER BY ts ASC
+    LIMIT 50000
+  `).bind(...uExp.binds).all<{ visitor_id: string; var_name: string | null; ts: number }>();
+
+  // First-exposure assignment: each visitor counts ONLY in the first variant they saw
+  const assignment = new Map<string, { variant: string; ts: number; day: string }>();
+  for (const r of expRows.results) {
+    if (!r.var_name || assignment.has(r.visitor_id)) continue;
+    const y = localYMD(r.ts, period.tz);
+    assignment.set(r.visitor_id, { variant: r.var_name, ts: r.ts, day: dayStr(y.y, y.m0, y.d) });
+  }
+
+  // Pull goal events up to period.endTs + windowMs so late-period exposures get their window
+  const goalEndTs = Math.min(period.now + 1, period.endTs + windowMs);
+  const goalTables = await eventTables(db, period.startTs, goalEndTs);
+  const converted = new Map<string, { revenue: number }>();
+  if (assignment.size > 0 && goalTables.length > 0 && selectedGoal) {
+    const uGoal = unionOver(goalTables, 'visitor_id, ts, revenue_usd, props', siteId, period.startTs, goalEndTs,
+      `${verdictCond} AND event = ?`, [selectedGoal]);
+    const gRows = await db.prepare(`
+      SELECT visitor_id, ts, revenue_usd, props FROM (${uGoal.sql}) ORDER BY ts ASC LIMIT 50000
+    `).bind(...uGoal.binds).all<{ visitor_id: string; ts: number; revenue_usd: number | null; props: string | null }>();
+    for (const g of gRows.results) {
+      const a = assignment.get(g.visitor_id);
+      if (!a) continue;
+      if (g.ts < a.ts || g.ts > a.ts + windowMs) continue;
+      if (!matchesWhere(g.props, whereClauses)) continue;
+      const cur = converted.get(g.visitor_id);
+      const rev = typeof g.revenue_usd === 'number' ? g.revenue_usd : 0;
+      if (!cur) converted.set(g.visitor_id, { revenue: rev });
+      else cur.revenue += rev;
+    }
+  }
+
+  // Aggregate per variant and per (day, variant)
+  type VarAcc = { variant: string; visitors: number; conversions: number; revenue: number };
+  const varMap = new Map<string, VarAcc>();
+  const dailyMap = new Map<string, Map<string, { visitors: number; conversions: number }>>();
+  for (const [vid, a] of assignment.entries()) {
+    let v = varMap.get(a.variant);
+    if (!v) { v = { variant: a.variant, visitors: 0, conversions: 0, revenue: 0 }; varMap.set(a.variant, v); }
+    v.visitors++;
+    const conv = converted.get(vid);
+    if (conv) { v.conversions++; v.revenue += conv.revenue; }
+
+    let dm = dailyMap.get(a.day);
+    if (!dm) { dm = new Map(); dailyMap.set(a.day, dm); }
+    let dv = dm.get(a.variant);
+    if (!dv) { dv = { visitors: 0, conversions: 0 }; dm.set(a.variant, dv); }
+    dv.visitors++;
+    if (conv) dv.conversions++;
+  }
+
+  const sortedVars = [...varMap.values()].sort((a, b) => a.variant.localeCompare(b.variant));
+  const controlIdx = Math.max(0, sortedVars.findIndex((v) => /^(control|a|baseline|default|0|original)$/i.test(v.variant)));
+  const control = sortedVars[controlIdx] ?? null;
+
+  // Thompson sampling probabilities + adaptive bandit split (with 5% exploration floor)
+  const probs = thompsonProbs(sortedVars);
+  const k = sortedVars.length;
+  const floor = k > 1 ? Math.min(0.05, 0.25 / k) : 0;
+  const recSplits = sortedVars.map((_, i) =>
+    split === 'bandit' ? floor + (1 - floor * k) * probs[i] : (k ? 1 / k : 0),
+  );
+
+  // Sample Ratio Mismatch check (chi-squared against equal 1/k split)
+  const totalExposed = sortedVars.reduce((s, v) => s + v.visitors, 0);
+  let srmWarning = false;
+  if (split === 'even' && k >= 2 && totalExposed >= 40) {
+    const exp = totalExposed / k;
+    const chi2 = sortedVars.reduce((s, v) => s + Math.pow(v.visitors - exp, 2) / exp, 0);
+    // Conservative threshold for df = k-1 at p < 0.01 (chi2 > 6.63 for df=1, +3 per extra df)
+    srmWarning = chi2 > 6.63 + (k - 2) * 3.0;
+  }
+
+  const variants = sortedVars.map((v, i) => {
+    const rate = v.visitors ? v.conversions / v.visitors : 0;
+    const [ciLow, ciHigh] = wilsonCI(v.conversions, v.visitors);
+    const isControl = i === controlIdx;
+    const ctrlRate = control && control.visitors ? control.conversions / control.visitors : 0;
+    const liftPct = !isControl && ctrlRate > 0 ? ((rate - ctrlRate) / ctrlRate) * 100 : null;
+    const { z, p } = !isControl && control
+      ? twoPropTest(control.conversions, control.visitors, v.conversions, v.visitors)
+      : { z: 0, p: 1 };
+    const significant = !isControl && p < 0.05 && v.visitors >= 20 && (control?.visitors ?? 0) >= 20;
+    return {
+      variant: v.variant,
+      is_control: isControl,
+      visitors: v.visitors,
+      conversions: v.conversions,
+      rate: Math.round(rate * 10000) / 10000,
+      revenue_usd: Math.round(v.revenue * 100) / 100,
+      ci_low: Math.round(ciLow * 10000) / 10000,
+      ci_high: Math.round(ciHigh * 10000) / 10000,
+      lift_pct: liftPct != null ? Math.round(liftPct * 10) / 10 : null,
+      z_score: Math.round(z * 100) / 100,
+      p_value: Math.round(p * 10000) / 10000,
+      confidence: Math.round((1 - p) * 1000) / 10,
+      significant,
+      prob_best: Math.round((probs[i] ?? 0) * 1000) / 10,
+      recommended_split: Math.round((recSplits[i] ?? 0) * 1000) / 10,
+    };
+  });
+
+  const daily = [...dailyMap.entries()]
+    .sort((a, b) => a[0].localeCompare(b[0]))
+    .map(([day, m]) => ({
+      day,
+      variants: Object.fromEntries([...m.entries()].map(([vn, val]) => [
+        vn, { visitors: val.visitors, conversions: val.conversions, rate: val.visitors ? val.conversions / val.visitors : 0 },
+      ])),
+    }));
+
+  return {
+    experiments: experimentsList,
+    available_goals: availableGoals,
+    selected_experiment: selectedExp,
+    selected_goal: selectedGoal,
+    options: { window_days: windowDays, split, traffic, where: opts.where || '' },
+    variants,
+    daily,
+    srm_warning: srmWarning,
+    total_exposed: totalExposed,
   };
 }
 

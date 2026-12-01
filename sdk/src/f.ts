@@ -39,6 +39,7 @@ import type { XPayload } from '../../shared/flags';
   const api = (script.getAttribute('data-api') || 'https://in.pvuv.ai').replace(/\/+$/, '');
   const spa = script.getAttribute('data-spa') === 'true';
   const sensorsOff = script.getAttribute('data-sensors') === 'off';
+  const releaseTag = (script.getAttribute('data-release') || '').trim().slice(0, 64) || undefined;
   const excludeGlobs = (script.getAttribute('data-exclude') || '')
     .split(',')
     .map((g) => g.trim())
@@ -725,8 +726,24 @@ import type { XPayload } from '../../shared/flags';
   // user_id set by pvuv('identify', …); persisted so it rides on later pageviews
   let currentUser = readCookie(COOKIE.USER) || '';
 
+  function detectHttpStatus(): number | undefined {
+    try {
+      const attr = script?.getAttribute('data-status');
+      if (attr) { const n = parseInt(attr, 10); if (n >= 100 && n <= 599) return n; }
+      const winSt = (win as unknown as { __pvuv_status?: unknown }).__pvuv_status;
+      if (typeof winSt === 'number' && winSt >= 100 && winSt <= 599) return Math.round(winSt);
+      const meta = doc.querySelector('meta[name="pvuv:status"], meta[name="http-status"]');
+      if (meta) { const n = parseInt(meta.getAttribute('content') || '', 10); if (n >= 100 && n <= 599) return n; }
+      const nav0 = performance.getEntriesByType('navigation')[0] as (PerformanceNavigationTiming & { responseStatus?: number }) | undefined;
+      if (nav0 && typeof nav0.responseStatus === 'number' && nav0.responseStatus >= 400 && nav0.responseStatus <= 599) {
+        return nav0.responseStatus;
+      }
+    } catch { /* ignore */ }
+    return undefined;
+  }
+
   function baseEvent(name: string): IncomingEvent {
-    return {
+    const ev: IncomingEvent = {
       s: siteId!,
       e: name,
       u: currentUrl,
@@ -746,6 +763,8 @@ import type { XPayload } from '../../shared/flags';
       ft,
       ts: Date.now(),
     };
+    if (releaseTag) ev.rel = releaseTag;
+    return ev;
   }
 
   // -------------------------------------------------------------------------
@@ -780,7 +799,11 @@ import type { XPayload } from '../../shared/flags';
     schedulePulse();
     visibleSince = doc.visibilityState === 'visible' ? Date.now() : 0;
     noteScroll();
-    enqueue(baseEvent('pageview'));
+    const pvEv = baseEvent('pageview');
+    const st = detectHttpStatus();
+    if (st) pvEv.st = st;
+    enqueue(pvEv);
+    scanDeclarativeExperiments();
   }
 
   // Sent on every hide/leave with the dwell accumulated since the previous
@@ -993,10 +1016,39 @@ import type { XPayload } from '../../shared/flags';
   // public API (§4.2): pvuv('event', name, props) / pvuv('identify', id, traits)
   // A pre-load stub may buffer calls on window.pvuv.q — drain them on init.
   // -------------------------------------------------------------------------
+  const seenExposures: Record<string, 1> = {};
+  function expose(experiment: unknown, variant: unknown, props?: Record<string, unknown>): void {
+    const exp = typeof experiment === 'string' ? experiment.trim().slice(0, 80) : '';
+    const v = typeof variant === 'string' ? variant.trim().slice(0, 80) : '';
+    if (!exp || !v) return;
+    const key = (currentSid || '') + '|' + exp + '|' + v;
+    if (seenExposures[key]) return;
+    seenExposures[key] = 1;
+    const ev = baseEvent('$experiment');
+    ev.p = { ...(props && typeof props === 'object' ? props : {}), experiment: exp, variant: v };
+    enqueue(ev);
+  }
+  function scanDeclarativeExperiments(): void {
+    try {
+      const nodes = doc.querySelectorAll('[data-pvuv-experiment]');
+      for (let i = 0; i < nodes.length; i++) {
+        const raw = nodes[i].getAttribute('data-pvuv-experiment') || '';
+        const sep = raw.indexOf(':');
+        if (sep > 0) expose(raw.slice(0, sep), raw.slice(sep + 1));
+      }
+    } catch { /* ignore */ }
+  }
+  function track404(pathOverride?: unknown): void {
+    const ev = baseEvent('404');
+    ev.st = 404;
+    if (typeof pathOverride === 'string' && pathOverride) ev.p = { path: pathOverride.slice(0, 1024) };
+    enqueue(ev);
+  }
   function track(name: string, props?: Record<string, unknown>): void {
     if (typeof name !== 'string' || !name) return;
     // reserved lifecycle names can't be sent as custom goals
     if (name === 'pageview' || name === 'page_leave' || name === 'outbound_click' || name === 'identify') return;
+    if (name === '404') { track404(props?.path); return; }
     const ev = baseEvent(name);
     if (props && typeof props === 'object') ev.p = props;
     enqueue(ev);
@@ -1009,14 +1061,16 @@ import type { XPayload } from '../../shared/flags';
     if (traits && typeof traits === 'object') ev.p = traits;
     enqueue(ev);
   }
-  function apiCall(cmd?: string, a?: unknown, b?: unknown): void {
+  function apiCall(cmd?: string, a?: unknown, b?: unknown, c?: unknown): void {
     if (cmd === 'event') track(a as string, b as Record<string, unknown>);
     else if (cmd === 'identify') identify(a, b as Record<string, unknown>);
+    else if (cmd === 'experiment' || cmd === 'exposure') expose(a, b, c as Record<string, unknown>);
+    else if (cmd === '404') track404(a);
   }
   const wg = win as unknown as { pvuv?: { q?: unknown[][] } };
   const priorQ = wg.pvuv && wg.pvuv.q;
   wg.pvuv = apiCall as unknown as { q?: unknown[][] };
-  if (Array.isArray(priorQ)) for (const args of priorQ) apiCall(...(args as [string, unknown, unknown]));
+  if (Array.isArray(priorQ)) for (const args of priorQ) apiCall(...(args as [string, unknown, unknown, unknown]));
 
   function start(): void {
     plantHoneypot();

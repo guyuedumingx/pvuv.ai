@@ -155,9 +155,93 @@ export function parseBotDirectory(raw: unknown): ParsedDirectory {
  * matching against pre-lowered patterns — predictable and immune to the ReDoS
  * risk of running imported regexes. Returns null when nothing matches.
  */
-export function matchBot(ua: string | null | undefined, entries: BotEntry[]): BotEntry | null {
+export function matchBot(ua: string | null | undefined, entries: readonly BotEntry[]): BotEntry | null {
   if (!ua || !entries.length) return null;
   const s = ua.toLowerCase();
   for (const e of entries) if (s.indexOf(e.pattern) !== -1) return e;
   return null;
+}
+
+/**
+ * Built-in catalogue of well-known AI crawlers, search engine bots, SEO tools,
+ * and social preview fetchers (ordered longest pattern first so specific tokens
+ * like `applebot-extended` win over `applebot`). Used as a fallback when no
+ * custom directory is imported and for labelling Cloudflare edge user agents.
+ */
+export const BUILTIN_BOTS: readonly BotEntry[] = ([
+  // AI assistants / user-triggered fetchers
+  { pattern: 'chatgpt-user', name: 'ChatGPT-User', category: 'ai_assistant' },
+  { pattern: 'claude-user', name: 'Claude-User', category: 'ai_assistant' },
+  { pattern: 'perplexity-user', name: 'Perplexity-User', category: 'ai_assistant' },
+  { pattern: 'mistralai-user', name: 'MistralAI-User', category: 'ai_assistant' },
+  { pattern: 'duckassistbot', name: 'DuckAssistBot', category: 'ai_assistant' },
+  // AI search / grounding crawlers
+  { pattern: 'oai-searchbot', name: 'OAI-SearchBot', category: 'ai_search' },
+  { pattern: 'perplexitybot', name: 'PerplexityBot', category: 'ai_search' },
+  { pattern: 'youbot', name: 'YouBot', category: 'ai_search' },
+  // AI training / indexing crawlers
+  { pattern: 'applebot-extended', name: 'Applebot-Extended', category: 'ai_training' },
+  { pattern: 'google-extended', name: 'Google-Extended', category: 'ai_training' },
+  { pattern: 'meta-externalagent', name: 'Meta-ExternalAgent', category: 'ai_training' },
+  { pattern: 'meta-externalfetcher', name: 'Meta-ExternalFetcher', category: 'ai_training' },
+  { pattern: 'anthropic-ai', name: 'Anthropic-AI', category: 'ai_training' },
+  { pattern: 'claude-web', name: 'Claude-Web', category: 'ai_training' },
+  { pattern: 'claudebot', name: 'ClaudeBot', category: 'ai_training' },
+  { pattern: 'gptbot', name: 'GPTBot', category: 'ai_training' },
+  { pattern: 'bytespider', name: 'Bytespider', category: 'ai_training' },
+  { pattern: 'amazonbot', name: 'Amazonbot', category: 'ai_training' },
+  { pattern: 'cohere-ai', name: 'Cohere-AI', category: 'ai_training' },
+  { pattern: 'deepseekbot', name: 'DeepSeekBot', category: 'ai_training' },
+  { pattern: 'timpibot', name: 'Timpibot', category: 'ai_training' },
+  { pattern: 'diffbot', name: 'Diffbot', category: 'ai_training' },
+  { pattern: 'omgili', name: 'Omgili', category: 'ai_training' },
+  { pattern: 'ccbot', name: 'CCBot', category: 'ai_training' },
+  // Search engines & ad verification
+  { pattern: 'google-inspectiontool', name: 'Google-InspectionTool', category: 'search' },
+  { pattern: 'mediapartners-google', name: 'Mediapartners-Google', category: 'advertising' },
+  { pattern: 'adsbot-google', name: 'AdsBot-Google', category: 'advertising' },
+  { pattern: 'googleother', name: 'GoogleOther', category: 'search' },
+  { pattern: 'googlebot', name: 'Googlebot', category: 'search' },
+  { pattern: 'bingpreview', name: 'BingPreview', category: 'search' },
+  { pattern: 'bingbot', name: 'Bingbot', category: 'search' },
+  { pattern: 'duckduckbot', name: 'DuckDuckBot', category: 'search' },
+  { pattern: 'baiduspider', name: 'Baiduspider', category: 'search' },
+  { pattern: 'yandexbot', name: 'YandexBot', category: 'search' },
+  { pattern: 'applebot', name: 'Applebot', category: 'search' },
+  { pattern: 'petalbot', name: 'PetalBot', category: 'search' },
+  { pattern: 'slurp', name: 'Yahoo Slurp', category: 'search' },
+  // SEO tools
+  { pattern: 'semrushbot', name: 'SemrushBot', category: 'seo' },
+  { pattern: 'ahrefsbot', name: 'AhrefsBot', category: 'seo' },
+  { pattern: 'mj12bot', name: 'MJ12bot', category: 'seo' },
+  { pattern: 'dotbot', name: 'DotBot', category: 'seo' },
+  // Social & link previews
+  { pattern: 'facebookexternalhit', name: 'Facebook Preview', category: 'social' },
+  { pattern: 'twitterbot', name: 'Twitterbot', category: 'social' },
+  { pattern: 'linkedinbot', name: 'LinkedInBot', category: 'social' },
+  { pattern: 'telegrambot', name: 'TelegramBot', category: 'social' },
+  { pattern: 'discordbot', name: 'Discordbot', category: 'social' },
+  { pattern: 'slackbot', name: 'Slackbot', category: 'social' },
+  { pattern: 'whatsapp', name: 'WhatsApp', category: 'social' },
+] as BotEntry[]).sort((a, b) => b.pattern.length - a.pattern.length);
+
+const GOOGLE_BOT_UA_RE = /googlebot|google-inspectiontool|googleother|adsbot-google|mediapartners-google/i;
+
+/** Classify a UA against the built-in crawler catalogue, promoting verified
+ *  Google crawlers (confirmed by Cloudflare's verifiedBotCategory or Google
+ *  ASN 15169) into the dedicated `verified_googlebot` category. */
+export function matchBuiltinBot(
+  ua: string | null | undefined,
+  opts?: { verified?: boolean; asn?: number | null },
+): BotEntry | null {
+  if (!ua) return null;
+  if (GOOGLE_BOT_UA_RE.test(ua) && (opts?.verified || opts?.asn === 15169)) {
+    return { pattern: 'googlebot', name: 'Verified Googlebot', category: 'verified_googlebot' };
+  }
+  return matchBot(ua, BUILTIN_BOTS);
+}
+
+export function isAiCrawlerCategory(cat: string | null | undefined): boolean {
+  return cat === 'ai_training' || cat === 'ai_search' || cat === 'ai_assistant'
+    || cat === 'ai_agent_declared' || cat === 'ai';
 }

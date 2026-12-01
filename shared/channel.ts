@@ -40,12 +40,22 @@ const VIDEO_DOMAINS = [
 ];
 // AI assistants/answer engines — a channel classic analytics tools don't have,
 // and increasingly where content sites get discovered.
-const AI_DOMAINS = [
+export const AI_DOMAINS = [
   'chatgpt.com', 'chat.openai.com', 'openai.com', 'perplexity.ai', 'claude.ai',
-  'gemini.google.com', 'copilot.microsoft.com', 'you.com', 'phind.com', 'poe.com',
-  'kimi.com', 'kimi.moonshot.cn', 'doubao.com', 'deepseek.com', 'tongyi.aliyun.com',
-  'yiyan.baidu.com', 'metaso.cn', 'felo.ai', 'mistral.ai', 'grok.com',
-];
+  'gemini.google.com', 'notebooklm.google.com',
+  'copilot.microsoft.com', 'copilot.cloud.microsoft',
+  'you.com', 'phind.com', 'poe.com',
+  'kimi.com', 'kimi.moonshot.cn', 'doubao.com', 'deepseek.com', 'chat.deepseek.com',
+  'tongyi.aliyun.com', 'qwen.ai', 'chat.qwen.ai',
+  'yiyan.baidu.com', 'metaso.cn', 'felo.ai',
+  'mistral.ai', 'chat.mistral.ai', 'grok.com', 'x.ai', 'meta.ai',
+] as const;
+
+export function isAiDomain(host: string | null | undefined): boolean {
+  if (!host) return false;
+  const h = host.toLowerCase();
+  return AI_DOMAINS.some((d) => h === d || h.endsWith('.' + d));
+}
 
 const PAID_MEDIUMS = new Set(['cpc', 'ppc', 'sem', 'paid', 'cpm', 'cpv', 'cpa', 'display', 'banner', 'retargeting', 'paid_social', 'paidsocial']);
 const EMAIL_MEDIUMS = new Set(['email', 'e-mail', 'newsletter', 'mail']);

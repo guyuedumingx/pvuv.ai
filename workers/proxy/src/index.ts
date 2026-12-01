@@ -63,6 +63,7 @@ export default {
       headers.delete('cookie');
       headers.delete('authorization');
       headers.set('x-pv-proxy', env.PROXY_TOKEN || '');
+      headers.set('x-pv-proxied', '1');
       const cip = request.headers.get('cf-connecting-ip');
       if (cip) headers.set('x-pv-ip', cip);
       if (cf?.asn != null) headers.set('x-pv-asn', String(cf.asn));
@@ -71,6 +72,15 @@ export default {
       if (cf?.country) headers.set('x-pv-country', String(cf.country));
       if (cf?.region) headers.set('x-pv-region', String(cf.region));
       if (cf?.city) headers.set('x-pv-city', String(cf.city));
+      if (cf?.colo) headers.set('x-pv-colo', String(cf.colo));
+      if (cf?.httpProtocol) headers.set('x-pv-http', String(cf.httpProtocol));
+      if (typeof cf?.clientTcpRtt === 'number') headers.set('x-pv-rtt', String(cf.clientTcpRtt));
+      const cfExtra = cf as unknown as Record<string, unknown> | undefined;
+      if (cfExtra?.tlsVersion) headers.set('x-pv-tlsv', String(cfExtra.tlsVersion));
+      if (cfExtra?.tlsCipher) headers.set('x-pv-tlsc', String(cfExtra.tlsCipher));
+      if (cfExtra?.tlsClientExtensionsSha1) headers.set('x-pv-tlse', String(cfExtra.tlsClientExtensionsSha1));
+      if (cfExtra?.tlsClientHelloLength != null) headers.set('x-pv-tlsl', String(cfExtra.tlsClientHelloLength));
+      if (cfExtra?.verifiedBotCategory) headers.set('x-pv-botcat', String(cfExtra.verifiedBotCategory));
       // pass the ingest response straight through (its CORS headers included)
       return fetch(`${trimSlash(env.UPSTREAM_INGEST)}${rest}`, {
         method: 'POST', headers, body: request.body,

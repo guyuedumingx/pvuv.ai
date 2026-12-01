@@ -59,6 +59,10 @@ export interface IncomingEvent {
   rg?: number;
   /** dead clicks since the last report */
   dc?: number;
+  /** HTTP status code of the document (e.g. 404 for Not Found pages) */
+  st?: number;
+  /** optional app release/version tag (data-release) */
+  rel?: string;
   /** client unix ms */
   ts?: number;
 }
@@ -150,6 +154,14 @@ export interface EventRow {
   tcp_rtt: number | null;
   /** negotiated HTTP protocol (e.g. HTTP/2, HTTP/3, HTTP/1.1) */
   http_protocol: string | null;
+  /** HTTP status code when reported (e.g. 404) */
+  http_status: number | null;
+  /** optional release/version tag */
+  release: string | null;
+  /** A/B experiment key on exposure events */
+  experiment: string | null;
+  /** A/B experiment variant key on exposure events */
+  variant: string | null;
   ts: number;
   created_at: number;
 }
@@ -171,6 +183,7 @@ export const EVENT_COLUMNS = [
   'lcp_ms', 'cls', 'inp_ms', 'fcp_ms', 'ttfb_ms',
   'err_count', 'rage_count', 'dead_count',
   'tls_fp', 'tcp_rtt', 'http_protocol',
+  'http_status', 'release', 'experiment', 'variant',
   'ts', 'created_at',
 ] as const satisfies readonly (keyof EventRow)[];
 
@@ -182,8 +195,12 @@ export const EVENT_COLUMNS = [
 // page_pulse = the periodic behavior carrier (incremental dwell/scroll/click
 // deltas, so data survives a lost leave beacon); form_start/form_submit are
 // auto-collected — abandonment is DERIVED (starts − submits), never an event,
-// so it can't be lost with the page. None of these are goals.
-export const RESERVED_EVENTS = ['pageview', 'page_leave', 'page_pulse', 'outbound_click', 'identify', 'form_start', 'form_submit'] as const;
+// so it can't be lost with the page. Experiment exposures and 404 markers are
+// also non-goals so they never distort business conversion metrics.
+export const RESERVED_EVENTS = [
+  'pageview', 'page_leave', 'page_pulse', 'outbound_click', 'identify',
+  'form_start', 'form_submit', '404', '$experiment', 'exposure', 'experiment_exposure',
+] as const;
 export function isConversion(event: string): boolean {
   return !(RESERVED_EVENTS as readonly string[]).includes(event);
 }
@@ -229,6 +246,8 @@ export function eventsIndexDDL(suffix: string): string[] {
     `CREATE INDEX IF NOT EXISTS idx_ev${suffix}_path    ON ${t}(site_id, path)`,
     // crawler-category breakdown (0013)
     `CREATE INDEX IF NOT EXISTS idx_ev${suffix}_botcat ON ${t}(site_id, bot_category, ts)`,
+    // experiment exposures (0022)
+    `CREATE INDEX IF NOT EXISTS idx_ev${suffix}_exp ON ${t}(site_id, experiment, ts)`,
   ];
 }
 
@@ -262,6 +281,11 @@ export const EVENT_LATE_COLUMNS: ReadonlyArray<{ name: string; ddl: string }> = 
   { name: 'http_protocol', ddl: 'TEXT' },
   // pointer/keyboard interaction, split out of had_interaction — migration 0021
   { name: 'had_pointer', ddl: 'INTEGER' },
+  // 404 tracking, release tag, A/B experiment exposures — migration 0022
+  { name: 'http_status', ddl: 'INTEGER' },
+  { name: 'release', ddl: 'TEXT' },
+  { name: 'experiment', ddl: 'TEXT' },
+  { name: 'variant', ddl: 'TEXT' },
 ];
 
 /** Minimal structural shape of what this helper needs from D1, so shared/ does
@@ -322,6 +346,7 @@ export function eventsTableDDL(suffix: string): string[] {
       lcp_ms INTEGER, cls REAL, inp_ms INTEGER, fcp_ms INTEGER, ttfb_ms INTEGER,
       err_count INTEGER, rage_count INTEGER, dead_count INTEGER,
       tls_fp TEXT, tcp_rtt INTEGER, http_protocol TEXT,
+      http_status INTEGER, release TEXT, experiment TEXT, variant TEXT,
       ts INTEGER NOT NULL,
       created_at INTEGER NOT NULL
     )`,
