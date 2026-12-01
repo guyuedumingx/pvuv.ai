@@ -179,8 +179,18 @@ function createHarness(attrs = {}, opts = {}) {
       }
       return makeEl({ tagName: tag });
     },
-    querySelector() { return null; },
-    querySelectorAll() { return []; },
+    querySelector(sel) {
+      if (sel === 'script[src*="pvuv.ai"]') {
+        return (opts.scripts || []).find((s) => (s.src || '').includes('pvuv.ai')) || null;
+      }
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel === 'script[data-site]') {
+        return (opts.scripts || []).filter((s) => s['data-site']);
+      }
+      return [];
+    },
     addEventListener: docTarget.addEventListener,
     removeEventListener: docTarget.removeEventListener,
   };
@@ -297,6 +307,7 @@ function createHarness(attrs = {}, opts = {}) {
   sandbox.window = sandbox;
 
   const ctx = vm.createContext(sandbox);
+  if (opts.beforeLoad) opts.beforeLoad(sandbox, ctx, storage);
   vm.runInContext(sdkCode, ctx);
 
   function advance(ms) {
@@ -330,6 +341,8 @@ function createHarness(attrs = {}, opts = {}) {
 
   return {
     sandbox,
+    ctx,
+    storage,
     doc,
     loc,
     listeners,
@@ -354,8 +367,10 @@ test('SDK bundle hygiene: zero external deps, zero cookies, zero DOM mutations, 
   const br = zlib.brotliCompressSync(sdkCode).length;
   console.log(`SDK f.js measured AFTER: raw=${raw} B, gzip=${gz} B (${(gz / 1024).toFixed(2)} KB), brotli=${br} B (${(br / 1024).toFixed(2)} KB)`);
 
-  // Must not bloat beyond baseline raw size (16,072 B before Phase 4)
-  assert.ok(raw < 16072, `expected raw (${raw}) < baseline (16072)`);
+  // Dual-tag coexistence budget: <= +250 B gzip over Phase 6 baseline (7759 B) and raw < 16600 B
+  const PHASE6_GZIP = 7759;
+  assert.ok(gz - PHASE6_GZIP <= 250, `expected gzip delta (${gz - PHASE6_GZIP} B) <= +250 B over Phase 6 baseline (${PHASE6_GZIP} B)`);
+  assert.ok(raw < 16600, `expected raw (${raw}) < 16600`);
   assert.ok(!sdkCode.includes('rrweb'), 'must not include rrweb');
   assert.ok(!sdkCode.includes('XMLHttpRequest'), 'must not use XMLHttpRequest');
   assert.ok(!sdkCode.includes('getBoundingClientRect'), 'must not call getBoundingClientRect');
@@ -567,4 +582,327 @@ test('Quick-back flag (<3s exit), revenue deduplication, opt-outs, hard caps & f
     h4.doc.visibilityState = 'hidden';
     h4.dispatchDoc('visibilitychange');
   });
+});
+
+test('Dual-tag coexistence Scenario 1: official pvuv.ai loads FIRST, self-hosted loads SECOND -> both receive events & isolated storage (_pvs_* vs _pv_*)', () => {
+  const officialCalls = [];
+  const h = createHarness(
+    { 'data-site': 'self_site_1', 'data-api': 'https://in.yohoyes.site', 'data-spa': 'true' },
+    {
+      scripts: [
+        { src: 'https://www.pvuv.ai/f.js', 'data-site': 'official_site_1' },
+        { src: 'https://analytics.yohoyes.site/f.js', 'data-site': 'self_site_1' },
+      ],
+      beforeLoad(sandbox, _ctx, storage) {
+        // Official pvuv.ai already initialized its storage keys & live window.pvuv function
+        storage.set('_pv_id', 'official-vid-123');
+        storage.set('_pv_sid', 'official-sid-456.1783000000000.2026-7-10.||');
+        storage.set('_pv_ft', JSON.stringify({ s: 'google', r: 'https://google.com/' }));
+        storage.set('_pv_uid', 'official-user-1');
+
+        // Official pvuv.ai also wrapped history.pushState
+        const origPush = sandbox.history.pushState.bind(sandbox.history);
+        sandbox._officialSpaRoutes = [];
+        sandbox.history.pushState = function (...a) {
+          origPush.apply(this, a);
+          sandbox._officialSpaRoutes.push(sandbox.location.pathname);
+        };
+
+        // Live official window.pvuv (no .q array)
+        sandbox.pvuv = function officialAt(cmd, a, b) {
+          officialCalls.push([cmd, a, b]);
+        };
+      },
+    },
+  );
+
+  // Storage isolation: official _pv_* untouched, self-hosted uses _pvs_*
+  assert.equal(h.storage.get('_pv_id'), 'official-vid-123', 'official _pv_id untouched');
+  assert.equal(h.storage.get('_pv_sid'), 'official-sid-456.1783000000000.2026-7-10.||', 'official _pv_sid untouched');
+  assert.equal(h.storage.get('_pv_uid'), 'official-user-1', 'official _pv_uid untouched');
+  assert.ok(h.storage.get('_pvs_id'), 'self-hosted wrote isolated _pvs_id');
+  assert.notEqual(h.storage.get('_pvs_id'), 'official-vid-123', 'self-hosted vid isolated from official');
+  assert.ok(h.storage.get('_pvs_sid'), 'self-hosted wrote isolated _pvs_sid');
+  assert.ok(h.storage.get('_pvs_ft'), 'self-hosted wrote isolated _pvs_ft');
+  assert.equal(h.domMutations.length, 0, 'zero DOM mutations / no duplicate honeypot link');
+
+  // Fire custom events + identify -> BOTH trackers receive 100% of events
+  h.sandbox.pvuv('event', 'checkout_click', { plan: 'pro' });
+  h.sandbox.pvuv('identify', 'user_42', { tier: 'paid' });
+  h.advance(4000);
+
+  assert.equal(officialCalls.length, 2, 'official received both custom calls');
+  assert.deepEqual(officialCalls[0], ['event', 'checkout_click', { plan: 'pro' }]);
+  assert.deepEqual(officialCalls[1], ['identify', 'user_42', { tier: 'paid' }]);
+
+  const selfEvents = h.allSentEvents();
+  const evCheckout = selfEvents.find((e) => e.e === 'checkout_click');
+  const evIdentify = selfEvents.find((e) => e.e === 'identify');
+  assert.ok(evCheckout, 'self-hosted received checkout_click');
+  assert.deepEqual(evCheckout.p, { plan: 'pro' });
+  assert.ok(evIdentify, 'self-hosted received identify');
+  assert.equal(evIdentify.uid, 'user_42');
+  assert.equal(h.storage.get('_pvs_uid'), 'user_42', 'self-hosted stored uid under _pvs_uid');
+  assert.equal(h.storage.get('_pv_uid'), 'official-user-1', 'official _pv_uid still untouched');
+
+  // SPA history.pushState chains cleanly for BOTH trackers
+  h.sandbox.history.pushState({}, '', '/dashboard');
+  assert.deepEqual(h.sandbox._officialSpaRoutes, ['/dashboard'], 'official SPA wrapper still fired');
+  const pvs = h.allSentEvents().filter((e) => e.e === 'pageview');
+  assert.equal(pvs.length, 2, 'self-hosted recorded initial + SPA pageview');
+  assert.ok(pvs[1].u.endsWith('/dashboard'));
+
+  // Fault isolation: if official handler throws, self-hosted still receives event
+  const hErr = createHarness(
+    { 'data-site': 'self_err', 'data-api': 'https://in.yohoyes.site', 'data-coexist': 'true' },
+    {
+      beforeLoad(sandbox) {
+        sandbox.pvuv = function throwingOfficial() { throw new Error('official boom'); };
+      },
+    },
+  );
+  assert.doesNotThrow(() => hErr.sandbox.pvuv('event', 'survives_throw', { ok: 1 }));
+  hErr.advance(4000);
+  assert.ok(hErr.allSentEvents().some((e) => e.e === 'survives_throw'), 'self-hosted survives throwing official handler');
+});
+
+test('Dual-tag coexistence Scenario 2: self-hosted loads FIRST, official pvuv.ai loads SECOND (pre-load queue + gap events + live events, zero loss & zero dupes)', () => {
+  const h = createHarness(
+    { 'data-site': 'self_first', 'data-api': 'https://in.yohoyes.site' },
+    {
+      scripts: [
+        { src: 'https://analytics.yohoyes.site/f.js', 'data-site': 'self_first' },
+        { src: 'https://www.pvuv.ai/f.js', 'data-site': 'official_second' },
+      ],
+      beforeLoad(sandbox, ctx) {
+        // Standard pre-init stub queue with pre-load queued events (using real `arguments` objects!)
+        vm.runInContext(`
+          window.pvuv = window.pvuv || function () { (window.pvuv.q = window.pvuv.q || []).push(arguments); };
+          window.pvuv('event', 'pre_1', { stage: 'pre' });
+          window.pvuv('event', 'pre_2', { stage: 'pre' });
+        `, ctx);
+      },
+    },
+  );
+
+  // Storage isolated under _pvs_*
+  assert.ok(h.storage.get('_pvs_id'), 'self-hosted uses _pvs_id');
+  assert.equal(h.storage.get('_pv_id'), undefined, 'does not touch _pv_id');
+
+  // Gap events fired during the 50ms window AFTER self-hosted loaded but BEFORE official pvuv.ai loads
+  h.sandbox.pvuv('event', 'gap_1', { stage: 'gap' });
+  h.sandbox.pvuv('event', 'gap_2', { stage: 'gap' });
+
+  // Simulate late inline stub re-init `window.pvuv = window.pvuv || function(){...}` — must NOT corrupt fanout or clear early queue
+  vm.runInContext(`window.pvuv = window.pvuv || function () { (window.pvuv.q = window.pvuv.q || []).push(arguments); };`, h.ctx);
+
+  // Now official pvuv.ai/f.js loads SECOND and executes its exact real init sequence:
+  // `let ct = window.pvuv && window.pvuv.q; window.pvuv = at; if (Array.isArray(ct)) for (let e of ct) at(...e);`
+  const officialReceived = [];
+  h.sandbox._officialReceived = officialReceived;
+  vm.runInContext(`
+    (function () {
+      function at(cmd, a, b) {
+        window._officialReceived.push([cmd, a, b]);
+      }
+      let ct = window.pvuv && window.pvuv.q;
+      window.pvuv = at;
+      if (Array.isArray(ct)) for (let e of ct) at(...e);
+    })();
+  `, h.ctx);
+
+  // Live events fired AFTER both scripts are loaded
+  h.sandbox.pvuv('event', 'live_1', { stage: 'live' });
+  h.sandbox.pvuv('event', 'live_2', { stage: 'live' });
+  h.advance(4000);
+
+  // Verify official received ALL 6 events in exact order, each exactly ONCE
+  assert.deepEqual(
+    officialReceived.map((c) => c[1]),
+    ['pre_1', 'pre_2', 'gap_1', 'gap_2', 'live_1', 'live_2'],
+    'official received pre + gap + live events with zero loss and zero duplicates',
+  );
+
+  // Verify self-hosted received ALL 6 events, each exactly ONCE
+  const selfCustom = h.allSentEvents()
+    .filter((e) => ['pre_1', 'pre_2', 'gap_1', 'gap_2', 'live_1', 'live_2'].includes(e.e))
+    .map((e) => e.e);
+  assert.deepEqual(
+    selfCustom,
+    ['pre_1', 'pre_2', 'gap_1', 'gap_2', 'live_1', 'live_2'],
+    'self-hosted received pre + gap + live events with zero loss and zero duplicates',
+  );
+
+  // After both scripts loaded, early queue was cleared so fanout.q is empty
+  assert.equal(h.sandbox.pvuv.q.length, 0, 'early buffer cleared after second handler attached');
+
+  // Sub-scenario 2b: uncalled stub (prev.q is undefined) + self-hosted loads FIRST + gap event + official loads SECOND
+  const hUncalled = createHarness(
+    { 'data-site': 'self_uncalled', 'data-api': 'https://in.yohoyes.site', 'data-coexist': 'true' },
+    {
+      beforeLoad(_sandbox, ctx) {
+        vm.runInContext(`window.pvuv = window.pvuv || function () { (window.pvuv.q = window.pvuv.q || []).push(arguments); };`, ctx);
+      },
+    },
+  );
+  hUncalled.sandbox.pvuv('event', 'gap_after_uncalled_stub', { n: 1 });
+  const off2 = [];
+  hUncalled.sandbox._off2 = off2;
+  vm.runInContext(`
+    (function () {
+      function at(cmd, a, b) { window._off2.push([cmd, a, b]); }
+      let ct = window.pvuv && window.pvuv.q;
+      window.pvuv = at;
+      if (Array.isArray(ct)) for (let e of ct) at(...e);
+    })();
+  `, hUncalled.ctx);
+  hUncalled.sandbox.pvuv('event', 'live_after_uncalled_stub', { n: 2 });
+  hUncalled.advance(4000);
+  assert.deepEqual(off2.map((c) => c[1]), ['gap_after_uncalled_stub', 'live_after_uncalled_stub']);
+  assert.deepEqual(
+    hUncalled.allSentEvents().filter((e) => e.e.includes('uncalled_stub')).map((e) => e.e),
+    ['gap_after_uncalled_stub', 'live_after_uncalled_stub'],
+  );
+
+  // Sub-scenario 2c: no stub at all (window.pvuv === undefined) + self-hosted loads FIRST
+  const hNoStub = createHarness(
+    { 'data-site': 'self_nostub', 'data-api': 'https://in.yohoyes.site', 'data-coexist': 'true' },
+  );
+  hNoStub.sandbox.pvuv('event', 'gap_nostub', { n: 1 });
+  const off3 = [];
+  hNoStub.sandbox._off3 = off3;
+  vm.runInContext(`
+    (function () {
+      function at(cmd, a, b) { window._off3.push([cmd, a, b]); }
+      let ct = window.pvuv && window.pvuv.q;
+      window.pvuv = at;
+      if (Array.isArray(ct)) for (let e of ct) at(...e);
+    })();
+  `, hNoStub.ctx);
+  hNoStub.sandbox.pvuv('event', 'live_nostub', { n: 2 });
+  hNoStub.advance(4000);
+  assert.deepEqual(off3.map((c) => c[1]), ['gap_nostub', 'live_nostub']);
+  assert.deepEqual(
+    hNoStub.allSentEvents().filter((e) => e.e.includes('nostub')).map((e) => e.e),
+    ['gap_nostub', 'live_nostub'],
+  );
+});
+
+test('Dual-tag coexistence Scenario 3: pre-existing custom Object.defineProperty setter dispatcher (unlimited-krillion.com pattern) -> zero double-wrapping or double-firing', () => {
+  // Pattern A1: custom setter dispatcher exposes `.q` and lets each SDK replay on attach
+  let setterCalls = 0;
+  const registered = [];
+  const officialReceived = [];
+
+  const h1 = createHarness(
+    { 'data-site': 'uk_self', 'data-api': 'https://in.yohoyes.site' },
+    {
+      scripts: [
+        { src: 'https://www.pvuv.ai/f.js', 'data-site': 'uk_official' },
+        { src: 'https://analytics.yohoyes.site/f.js', 'data-site': 'uk_self' },
+      ],
+      beforeLoad(sandbox) {
+        const earlyQ = [];
+        function dispatcher(...args) {
+          if (!registered.length) { earlyQ.push(args); return; }
+          for (const fn of registered) fn(...args);
+        }
+        Object.defineProperty(dispatcher, 'q', { get: () => earlyQ.slice() });
+        Object.defineProperty(sandbox, 'pvuv', {
+          configurable: true,
+          get: () => dispatcher,
+          set(fn) {
+            setterCalls++;
+            if (typeof fn === 'function' && !registered.includes(fn)) registered.push(fn);
+          },
+        });
+        // Pre-init event queued into custom dispatcher
+        sandbox.pvuv('event', 'uk_pre', { v: 1 });
+        // Official script attaches first via custom setter
+        const officialAt = (cmd, a, b) => officialReceived.push([cmd, a, b]);
+        const ct = sandbox.pvuv && sandbox.pvuv.q;
+        sandbox.pvuv = officialAt;
+        if (Array.isArray(ct)) for (const item of ct) officialAt(...item);
+      },
+    },
+  );
+
+  // Custom descriptor was NOT overwritten; our apiCall plugged straight into existing setter
+  assert.equal(setterCalls, 2, 'custom setter invoked once for official and once for self-hosted');
+  assert.equal(registered.length, 2, 'exactly 2 handlers registered without double-wrapping');
+  assert.ok(h1.storage.get('_pvs_id'), 'storage still isolated under _pvs_*');
+
+  // Fire live event through custom dispatcher
+  h1.sandbox.pvuv('event', 'uk_live', { v: 2 });
+  h1.advance(4000);
+
+  assert.deepEqual(officialReceived.map((c) => c[1]), ['uk_pre', 'uk_live'], 'official received pre + live once');
+  const selfUk = h1.allSentEvents().filter((e) => e.e.startsWith('uk_')).map((e) => e.e);
+  assert.deepEqual(selfUk, ['uk_pre', 'uk_live'], 'self-hosted received pre + live exactly once (zero double-fire)');
+
+  // Pattern A2: custom setter replays internal queue INSIDE set(fn) and does NOT expose `.q`
+  const reg2 = [];
+  const h2 = createHarness(
+    { 'data-site': 'uk_self_2', 'data-api': 'https://in.yohoyes.site', 'data-coexist': 'true' },
+    {
+      beforeLoad(sandbox) {
+        const q = [['event', 'setter_replay_only', { k: 1 }]];
+        function disp(...args) { for (const fn of reg2) fn(...args); }
+        Object.defineProperty(sandbox, 'pvuv', {
+          configurable: false, // even non-configurable custom setter must work cleanly!
+          get: () => disp,
+          set(fn) {
+            if (typeof fn === 'function' && !reg2.includes(fn)) {
+              reg2.push(fn);
+              for (const item of q) fn(...item);
+            }
+          },
+        });
+      },
+    },
+  );
+  h2.sandbox.pvuv('event', 'setter_live', { k: 2 });
+  h2.advance(4000);
+  const selfUk2 = h2.allSentEvents().filter((e) => e.e.startsWith('setter_')).map((e) => e.e);
+  assert.deepEqual(selfUk2, ['setter_replay_only', 'setter_live'], 'replays exactly once with non-configurable setter');
+});
+
+test('Dual-tag coexistence Scenario 4: solo mode (no pvuv.ai script) keeps _pv_ prefix and standard window.pvuv behavior', () => {
+  const h = createHarness(
+    { 'data-site': 'solo_site', 'data-api': 'https://in.yohoyes.site' },
+    {
+      scripts: [{ src: 'https://analytics.yohoyes.site/f.js', 'data-site': 'solo_site' }],
+      beforeLoad(_sandbox, ctx) {
+        vm.runInContext(`
+          window.pvuv = window.pvuv || function () { (window.pvuv.q = window.pvuv.q || []).push(arguments); };
+          window.pvuv('event', 'solo_pre', { ok: 1 });
+        `, ctx);
+      },
+    },
+  );
+
+  // Storage uses standard _pv_* prefix (NOT _pvs_*)
+  assert.ok(h.storage.get('_pv_id'), 'solo mode keeps _pv_id');
+  assert.ok(h.storage.get('_pv_sid'), 'solo mode keeps _pv_sid');
+  assert.ok(h.storage.get('_pv_ft'), 'solo mode keeps _pv_ft');
+  assert.equal(h.storage.get('_pvs_id'), undefined, 'solo mode does not write _pvs_id');
+
+  // Plain data property on window.pvuv (no custom setter installed)
+  const desc = Object.getOwnPropertyDescriptor(h.sandbox, 'pvuv');
+  assert.equal(desc?.set, undefined, 'solo mode does not install Object.defineProperty setter');
+  assert.equal(typeof h.sandbox.pvuv, 'function');
+  assert.equal(h.sandbox.pvuv.q, undefined);
+
+  h.sandbox.pvuv('event', 'solo_live', { ok: 2 });
+  h.advance(4000);
+  const evs = h.allSentEvents().filter((e) => e.e.startsWith('solo_')).map((e) => e.e);
+  assert.deepEqual(evs, ['solo_pre', 'solo_live'], 'solo mode replays pre-init queue and tracks live events');
+
+  // Explicit data-prefix override works even in solo mode
+  const hPref = createHarness(
+    { 'data-site': 'pref_site', 'data-api': 'https://in.yohoyes.site', 'data-prefix': '_custom_' },
+    { scripts: [{ src: 'https://analytics.yohoyes.site/f.js', 'data-site': 'pref_site' }] },
+  );
+  assert.ok(hPref.storage.get('_custom_id'), 'respects explicit data-prefix');
+  assert.equal(hPref.storage.get('_pv_id'), undefined, 'does not write _pv_id when data-prefix is set');
 });
