@@ -453,6 +453,7 @@
     <div class="menu-wrap" id="overflowWrap">
       <button type="button" class="btn icon" id="overflowBtn" aria-label="More actions" title="More actions" data-i18n-title="More actions">⋯</button>
       <div class="menu-pop" id="overflowPop" hidden>
+        <button type="button" class="menu-item" id="menuAgentHub">⚡ <span data-i18n="Agent Collaboration Hub">Agent Collaboration Hub</span></button>
         <button type="button" class="menu-item" id="menuConnectAi">🤖 <span data-i18n="Connect AI">Connect AI</span></button>
         <button type="button" class="menu-item" id="embedBtn">&lt;/&gt; <span data-i18n="Embed code">Embed code</span></button>
         <button type="button" class="menu-item" id="shareBtn">🔗 <span data-i18n="Share link">Share link</span></button>
@@ -478,6 +479,7 @@
     <pre class="code-block" id="onboardSnippet"></pre>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px">
       <button class="btn primary" id="onboardCopy" data-i18n="Copy snippet">Copy snippet</button>
+      <button class="btn" id="onboardAgentPrompt">🤖 <span data-i18n="Copy Agent onboarding prompt">Copy Agent onboarding prompt</span></button>
       <a class="btn" href="/health.html" data-i18n="Run self-check ↗">Run self-check ↗</a>
       <span class="loading" id="onboardProbe" data-i18n="listening for events…">listening for events…</span>
     </div>
@@ -783,7 +785,7 @@
     <p class="muted" id="vitalsEmpty" hidden data-i18n="no data yet">no data yet</p>
   </section>
 
-  <!-- ══ 8. AI REPORT ════════════════════════════════════════════════════ -->
+  <!-- ══ 8. AI REPORT & OPTIMIZATION VERIFICATION LEDGER ═════════════════ -->
   <section class="sec" data-sec="ai" hidden>
     <div class="chart-head" style="margin-top:4px">
       <h2 data-i18n="AI report">AI report</h2>
@@ -792,6 +794,7 @@
       </div>
     </div>
     <div class="panel" id="aiReport"><p class="loading" data-i18n="loading…">loading…</p></div>
+    <div id="aiOptLedger" style="margin-top:16px"></div>
   </section>
 </main>
 
@@ -805,6 +808,7 @@
 <script src="/site-modules.js"></script>
 <script src="/site-deep.js"></script>
 <script src="/site-briefing.js"></script>
+<script src="/agent-collab.js"></script>
 <script>
 const site = new URLSearchParams(location.search).get('id');
 if (!site) location.href = '/sites.html';
@@ -1110,11 +1114,12 @@ function breakdownTableHTML(dim, rows) {
   const fDim = filterDimFor(dim);
   const clickable = !!fDim;
   const isPage = dim === 'page';
+  const is404 = dim === 'page_404';
   const showRev = (dim === 'source' || dim === 'channel' || dim === 'page' || dim === 'utm_campaign')
     && rows.some((r) => Number(r.revenue || 0) > 0);
   const headers = showRev ? [...cfg.headers, 'Revenue', 'RPV'] : cfg.headers;
   const max = Math.max(1, ...rows.map((r) => Number(cfg.bar(r)) || 0));
-  const actColW = isPage ? '54px' : '26px';
+  const actColW = is404 ? '82px' : isPage ? '54px' : '26px';
   return `<table><tr>${headers.map((h, i) => `<th${i ? ' class="num"' : ''}>${te(h)}</th>`).join('')}${clickable ? `<th style="width:${actColW}"></th>` : ''}</tr>`
     + rows.map((r, idx) => {
         const baseCells = cfg.cells(r);
@@ -1128,8 +1133,11 @@ function breakdownTableHTML(dim, rows) {
         const uxBtn = isPage
           ? `<button type="button" class="ux-btn" data-ux="${idx}" title="${te('Page UX & click map')}" aria-label="${te('Page UX & click map')}">📊</button>`
           : '';
+        const agent404Btn = is404
+          ? `<button type="button" class="agent-btn" data-agent-404="${idx}" title="${te('Hand off to Agent')}">🤖</button> `
+          : '';
         const exclCell = clickable
-          ? `<td style="padding:2px 4px;text-align:right;white-space:nowrap">${uxBtn}<button type="button" class="excl-btn" data-excl="${idx}" title="${te('Exclude from dashboard')}" aria-label="${te('Exclude')}">⊘</button></td>`
+          ? `<td style="padding:2px 4px;text-align:right;white-space:nowrap">${agent404Btn}${uxBtn}<button type="button" class="excl-btn" data-excl="${idx}" title="${te('Exclude from dashboard')}" aria-label="${te('Exclude')}">⊘</button></td>`
           : '';
         return `<tr${clickable ? ' class="clickable"' : ''} data-i="${idx}">${lead}${cells.slice(1).map((c) => `<td class="num">${c}</td>`).join('')}${exclCell}</tr>`;
       }).join('') + '</table>'
@@ -1158,10 +1166,26 @@ function bindBreakdownClicks(container, dim, rows, onSelect) {
   const cfg = dimConfig[dim];
   container.querySelectorAll('tr.clickable').forEach((tr) =>
     tr.addEventListener('click', (e) => {
-      if (e.target.closest('.excl-btn,.ux-btn')) return;
+      if (e.target.closest('.excl-btn,.ux-btn,.agent-btn')) return;
       const r = rows[Number(tr.dataset.i)];
       addFilter(fDim, cfg.val(r), r.keys, 'include');
       if (onSelect) onSelect();
+    }));
+  container.querySelectorAll('[data-agent-404]').forEach((btn) =>
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const r = rows[Number(btn.dataset.agent404)];
+      if (r && window.PVAgent) {
+        window.PVAgent.openHandoffModal(site, {
+          title: `Fix 404 route: ${r.path} (${r.pv || 0} hits)`,
+          source_type: '404',
+          target_path: r.path,
+          metric_key: '404_count',
+          baseline_value: Number(r.pv || 0),
+          target_direction: 'down',
+          agent_context: { hits: r.pv || 0, visitors: r.uv || 0, top_referrer: r.top_referrer || null },
+        });
+      }
     }));
   container.querySelectorAll('.ux-btn').forEach((btn) =>
     btn.addEventListener('click', (e) => {
@@ -1282,6 +1306,8 @@ async function loadGoalsAndCtit() {
 
 // ── modals & popovers ──────────────────────────────────────────────────────
 function openModal(title, html) {
+  const box = document.querySelector('#modal .modal-box');
+  if (box) box.classList.remove('wide');
   document.getElementById('modalTitle').textContent = title;
   document.getElementById('modalBody').innerHTML = html;
   document.getElementById('modal').hidden = false;
@@ -1308,33 +1334,14 @@ document.getElementById('overflowBtn').addEventListener('click', (e) => {
 document.getElementById('overflowPop').addEventListener('click', (e) => e.stopPropagation());
 document.getElementById('periodWrap').addEventListener('click', (e) => e.stopPropagation());
 
-// Connect AI modal
+// Agent Collaboration Hub & Connect AI modals
+document.getElementById('menuAgentHub').addEventListener('click', () => {
+  closePopovers();
+  if (window.PVAgent) window.PVAgent.openHub('keys', { siteId: site });
+});
 document.getElementById('menuConnectAi').addEventListener('click', () => {
   closePopovers();
-  const apiBase = location.origin.replace(/^(https?:\/\/)(?:www|console|analytics)\./, '$1api.');
-  const mcpJson = JSON.stringify({
-    mcpServers: {
-      pvuv: {
-        command: 'npx',
-        args: ['-y', 'pvuv-mcp'],
-        env: { PVUV_API_URL: apiBase, PVUV_API_TOKEN: '<your-api-token>' },
-      },
-    },
-  }, null, 2);
-  const cliCmd = `export PVUV_API_URL="${apiBase}"\nexport PVUV_API_TOKEN="<your-api-token>"\nnode cli/pvuv.mjs overview ${site} --period today`;
-  openModal(t('Connect AI'), `
-    <p class="muted" style="margin:0 0 10px;font-size:13px">${te('Let Claude, Cursor, or any MCP-compatible assistant read this site’s traffic, audit tracking health, and inspect funnels. Create a read-only token in Settings ⚙ first.')}</p>
-    <h3 style="margin-top:12px">1. ${te('MCP server config (Claude Desktop / Cursor)')}</h3>
-    <pre class="code-block" id="mcpCfg">${esc(mcpJson)}</pre>
-    <div style="display:flex;gap:8px;margin-top:8px">
-      <button class="btn sm" id="copyMcp">${te('Copy MCP config')}</button>
-      <a class="btn sm" href="/sites.html">${te('Manage API tokens')} →</a>
-    </div>
-    <h3 style="margin-top:16px">2. ${te('CLI quick check')}</h3>
-    <pre class="code-block">${esc(cliCmd)}</pre>`);
-  document.getElementById('copyMcp').addEventListener('click', async (e) => {
-    try { await navigator.clipboard.writeText(mcpJson); e.target.textContent = t('Copied!'); } catch { /* ignore */ }
-  });
+  if (window.PVAgent) window.PVAgent.openConnectAiModal(site);
 });
 
 // Keyboard shortcuts modal
@@ -1372,7 +1379,7 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-// Embed code modal
+// Embed code modal (with Agent Onboarding Kit & Ingestion Self-Verify)
 document.getElementById('embedBtn').addEventListener('click', async () => {
   closePopovers();
   const s = allSites.find((x) => x.site_id === site) || { site_id: site };
@@ -1381,12 +1388,21 @@ document.getElementById('embedBtn').addEventListener('click', async () => {
   document.getElementById('modalBody').innerHTML = `
     <p class="muted" style="margin:0 0 10px;font-size:13px">${te('Add this to every page, before </head> or at the end of <body>.')}</p>
     <pre class="code-block" id="embedCode">${esc(code)}</pre>
-    <div style="display:flex;align-items:center;gap:10px;margin-top:12px">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:12px">
       <button class="btn primary" id="embedCopy">${te('Copy snippet')}</button>
+      <button class="btn" id="embedAgentPrompt">🤖 ${te('Copy Agent onboarding prompt')}</button>
+      <button class="btn" id="embedVerify">🔍 ${te('Verify ingestion')}</button>
       <a class="btn" href="/health.html" target="_blank" rel="noopener">${te('Run self-check')} ↗</a>
-    </div>`;
+    </div>
+    <div id="embedVerifyOut"></div>`;
   document.getElementById('embedCopy').onclick = async (ev) => {
     try { await navigator.clipboard.writeText(code); ev.target.textContent = t('Copied!'); } catch { /* ignore */ }
+  };
+  document.getElementById('embedAgentPrompt').onclick = (ev) => {
+    if (window.PVAgent) window.PVAgent.copyAgentOnboardingSpec(site, ev.currentTarget);
+  };
+  document.getElementById('embedVerify').onclick = () => {
+    if (window.PVAgent) window.PVAgent.runVerifyIngestion(site, document.getElementById('embedVerifyOut'));
   };
 });
 
@@ -2187,7 +2203,7 @@ const LEGACY_HASH_ANCHOR = {
   campaigns: 'ov-utm-goals', goals: 'ov-utm-goals', quality: 'ov-ai-quality',
 };
 const BEHAVIOR_SUB_HASH = {
-  paths: 'paths', friction: 'friction', retention: 'retention', engagement: 'engagement', sessions: 'sessions',
+  paths: 'paths', friction: 'friction', retention: 'retention', engagement: 'engagement', sessions: 'sessions', optimizations: 'optimizations',
 };
 const SECTION_LOADERS = {
   overview: async () => {
@@ -2209,7 +2225,10 @@ const SECTION_LOADERS = {
   },
   adguard: () => loadAdguard(),
   vitals: async () => { await loadVitals(); document.getElementById('vitalsEmpty').hidden = !document.getElementById('vitalsSec').hidden; },
-  ai: () => loadAiReport(),
+  ai: async () => {
+    await loadAiReport();
+    if (window.PVAgent) window.PVAgent.renderOptimizationLedger(document.getElementById('aiOptLedger'), site, false);
+  },
 };
 
 let activeSec = 'overview';
@@ -2351,6 +2370,10 @@ async function startOnboarding(s) {
   document.getElementById('onboardSnippet').textContent = code;
   document.getElementById('onboardCopy').onclick = async () => {
     try { await navigator.clipboard.writeText(code); document.getElementById('onboardCopy').textContent = t('Copied!'); } catch { /* ignore */ }
+  };
+  const obAgent = document.getElementById('onboardAgentPrompt');
+  if (obAgent) obAgent.onclick = (ev) => {
+    if (window.PVAgent) window.PVAgent.copyAgentOnboardingSpec(s.site_id, ev.currentTarget);
   };
   const probe = async () => {
     try {

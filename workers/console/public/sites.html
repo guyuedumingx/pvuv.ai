@@ -135,6 +135,7 @@
           </div>
         </div>
       </div>
+      <button class="btn" id="btnAgentHub">🤖 <span data-i18n="Agent Hub">Agent Hub</span></button>
       <button class="btn" id="btnBin"><span data-i18n="Recycle bin">Recycle bin</span><span class="bin-count" id="binCount" hidden>0</span></button>
       <button class="btn primary" id="btnAdd">＋ <span data-i18n="New site">New site</span></button>
       <button class="btn icon" id="btnSettings" title="Settings" data-i18n-title="Settings" aria-label="Settings">⚙</button>
@@ -237,8 +238,11 @@
       <button type="submit" data-i18n="Save AI settings">Save AI settings</button>
     </form>
     <form class="create subform-sep" id="tokenSettings">
-      <div class="full" style="margin-bottom:4px"><strong class="section-hdr" data-i18n="API tokens">API tokens</strong>
-        <span class="muted" style="font-size:12px" data-i18n="token-help"> — read-only credentials for the CLI, the MCP server and other integrations. Shown once at creation.</span></div>
+      <div class="full" style="margin-bottom:4px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+        <div><strong class="section-hdr" data-i18n="API tokens">API tokens</strong>
+          <span class="muted" style="font-size:12px" data-i18n="token-help"> — read-only credentials for the CLI, the MCP server and other integrations. Shown once at creation.</span></div>
+        <button type="button" class="btn sm" id="openHubFromTok">🤖 <span data-i18n="Agent Collaboration Hub">Agent Collaboration Hub</span> →</button>
+      </div>
       <div><label><span data-i18n="Token name">Token name</span><input id="tokName" maxlength="60" placeholder="Claude Desktop"></label></div>
       <div><label><span data-i18n="Scope">Scope</span>
         <select id="tokSite"><option value="" data-i18n="All my sites">All my sites</option></select></label></div>
@@ -298,6 +302,7 @@
 </div>
 
 <script src="/street-view.js"></script>
+<script src="/agent-collab.js"></script>
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const t = (s) => window.PVI18N.t(s);
@@ -359,6 +364,8 @@ syncViewUI();
 
 // --- modal helpers ----------------------------------------------------------
 function openModal(title, html) {
+  const box = document.querySelector('#modal .modal-box');
+  if (box) box.classList.remove('wide');
   document.getElementById('modalTitle').textContent = title;
   document.getElementById('modalBody').innerHTML = html;
   document.getElementById('modal').hidden = false;
@@ -384,6 +391,8 @@ function togglePanel(id) {
   if (!opened.hidden) opened.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 document.getElementById('btnAdd').addEventListener('click', () => togglePanel('addPanel'));
+document.getElementById('btnAgentHub').addEventListener('click', () => window.PVAgent && window.PVAgent.openHub('keys'));
+document.getElementById('openHubFromTok').addEventListener('click', () => window.PVAgent && window.PVAgent.openHub('keys'));
 document.getElementById('btnSettings').addEventListener('click', () => { togglePanel('homePanel'); loadTokens(); loadStorage(); });
 document.querySelectorAll('.panel .close').forEach((b) =>
   b.addEventListener('click', () => { document.getElementById(b.dataset.close).hidden = true; }));
@@ -646,12 +655,21 @@ function openEmbedModal(s) {
   openModal(`${t('Embed code')} · ${s.name}`, `
     <p class="muted" style="margin:0 0 10px;font-size:13px">${te('Add this to every page, before </head> or at the end of <body>.')}</p>
     <pre style="margin:0;white-space:pre-wrap;word-break:break-all;font-size:12.5px;background:var(--code-bg);color:var(--code-text);border:1px solid var(--border);border-radius:var(--radius);padding:12px">${esc(code)}</pre>
-    <div style="display:flex;gap:8px;margin-top:12px">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px">
       <button class="btn primary" id="mCopySnip">${te('Copy snippet')}</button>
+      <button class="btn" id="mCopyAgentSpec">🤖 ${te('Copy Agent onboarding prompt')}</button>
+      <button class="btn" id="mVerifyIng">🔍 ${te('Verify ingestion')}</button>
       <a class="btn" href="/site.html?id=${encodeURIComponent(s.site_id)}">${te('Open dashboard')} →</a>
-    </div>`);
+    </div>
+    <div id="mVerifyOut"></div>`);
   document.getElementById('mCopySnip').addEventListener('click', async (e) => {
     try { await navigator.clipboard.writeText(code); e.target.textContent = t('Copied!'); } catch { /* ignore */ }
+  });
+  document.getElementById('mCopyAgentSpec').addEventListener('click', (e) => {
+    if (window.PVAgent) window.PVAgent.copyAgentOnboardingSpec(s.site_id, e.currentTarget);
+  });
+  document.getElementById('mVerifyIng').addEventListener('click', () => {
+    if (window.PVAgent) window.PVAgent.runVerifyIngestion(s.site_id, document.getElementById('mVerifyOut'));
   });
 }
 

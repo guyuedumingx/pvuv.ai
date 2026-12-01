@@ -359,7 +359,9 @@
                 + '<td class="num">' + (p.quick_backs ? C.fmt(p.quick_backs) : '<span class="muted">0</span>') + '</td>'
                 + '<td class="num">' + (p.errors ? '<span style="color:var(--bad-text);font-weight:600">' + C.fmt(p.errors) + '</span>' : '<span class="muted">0</span>') + '</td>'
                 + '<td>' + issueTag + '</td>'
-                + '<td class="num"><button type="button" class="all-btn" data-page-ux="' + C.esc(p.path) + '">' + C.te('Inspect →') + '</button></td></tr>';
+                + '<td class="num nowrap">'
+                + ((p.friction_score > 0 || p.errors > 0) ? '<button type="button" class="agent-btn" data-agent-fr-idx="' + pages.indexOf(p) + '">🤖 ' + C.te('Agent') + '</button> ' : '')
+                + '<button type="button" class="all-btn" data-page-ux="' + C.esc(p.path) + '">' + C.te('Inspect →') + '</button></td></tr>';
             }).join('') + '</table>'
           : '<p class="muted">' + C.te('No UX friction recorded in this period — looking smooth!') + '</p>')
         + '</div>';
@@ -367,14 +369,15 @@
       var errs = d.errors || [];
       var errHtml = '<div class="panel" style="margin-bottom:14px"><div class="sec-head" style="margin-top:0"><h2>' + C.te('Frontend JS errors') + '</h2></div>'
         + (errs.length
-          ? '<table><tr><th>' + C.te('Error message') + '</th><th class="num">' + C.te('Count') + '</th><th class="num">' + C.te('Visitors') + '</th><th>' + C.te('Pages') + '</th><th>' + C.te('Environment') + '</th><th>' + C.te('Last seen') + '</th></tr>'
-            + errs.map(function (e) {
+          ? '<table><tr><th>' + C.te('Error message') + '</th><th class="num">' + C.te('Count') + '</th><th class="num">' + C.te('Visitors') + '</th><th>' + C.te('Pages') + '</th><th>' + C.te('Environment') + '</th><th>' + C.te('Last seen') + '</th><th></th></tr>'
+            + errs.map(function (e, eIdx) {
               return '<tr><td style="max-width:340px;word-break:break-word"><code style="color:var(--bad-text)">' + C.esc(e.message) + '</code>' + (e.filename ? '<div class="muted" style="font-size:11.5px;margin-top:2px">' + C.esc(e.filename) + '</div>' : '') + '</td>'
                 + '<td class="num"><b>' + C.fmt(e.count) + '</b></td>'
                 + '<td class="num">' + C.fmt(e.visitors) + '</td>'
                 + '<td class="muted">' + e.pages.map(C.esc).join(', ') + '</td>'
                 + '<td class="muted nowrap">' + C.esc((e.browsers || []).slice(0, 2).join('/') + (e.oses && e.oses.length ? ' · ' + e.oses.slice(0, 2).join('/') : '')) + '</td>'
-                + '<td class="muted nowrap">' + C.esc(fmtTs(e.last_seen)) + '</td></tr>';
+                + '<td class="muted nowrap">' + C.esc(fmtTs(e.last_seen)) + '</td>'
+                + '<td class="num nowrap"><button type="button" class="agent-btn" data-agent-err-idx="' + eIdx + '">🤖 ' + C.te('Agent') + '</button></td></tr>';
             }).join('') + '</table>'
           : '<p class="muted">' + C.te('No frontend JS errors recorded in this period.') + '</p>')
         + '</div>';
@@ -394,6 +397,38 @@
       host.innerHTML = cards + pagesHtml + errHtml + elHtml;
       host.querySelectorAll('[data-page-ux]').forEach(function (b) {
         b.addEventListener('click', function () { openPageDrilldown(b.dataset.pageUx); });
+      });
+      host.querySelectorAll('[data-agent-fr-idx]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var p = pages[Number(b.dataset.agentFrIdx)];
+          if (p && window.PVAgent) {
+            window.PVAgent.openHandoffModal(C.site, {
+              title: 'Reduce UX friction on ' + p.path + ' (score ' + p.friction_score + ', ' + p.top_issue + ')',
+              source_type: 'friction',
+              target_path: p.path,
+              metric_key: 'friction_score',
+              baseline_value: Number(p.friction_score || 0),
+              target_direction: 'down',
+              agent_context: { pv: p.pv, rage: p.rage, dead: p.dead, quick_backs: p.quick_backs, errors: p.errors, top_issue: p.top_issue },
+            });
+          }
+        });
+      });
+      host.querySelectorAll('[data-agent-err-idx]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var er = errs[Number(b.dataset.agentErrIdx)];
+          if (er && window.PVAgent) {
+            window.PVAgent.openHandoffModal(C.site, {
+              title: 'Fix JS error: ' + String(er.message || '').slice(0, 100),
+              source_type: 'error',
+              target_path: (er.pages && er.pages[0]) || '/',
+              metric_key: 'error_count',
+              baseline_value: Number(er.count || 0),
+              target_direction: 'down',
+              agent_context: { message: er.message, filename: er.filename, pages: er.pages, browsers: er.browsers, oses: er.oses, visitors: er.visitors },
+            });
+          }
+        });
       });
     } catch (e) {
       host.innerHTML = '<div class="panel"><p class="muted">' + C.te('no data yet') + '</p></div>';
@@ -936,6 +971,7 @@
       ['retention', 'Retention & cohorts'],
       ['engagement', 'Scroll & clicks'],
       ['sessions', 'Visitor sessions'],
+      ['optimizations', 'Optimization ledger'],
     ];
     nav.innerHTML = items.map(function (it) {
       return '<button type="button" data-bsub="' + it[0] + '"' + (activeSub === it[0] ? ' class="active"' : '') + '>' + C.te(it[1]) + '</button>';
@@ -955,10 +991,13 @@
     if (activeSub === 'retention') return loadRetention();
     if (activeSub === 'engagement') return loadEngagement();
     if (activeSub === 'sessions') return loadSessions();
+    if (activeSub === 'optimizations' && window.PVAgent) {
+      return window.PVAgent.renderOptimizationLedger(document.getElementById('behBody'), C.site, false);
+    }
   }
 
   function loadBehavior(sub) {
-    if (sub && ['paths', 'friction', 'retention', 'engagement', 'sessions'].indexOf(sub) >= 0) {
+    if (sub && ['paths', 'friction', 'retention', 'engagement', 'sessions', 'optimizations'].indexOf(sub) >= 0) {
       activeSub = sub;
     }
     renderSubTabs();

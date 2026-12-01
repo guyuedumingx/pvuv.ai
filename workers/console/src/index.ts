@@ -27,8 +27,11 @@ import {
 } from '../../api/src/deep-queries';
 import { sitesStreetSummary, siteBriefing } from '../../api/src/street-queries';
 import { parseBotDirectory } from '../../../shared/botdir';
-import { createToken, bearerFrom, hashToken, looksLikeApiToken } from '../../../shared/tokens';
-import { verifySession, SESSION_COOKIE } from '../../api/src/auth';
+import { createToken, bearerFrom, looksLikeApiToken } from '../../../shared/tokens';
+import { looksLikeAgentKey } from '../../../shared/agent-keys';
+import { verifySession, SESSION_COOKIE, authenticateRequest, authorizeSiteCaller, recordAgentAudit } from '../../api/src/auth';
+import { handleMcpHttp } from '../../api/src/mcp-http';
+import { handleAgentRoutes } from '../../api/src/agent-routes';
 import { generateSiteId, generateWebhookSecret, hmacSign, serializeCookie } from '../../../shared/ids';
 import { runDiagnostics, probeEvent } from './diagnostics';
 import {
@@ -52,6 +55,7 @@ export interface Env {
   ASSETS: Fetcher;
   /** Secrets via `wrangler secret put` — never in any file. */
   HMAC_KEY: string;
+  API_TOKEN?: string;
   GOOGLE_CLIENT_SECRET?: string;
   GITHUB_CLIENT_SECRET?: string;
   /** Optional fallback LLM key for AI reports (§13). The deployer normally sets
@@ -81,6 +85,25 @@ const SDK_SWR = 86400;    // then background-refresh for up to a day
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    // Remote Streamable-HTTP MCP server mounted directly at /mcp
+    if (url.pathname === '/mcp' || url.pathname === '/mcp/') {
+      const rawTok = bearerFrom(request);
+      if (rawTok && !looksLikeAgentKey(rawTok) && !env.API_TOKEN) {
+        // Handle locally if it's a valid legacy api_tokens token; otherwise transparently
+        // forward to sibling api.<domain>/mcp so deployment-wide master API_TOKEN works too.
+        const resp = await handleMcpHttp(request.clone(), env);
+        if (resp.status === 401) {
+          const apiHost = url.hostname.replace(/^(www|console|analytics)\./, 'api.');
+          if (apiHost !== url.hostname) {
+            const upstream = new URL(request.url);
+            upstream.hostname = apiHost;
+            return fetch(new Request(upstream.toString(), request));
+          }
+        }
+        return resp;
+      }
+      return handleMcpHttp(request, env);
+    }
     if (url.pathname.startsWith('/api/')) {
       let resp: Response;
       try {
@@ -300,42 +323,39 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     return resp;
   }
 
-  // Timeline annotations API: accepts EITHER console session cookie OR a
-  // personal API token (Bearer pvuv_...) so CI/CD pipelines and Orca deploys
-  // can automatically drop release flags via POST /api/sites/:id/annotations.
+  // Phase 5 Agent Collaboration routes (accepts console session OR scoped pvuv_ak_... keys!)
+  const agentResp = await handleAgentRoutes(request, env, '/api', url);
+  if (agentResp) return agentResp;
+
+  // Timeline annotations API: accepts console session cookie, scoped agent key
+  // (`pvuv_ak_...`), or legacy personal API token (`pvuv_...`).
   const annApiMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/annotations(?:\/(\d+))?$/);
   if (annApiMatch) {
     const [, siteId, annId] = annApiMatch;
-    let owner: string | null = await verifySession(env.HMAC_KEY, request.headers.get('cookie'));
-    if (!owner) {
-      const tok = bearerFrom(request);
-      if (tok && looksLikeApiToken(tok)) {
-        const hash = await hashToken(env.HMAC_KEY, tok);
-        const tRow = await env.DB.prepare(
-          'SELECT owner_id, site_id, revoked_at FROM api_tokens WHERE token_hash = ?',
-        ).bind(hash).first<{ owner_id: string; site_id: string | null; revoked_at: number | null }>();
-        if (tRow && !tRow.revoked_at && (!tRow.site_id || tRow.site_id === siteId)) owner = tRow.owner_id;
-      }
-    }
-    if (!owner) throw new ApiError(401, 'auth required');
-    const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
-    if (!site || site.owner_id !== owner) throw new ApiError(403, 'not your site');
-
+    const caller = await authenticateRequest(request, env);
     if (request.method === 'GET' && !annId) {
+      await authorizeSiteCaller(env.DB, caller, siteId, 'read');
       return json(await listAnnotations(env.DB, siteId, url.searchParams.get('start'), url.searchParams.get('end')));
     }
+    await authorizeSiteCaller(env.DB, caller, siteId, 'annotate');
     if (request.method === 'POST' && !annId) {
       let body: Record<string, unknown>;
       try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
-      return json(await createAnnotation(env.DB, siteId, body), 201);
+      const created = await createAnnotation(env.DB, siteId, body);
+      await recordAgentAudit(env.DB, caller, 'api:create_annotation', siteId, `${created.event_date} [${created.category}] ${created.title}`);
+      return json(created, 201);
     }
     if ((request.method === 'PUT' || request.method === 'PATCH') && annId) {
       let body: Record<string, unknown>;
       try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
-      return json(await updateAnnotation(env.DB, siteId, parseInt(annId, 10), body));
+      const updated = await updateAnnotation(env.DB, siteId, parseInt(annId, 10), body);
+      await recordAgentAudit(env.DB, caller, 'api:update_annotation', siteId, `id=${annId} ${updated.title}`);
+      return json(updated);
     }
     if (request.method === 'DELETE' && annId) {
-      return json(await deleteAnnotation(env.DB, siteId, parseInt(annId, 10)));
+      const deleted = await deleteAnnotation(env.DB, siteId, parseInt(annId, 10));
+      await recordAgentAudit(env.DB, caller, 'api:delete_annotation', siteId, `id=${annId}`);
+      return json(deleted);
     }
     return json({ error: 'method not allowed' }, 405);
   }

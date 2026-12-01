@@ -157,7 +157,10 @@
       + '</div>'
       + '<div class="brief-foot">'
       + '<span class="muted" style="font-size:11.5px">' + C.esc(d.period ? (d.period.start === d.period.end ? d.period.start : (d.period.start + ' → ' + d.period.end)) : '') + '</span>'
+      + '<div style="display:flex;gap:6px;flex-wrap:wrap">'
+      + '<a class="btn sm" href="#optimizations" data-brief-jump="optimizations">🔁 ' + C.te('Optimization ledger') + '</a>'
       + '<a class="btn sm" href="/sites.html#street">← ' + C.te('Back to Site Street') + '</a>'
+      + '</div>'
       + '</div>';
 
     bindClose();

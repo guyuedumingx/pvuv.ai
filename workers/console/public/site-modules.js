@@ -518,6 +518,7 @@
       }
     }
     bits.push('<button type="button" class="all-btn" data-drop="' + i + '">' + C.te('see who →') + '</button>');
+    bits.push('<button type="button" class="agent-btn" data-agent-fdrop="' + i + '">🤖 ' + C.te('Agent') + '</button>');
     return '<div class="fdrop">' + bits.join(' ') + '</div>';
   }
 
@@ -617,6 +618,25 @@
       out.querySelectorAll('[data-drop]').forEach(function (b) {
         b.addEventListener('click', function () { openDropoff(Number(b.dataset.drop), valid, steps); });
       });
+      out.querySelectorAll('[data-agent-fdrop]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var idx = Number(b.dataset.agentFdrop);
+          var cur = steps[idx];
+          var nxt = steps[idx + 1];
+          if (cur && nxt && window.PVAgent) {
+            var conv = cur.visitors > 0 ? Math.round((nxt.visitors / cur.visitors) * 1000) / 10 : 0;
+            window.PVAgent.openHandoffModal(C.site, {
+              title: 'Improve funnel drop-off: ' + cur.value + ' → ' + nxt.value + ' (' + conv + '% conv)',
+              source_type: 'funnel',
+              target_path: cur.type === 'page' ? cur.value : '/',
+              metric_key: 'funnel_step_conversion',
+              baseline_value: conv,
+              target_direction: 'up',
+              agent_context: { funnel_id: currentFunnelId, step_index: idx, steps: valid, entered: cur.visitors, converted: nxt.visitors, dropped: cur.dropped, friction: cur.friction || null },
+            });
+          }
+        });
+      });
     } catch (e) {
       out.innerHTML = '<p class="muted">' + C.te('funnel failed') + '</p>';
     }
@@ -664,6 +684,8 @@
             var issueNote = ev.issues && ev.issues.length ? '<div style="font-size:11.5px;color:var(--warn-text)">' + C.esc(ev.issues.map(trIssue).join(' · ')) + '</div>' : '';
             var delBtn = ev.source === 'plan'
               ? '<button type="button" class="btn sm danger" data-tp-del="' + C.esc(ev.event_name) + '">×</button>' : '';
+            var agentThBtn = (ev.status === 'missing' || ev.status === 'stale' || (ev.issues && ev.issues.length))
+              ? '<button type="button" class="agent-btn" data-agent-th="' + C.esc(ev.event_name) + '" data-agent-th-st="' + C.esc(ev.status) + '">🤖 ' + C.te('Agent') + '</button> ' : '';
             return '<tr><td><b>' + C.esc(ev.event_name) + '</b>' + (ev.description ? '<div class="muted" style="font-size:11.5px">' + C.esc(trDesc(ev.description)) + '</div>' : '') + issueNote + '</td>'
               + '<td class="muted nowrap">' + C.te(srcLabel[ev.source] || ev.source) + '</td>'
               + '<td>' + statusBadge(ev.status) + '</td>'
@@ -671,7 +693,7 @@
               + '<td class="num">' + C.fmt(ev.visitors_period) + '</td>'
               + '<td class="muted nowrap">' + C.esc(last) + '</td>'
               + '<td>' + propsTxt + '</td>'
-              + '<td class="num">' + delBtn + '</td></tr>';
+              + '<td class="num nowrap">' + agentThBtn + delBtn + '</td></tr>';
           }).join('') + '</table>'
         : '<p class="muted">' + C.te('No custom events tracked or planned yet. Add expected events below or send events via pvuv("event", "signup").') + '</p>';
 
@@ -697,6 +719,23 @@
         b.addEventListener('click', async function () {
           await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/tracking_plan/' + encodeURIComponent(b.dataset.tpDel), { method: 'DELETE' }));
           loadTrackingHealth();
+        });
+      });
+      el.querySelectorAll('[data-agent-th]').forEach(function (b) {
+        b.addEventListener('click', function () {
+          var evName = b.dataset.agentTh;
+          var evObj = evs.find(function (x) { return x.event_name === evName; }) || {};
+          if (window.PVAgent) {
+            window.PVAgent.openHandoffModal(C.site, {
+              title: 'Repair ' + (evObj.status || 'missing') + ' tracking event: ' + evName,
+              source_type: 'tracking',
+              target_path: '/',
+              metric_key: 'friction_score',
+              baseline_value: 0,
+              target_direction: 'down',
+              agent_context: { event_name: evName, status: evObj.status, issues: evObj.issues || [], description: evObj.description || '' },
+            });
+          }
         });
       });
       el.querySelectorAll('[data-sug-funnel]').forEach(function (b) {

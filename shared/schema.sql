@@ -321,3 +321,103 @@ CREATE TABLE visitor_daily (
 CREATE INDEX idx_vd_site_vid ON visitor_daily(site_id, visitor_id, day);
 CREATE INDEX idx_sess_site_verdict ON sessions(site_id, verdict, started_at);
 CREATE INDEX idx_vp_site_first     ON visitor_profiles(site_id, first_seen);
+
+-- Phase 5: Agent Collaboration Engine (migration 0024)
+CREATE TABLE agent_api_keys (
+  id            TEXT PRIMARY KEY,
+  owner_id      TEXT NOT NULL DEFAULT 'admin',
+  name          TEXT NOT NULL,
+  key_prefix    TEXT NOT NULL,
+  key_hash      TEXT NOT NULL UNIQUE,
+  scopes_json   TEXT NOT NULL,
+  site_ids_json TEXT,
+  last_used_at  INTEGER,
+  expires_at    INTEGER,
+  revoked_at    INTEGER,
+  created_at    INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX idx_agent_keys_hash  ON agent_api_keys(key_hash);
+CREATE INDEX idx_agent_keys_owner ON agent_api_keys(owner_id, created_at);
+
+CREATE TABLE agent_audit_log (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  key_id      TEXT,
+  key_name    TEXT NOT NULL,
+  action      TEXT NOT NULL,
+  site_id     TEXT,
+  summary     TEXT,
+  status      TEXT NOT NULL DEFAULT 'ok',
+  created_at  INTEGER NOT NULL
+);
+CREATE INDEX idx_agent_audit_created ON agent_audit_log(created_at);
+CREATE INDEX idx_agent_audit_site    ON agent_audit_log(site_id, created_at);
+
+CREATE TABLE optimization_items (
+  id                  TEXT PRIMARY KEY,
+  site_id             TEXT NOT NULL,
+  title               TEXT NOT NULL,
+  source_type         TEXT NOT NULL DEFAULT 'manual',
+  target_path         TEXT,
+  metric_key          TEXT NOT NULL DEFAULT 'friction_score',
+  baseline_value      REAL,
+  target_direction    TEXT NOT NULL DEFAULT 'down',
+  status              TEXT NOT NULL DEFAULT 'open',
+  annotation_id       INTEGER,
+  verify_window_hours INTEGER NOT NULL DEFAULT 48,
+  deployed_at         INTEGER,
+  verified_at         INTEGER,
+  post_value          REAL,
+  delta_pct           REAL,
+  verdict_summary     TEXT,
+  agent_context_json  TEXT,
+  created_at          INTEGER NOT NULL
+);
+CREATE INDEX idx_opt_items_site   ON optimization_items(site_id, created_at);
+CREATE INDEX idx_opt_items_status ON optimization_items(status, deployed_at);
+
+CREATE TABLE agent_handoff_webhooks (
+  id             TEXT PRIMARY KEY,
+  owner_id       TEXT NOT NULL DEFAULT 'admin',
+  name           TEXT NOT NULL,
+  webhook_url    TEXT NOT NULL,
+  webhook_format TEXT NOT NULL DEFAULT 'orca',
+  auth_header    TEXT,
+  enabled        INTEGER NOT NULL DEFAULT 1,
+  created_at     INTEGER NOT NULL,
+  updated_at     INTEGER NOT NULL
+);
+CREATE INDEX idx_handoff_wh_owner ON agent_handoff_webhooks(owner_id, enabled);
+
+CREATE TABLE alert_rules (
+  id                TEXT PRIMARY KEY,
+  owner_id          TEXT NOT NULL DEFAULT 'admin',
+  site_id           TEXT NOT NULL DEFAULT '*',
+  name              TEXT NOT NULL,
+  rule_type         TEXT NOT NULL,
+  threshold_json    TEXT NOT NULL DEFAULT '{}',
+  webhook_url       TEXT NOT NULL,
+  webhook_format    TEXT NOT NULL DEFAULT 'generic',
+  cooldown_minutes  INTEGER NOT NULL DEFAULT 180,
+  enabled           INTEGER NOT NULL DEFAULT 1,
+  last_triggered_at INTEGER,
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
+);
+CREATE INDEX idx_alert_rules_enabled ON alert_rules(enabled, site_id);
+
+CREATE TABLE alert_deliveries (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  rule_id       TEXT NOT NULL,
+  site_id       TEXT NOT NULL,
+  rule_type     TEXT NOT NULL,
+  severity      TEXT NOT NULL DEFAULT 'warn',
+  title         TEXT NOT NULL,
+  summary       TEXT NOT NULL,
+  payload_json  TEXT,
+  http_status   INTEGER,
+  response_body TEXT,
+  ok            INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL
+);
+CREATE INDEX idx_alert_deliv_created ON alert_deliveries(created_at);
+CREATE INDEX idx_alert_deliv_rule    ON alert_deliveries(rule_id, created_at);
