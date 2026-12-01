@@ -6,6 +6,7 @@
 <title>Sites — pvuv.ai</title>
 <script src="/theme.js"></script>
 <link rel="stylesheet" href="/console.css">
+<link rel="stylesheet" href="/street-view.css">
 <style>
   .brand img.logo { height: 26px; display: block; }
   .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
@@ -92,7 +93,19 @@
 </header>
 <main>
   <div class="head">
-    <h2 data-i18n="Your sites">Your sites</h2>
+    <div class="head-left">
+      <h2 data-i18n="Your sites">Your sites</h2>
+      <div class="view-seg" id="viewSwitcher" role="tablist" aria-label="View mode">
+        <button type="button" role="tab" id="btnViewReports" data-view="reports" aria-selected="true" class="active">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="2" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/></svg>
+          <span data-i18n="Reports">Reports</span>
+        </button>
+        <button type="button" role="tab" id="btnViewStreet" data-view="street" aria-selected="false">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 7L4 3.2h8L13.5 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.2 7h9.6v5.5a1 1 0 0 1-1 1H4.2a1 1 0 0 1-1-1V7Z" stroke="currentColor" stroke-width="1.4"/><path d="M6.6 13.5v-3.2h2.8v3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+          <span data-i18n="Site Street">Site Street</span>
+        </button>
+      </div>
+    </div>
     <div class="toolbar">
       <div class="period-wrap" id="periodWrap">
         <select id="period" aria-label="Date range">
@@ -140,6 +153,7 @@
   </div>
 
   <div id="sites"><p class="loading" data-i18n="loading…">loading…</p></div>
+  <div id="streetRoot" hidden></div>
 
   <section id="rankingSection" hidden style="margin-top:26px">
     <div class="head" style="margin-bottom:10px">
@@ -283,6 +297,7 @@
   </div>
 </div>
 
+<script src="/street-view.js"></script>
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const t = (s) => window.PVI18N.t(s);
@@ -294,8 +309,53 @@ let ingestHostCfg = '';
 let cachedSites = [];
 let summaryMap = new Map();
 let summaryUvApprox = false;
+let streetData = null;
+let streetDataPeriod = null;
+let streetReqSeq = 0;
 let lastBranding = null;
 let openCardMenuId = null;
+
+// Dual-mode view state: 'reports' | 'street' (Concept C)
+let activeView = (() => {
+  const h = (location.hash || '').replace(/^#/, '').toLowerCase();
+  if (h === 'street' || h === 'reports') return h;
+  try {
+    const saved = localStorage.getItem('pvuv.sitesView');
+    if (saved === 'street' || saved === 'reports') return saved;
+  } catch { /* ignore */ }
+  return 'reports';
+})();
+
+function syncViewUI() {
+  const isStreet = activeView === 'street';
+  document.getElementById('btnViewReports').classList.toggle('active', !isStreet);
+  document.getElementById('btnViewReports').setAttribute('aria-selected', String(!isStreet));
+  document.getElementById('btnViewStreet').classList.toggle('active', isStreet);
+  document.getElementById('btnViewStreet').setAttribute('aria-selected', String(isStreet));
+  document.getElementById('sites').hidden = isStreet;
+  document.getElementById('streetRoot').hidden = !isStreet;
+  if (!isStreet && window.PVStreet) window.PVStreet.stop();
+}
+
+function setViewMode(mode) {
+  if (mode !== 'reports' && mode !== 'street') return;
+  activeView = mode;
+  try { localStorage.setItem('pvuv.sitesView', mode); } catch { /* ignore */ }
+  syncViewUI();
+  renderSites();
+  if (mode === 'street' && cachedSites.length && streetDataPeriod !== activePeriod) {
+    loadStreetSummary();
+  }
+}
+
+document.querySelectorAll('#viewSwitcher button[data-view]').forEach((btn) => {
+  btn.addEventListener('click', () => setViewMode(btn.dataset.view));
+});
+window.addEventListener('hashchange', () => {
+  const h = (location.hash || '').replace(/^#/, '').toLowerCase();
+  if (h === 'street' || h === 'reports') setViewMode(h);
+});
+syncViewUI();
 
 // --- modal helpers ----------------------------------------------------------
 function openModal(title, html) {
@@ -425,17 +485,9 @@ function humanShareNum(o) {
   return ((o.clean_count + o.suspect_count) / o.pv) * 100;
 }
 
-function renderSites() {
-  const el = document.getElementById('sites');
-  if (!cachedSites.length) {
-    el.innerHTML = `<p class="empty">${te('No sites yet — use the “＋ New site” button to add one.')}<br>`
-      + `${te('Just deployed?')} <a href="/health.html">${te('Run the self-check ↗')}</a></p>`;
-    return;
-  }
+function filteredSortedSites() {
   const q = (document.getElementById('searchSites').value || '').trim().toLowerCase();
   const sortBy = document.getElementById('sortSites').value;
-  const now = Date.now();
-
   let list = cachedSites.filter((s) => {
     if (!q) return true;
     const doms = parseDomains(s.allowed_domains).join(' ').toLowerCase();
@@ -443,7 +495,6 @@ function renderSites() {
       || s.site_id.toLowerCase().includes(q)
       || doms.includes(q);
   });
-
   list.sort((a, b) => {
     const sa = summaryMap.get(a.site_id) || { pv: 0, uv: 0, clean_count: 0, suspect_count: 0 };
     const sb = summaryMap.get(b.site_id) || { pv: 0, uv: 0, clean_count: 0, suspect_count: 0 };
@@ -456,6 +507,44 @@ function renderSites() {
     if (sortBy === 'name') return (a.name || '').localeCompare(b.name || '');
     return (b.created_at || 0) - (a.created_at || 0);
   });
+  return list;
+}
+
+function handleSiteCardAction(act, siteId) {
+  const s = cachedSites.find((x) => x.site_id === siteId);
+  if (!s) return;
+  if (act === 'embed') openEmbedModal(s);
+  else if (act === 'share') openShareModal(s);
+  else if (act === 'settings') openSiteSettingsModal(s);
+  else if (act === 'trash') moveToTrash(s);
+}
+
+function renderStreetView() {
+  const host = document.getElementById('streetRoot');
+  if (!host || !window.PVStreet) return;
+  const list = filteredSortedSites();
+  window.PVStreet.render(host, {
+    sites: list,
+    hasAnySites: cachedSites.length > 0,
+    streetData: streetDataPeriod === activePeriod ? streetData : null,
+    period: activePeriod,
+    onAction: handleSiteCardAction,
+  });
+}
+
+function renderSites() {
+  if (activeView === 'street') {
+    renderStreetView();
+    return;
+  }
+  const el = document.getElementById('sites');
+  if (!cachedSites.length) {
+    el.innerHTML = `<p class="empty">${te('No sites yet — use the “＋ New site” button to add one.')}<br>`
+      + `${te('Just deployed?')} <a href="/health.html">${te('Run the self-check ↗')}</a></p>`;
+    return;
+  }
+  const now = Date.now();
+  const list = filteredSortedSites();
 
   if (!list.length) {
     el.innerHTML = `<p class="empty">${te('No matching sites.')}</p>`;
@@ -684,6 +773,21 @@ async function openRecycleBin() {
 }
 document.getElementById('btnBin').addEventListener('click', openRecycleBin);
 
+async function loadStreetSummary() {
+  if (!cachedSites.length) return;
+  const reqPeriod = activePeriod;
+  const seq = ++streetReqSeq;
+  try {
+    const d = await (await guard(await fetch(`/api/sites/street-summary?period=${encodeURIComponent(reqPeriod)}`))).json();
+    if (seq !== streetReqSeq || reqPeriod !== activePeriod) return;
+    streetData = d;
+    streetDataPeriod = reqPeriod;
+    summaryUvApprox = !!d.uv_approx;
+    summaryMap = new Map((d.sites || []).map((o) => [o.site_id, o]));
+    renderSites();
+  } catch { /* keep street cards with graceful fallback */ }
+}
+
 async function loadSites() {
   const r = await guard(await fetch('/api/sites'));
   const data = await r.json();
@@ -694,9 +798,15 @@ async function loadSites() {
   bc.hidden = tc === 0;
 
   summaryMap = new Map();
+  streetData = null;
+  streetDataPeriod = null;
   renderSites();
 
   if (!cachedSites.length) return;
+  if (activeView === 'street') {
+    await loadStreetSummary();
+    return;
+  }
   try {
     const d = await (await guard(await fetch(`/api/sites/summary?period=${encodeURIComponent(activePeriod)}`))).json();
     summaryUvApprox = !!d.uv_approx;

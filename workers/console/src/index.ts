@@ -25,6 +25,7 @@ import {
   scrollAndClicks, sessionsFeed, sessionTimeline, revenueAnalytics,
   listAnnotations, createAnnotation, updateAnnotation, deleteAnnotation,
 } from '../../api/src/deep-queries';
+import { sitesStreetSummary, siteBriefing } from '../../api/src/street-queries';
 import { parseBotDirectory } from '../../../shared/botdir';
 import { createToken, bearerFrom, hashToken, looksLikeApiToken } from '../../../shared/tokens';
 import { verifySession, SESSION_COOKIE } from '../../api/src/auth';
@@ -122,12 +123,21 @@ export default {
     // loader script: serve from assets but pin a bounded, revalidating cache
     // policy we control (Workers Static Assets defaults aren't guaranteed), so
     // an in-place f.js upgrade propagates predictably to embedded sites.
-    if (url.pathname === '/f.js' && request.method === 'GET') {
+    if (url.pathname === '/f.js' && (request.method === 'GET' || request.method === 'HEAD')) {
       const asset = await env.ASSETS.fetch(request);
       if (!asset.ok) return asset;
       const h = new Headers(asset.headers);
       h.set('cache-control', `public, max-age=${SDK_MAX_AGE}, stale-while-revalidate=${SDK_SWR}`);
       h.set('content-type', 'application/javascript; charset=utf-8');
+      return new Response(asset.body, { status: asset.status, headers: h });
+    }
+    // 3D clay isometric storefront assets: guarantee image/webp + immutable edge cache
+    if (url.pathname.startsWith('/assets/tycoon/') && url.pathname.endsWith('.webp') && (request.method === 'GET' || request.method === 'HEAD')) {
+      const asset = await env.ASSETS.fetch(request);
+      if (!asset.ok) return asset;
+      const h = new Headers(asset.headers);
+      h.set('content-type', 'image/webp');
+      h.set('cache-control', 'public, max-age=31536000, immutable');
       return new Response(asset.body, { status: asset.status, headers: h });
     }
     return env.ASSETS.fetch(request);
@@ -656,6 +666,14 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     return json(await sitesSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
   }
 
+  // Concept C: batched street-view summary in ONE fast call (visitors, bots, friction, hourly time-lapse, grade, level)
+  if (path === '/api/sites/street-summary' && request.method === 'GET') {
+    const rows = await env.DB.prepare(
+      "SELECT site_id, name, allowed_domains, timezone FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest' ORDER BY created_at DESC",
+    ).bind(user).all<{ site_id: string; name: string; allowed_domains: string | null; timezone: string | null }>();
+    return json(await sitesStreetSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
+  }
+
   // recycle bin: soft-deleted sites
   if (path === '/api/sites/trash' && request.method === 'GET') {
     const rows = await env.DB.prepare(
@@ -935,7 +953,8 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   const m = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/([a-z_]+)(?:\/([^/]+)\/([a-z_]+))?$/);
   if (m && request.method === 'GET') {
     const [, siteId, resource, subId, subResource] = m;
-    const site = await env.DB.prepare('SELECT owner_id, timezone FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string; timezone: string }>();
+    const site = await env.DB.prepare('SELECT owner_id, name, allowed_domains, timezone FROM sites WHERE site_id = ?')
+      .bind(siteId).first<{ owner_id: string; name: string; allowed_domains: string | null; timezone: string }>();
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
 
     // period resolved in the site's own timezone (rollups are keyed on it)
@@ -945,6 +964,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     const compare = q.get('compare') === '1' || q.get('compare') === 'true';
     if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
     if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters, compare));
+    if (resource === 'briefing') return json(await siteBriefing(env.DB, { site_id: siteId, name: site.name, allowed_domains: site.allowed_domains }, period));
     if (resource === 'timeseries') return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters, compare));
     if (resource === 'paths') {
       return json(await userPaths(env.DB, siteId, period, {

@@ -265,6 +265,100 @@
   .diary-tl .dt { flex: 0 0 44px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
   .diary-tl .db { flex: 1; min-width: 0; }
   .diary-tl .dm { color: var(--muted); font-size: 12px; margin-top: 2px; line-height: 1.5; }
+
+  /* Concept C: Restrained Business Grade pill & Daily Briefing popover */
+  .brief-wrap { position: relative; display: inline-flex; }
+  .grade-pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 3px 11px; min-height: 28px;
+    border-radius: 999px; font-size: 12.5px; font-weight: 500; white-space: nowrap;
+    background: var(--surface-2); border: 1px solid var(--border); color: var(--text-2);
+    transition: background .14s, border-color .14s, color .14s, transform .14s;
+  }
+  .grade-pill:hover { background: var(--surface-3); border-color: var(--border-3); color: var(--text); }
+  .grade-pill b { font-weight: 800; font-size: 12.5px; font-variant-numeric: tabular-nums; color: var(--text); }
+  .grade-pill .gp-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted-2); flex: 0 0 auto; }
+  .grade-pill[data-tone="good"] { background: var(--good-bg); border-color: var(--good-border); color: var(--good-text); }
+  .grade-pill[data-tone="good"] .gp-dot { background: var(--good); }
+  .grade-pill[data-tone="good"] b { color: var(--good-text); }
+  .grade-pill[data-tone="info"] { background: var(--info-bg); border-color: var(--info-border); color: var(--info); }
+  .grade-pill[data-tone="info"] .gp-dot { background: var(--accent); }
+  .grade-pill[data-tone="info"] b { color: var(--info); }
+  .grade-pill[data-tone="warn"] { background: var(--warn-bg); border-color: var(--warn-border); color: var(--warn-text); }
+  .grade-pill[data-tone="warn"] .gp-dot { background: var(--warn); }
+  .grade-pill[data-tone="warn"] b { color: var(--warn-text); }
+  .grade-pill[data-tone="bad"] { background: var(--bad-bg); border-color: var(--bad-border); color: var(--bad-text); }
+  .grade-pill[data-tone="bad"] .gp-dot { background: var(--bad); }
+  .grade-pill[data-tone="bad"] b { color: var(--bad-text); }
+
+  .brief-pop {
+    position: absolute; top: calc(100% + 8px); left: 0; z-index: 70;
+    width: 410px; max-width: calc(100vw - 24px);
+    background: var(--surface); border: 1px solid var(--border); border-radius: 16px;
+    box-shadow: var(--shadow-pop); padding: 14px 16px 15px;
+  }
+  .brief-pop[hidden] { display: none; }
+  .brief-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 11px; }
+  .brief-head b { font-size: 13.5px; font-weight: 700; color: var(--text); }
+  .brief-x { background: none; border: 0; color: var(--muted); font-size: 19px; line-height: 1; width: 26px; height: 26px; border-radius: 6px; }
+  .brief-x:hover { background: var(--surface-2); color: var(--text); }
+  .brief-hero { display: flex; align-items: center; gap: 12px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+  .brief-thumb {
+    position: relative; width: 68px; height: 68px; flex: 0 0 68px; border-radius: 14px;
+    display: flex; align-items: center; justify-content: center;
+    background: radial-gradient(circle at 50% 35%, #fdfaf3, #eee8db);
+    border: 1px solid #e6dfd3;
+  }
+  :root[data-resolved-theme="dark"] .brief-thumb {
+    background: radial-gradient(circle at 50% 35%, #202a40, #131927);
+    border-color: rgba(148, 163, 184, 0.2);
+  }
+  .brief-bldg { width: 56px; height: 56px; object-fit: contain; filter: drop-shadow(0 5px 8px rgba(15, 23, 42, 0.16)); }
+  .brief-guard { position: absolute; right: -5px; bottom: -4px; width: 26px; height: 26px; object-fit: contain; filter: drop-shadow(0 0 6px rgba(34, 211, 238, 0.6)); }
+  .brief-meta { flex: 1; min-width: 0; }
+  .brief-name { font-size: 14.5px; font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .brief-lv-row { margin-top: 3px; }
+  .brief-kpi-line { margin-top: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .brief-kpi-line b { color: var(--text); }
+  .brief-grade-box {
+    flex: 0 0 auto; min-width: 66px; text-align: center; padding: 7px 10px;
+    border-radius: 12px; background: var(--surface-2); border: 1px solid var(--border);
+  }
+  .brief-grade-ltr { font-size: 24px; font-weight: 800; line-height: 1.05; letter-spacing: -.03em; color: var(--text); }
+  .brief-grade-sc { font-size: 10.5px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .brief-grade-box.tone-good { background: var(--good-bg); border-color: var(--good-border); }
+  .brief-grade-box.tone-good .brief-grade-ltr { color: var(--good-text); }
+  .brief-grade-box.tone-info { background: var(--info-bg); border-color: var(--info-border); }
+  .brief-grade-box.tone-info .brief-grade-ltr { color: var(--info); }
+  .brief-grade-box.tone-warn { background: var(--warn-bg); border-color: var(--warn-border); }
+  .brief-grade-box.tone-warn .brief-grade-ltr { color: var(--warn-text); }
+  .brief-grade-box.tone-bad { background: var(--bad-bg); border-color: var(--bad-border); }
+  .brief-grade-box.tone-bad .brief-grade-ltr { color: var(--bad-text); }
+
+  .brief-subgrid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 12px; }
+  .brief-sub { padding: 7px 10px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--border); }
+  .brief-sub-top { display: flex; justify-content: space-between; font-size: 11.5px; color: var(--muted); }
+  .brief-sub-top b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .brief-sub-bar { margin-top: 5px; height: 4px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+  .brief-sub-bar i { display: block; height: 100%; border-radius: 999px; }
+
+  .brief-bullets { display: flex; flex-direction: column; gap: 9px; margin-top: 12px; padding-top: 11px; border-top: 1px solid var(--border); }
+  .brief-bullet { display: flex; align-items: flex-start; gap: 9px; }
+  .bb-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex: 0 0 auto; }
+  .bb-dot.good, .bb-dot.ok { background: var(--good); }
+  .bb-dot.warn { background: var(--warn); }
+  .bb-dot.bad { background: var(--bad); }
+  .bb-dot.info { background: var(--accent); }
+  .bb-lbl { font-size: 11.5px; font-weight: 700; color: var(--text); line-height: 1.3; }
+  .bb-txt { font-size: 12.2px; color: var(--text-2); line-height: 1.45; margin-top: 1px; }
+  .brief-jump { font-weight: 600; white-space: nowrap; }
+
+  .brief-milestone { margin-top: 12px; padding: 9px 11px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--border); }
+  .brief-ms-top { display: flex; justify-content: space-between; font-size: 11.5px; font-weight: 600; color: var(--text-2); }
+  .brief-ms-bar { margin-top: 5px; height: 5px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+  .brief-ms-bar i { display: block; height: 100%; border-radius: 999px; background: linear-gradient(90deg, #2563eb, #10b981); }
+  .brief-ms-sub { margin-top: 4px; font-size: 11.5px; color: var(--muted); }
+
+  .brief-foot { margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 </style>
 </head>
 <body>
@@ -283,6 +377,12 @@
   <span class="rt-pill" id="realtimePill" title="Active human visitors in the last 5 minutes">
     <span class="pulse"></span><b id="rtCount">0</b> <span data-i18n="online · 5 min">online · 5 min</span>
   </span>
+  <div class="brief-wrap" id="briefWrap">
+    <button type="button" class="grade-pill" id="gradePill" aria-haspopup="dialog" aria-expanded="false" title="Daily business briefing" data-i18n-title="Daily business briefing">
+      <span class="gp-dot"></span><span data-i18n="Business grade">Business grade</span> <b id="gradePillVal">…</b>
+    </button>
+    <div class="brief-pop" id="briefPop" hidden role="dialog" aria-label="Daily business briefing"></div>
+  </div>
   <div class="menu-wrap" id="filterWrap">
     <button type="button" class="btn sm" id="filterBtn">＋ <span data-i18n="Filter">Filter</span></button>
     <div class="filter-pop" id="filterPop" hidden>
@@ -704,6 +804,7 @@
 
 <script src="/site-modules.js"></script>
 <script src="/site-deep.js"></script>
+<script src="/site-briefing.js"></script>
 <script>
 const site = new URLSearchParams(location.search).get('id');
 if (!site) location.href = '/sites.html';
@@ -1193,6 +1294,7 @@ function closePopovers() {
   document.getElementById('overflowPop').hidden = true;
   document.getElementById('filterPop').hidden = true;
   document.getElementById('customRangePop').hidden = true;
+  if (window.PVBriefing) window.PVBriefing.close();
   closeSwitch();
 }
 document.addEventListener('click', closePopovers);
@@ -2159,6 +2261,7 @@ async function load() {
   renderCards(ov);
   renderShadowBanner(ov);
   renderSecNav();
+  if (window.PVBriefing) window.PVBriefing.refresh();
   const section = showSection(activeSec, { push: false });
   await loadAlerts();
   await section;
@@ -2350,10 +2453,11 @@ document.getElementById('metric').addEventListener('change', () => { savePrefs()
 document.getElementById('interval').addEventListener('change', () => { savePrefs(); loadChart(); });
 window.addEventListener('hashchange', () => showSection(location.hash.slice(1), { push: false }));
 
-// Expose shared helpers for site-modules.js & site-deep.js
+// Expose shared helpers for site-modules.js, site-deep.js & site-briefing.js
 window.PVSiteCtx = {
   site, get, guard, esc, t, te, fmt, pctf, dur, money,
   sourceLabel, canonicalSource, flagEmoji, openModal, closeModal,
+  closePopovers, showSection,
   getPeriod: () => activePeriod,
   CRAWLER_CAT,
   CHANNEL_LABEL,
@@ -2375,6 +2479,7 @@ renderFilters();
 buildTabs();
 window.PVModules.init(window.PVSiteCtx);
 window.PVDeep.init(window.PVSiteCtx);
+if (window.PVBriefing) window.PVBriefing.init(window.PVSiteCtx);
 
 loadBrand();
 window.PVI18N.mountSelect(document.getElementById('lang'));
@@ -2382,6 +2487,7 @@ window.PVTHEME.mountSelect(document.getElementById('themeSel'));
 window.PVI18N.applyStatic();
 document.addEventListener('pvuv:lang', () => {
   buildTabs(); populateControls(); renderFilters(); setTitle();
+  if (window.PVBriefing) window.PVBriefing.rerender();
   load(); pollRealtime(); loadAnomalies();
 });
 
