@@ -4,57 +4,89 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Sites — pvuv.ai</title>
+<script src="/theme.js"></script>
 <link rel="stylesheet" href="/console.css">
 <style>
-  .brand img.logo { height: 28px; display: block; }
+  .brand img.logo { height: 26px; display: block; }
   .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-  .head h2 { margin: 0; }
-  .toolbar { display: flex; align-items: center; gap: 8px; }
-  .scards { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin-top: 14px; }
-  .scard { display: block; background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg); padding: 16px; color: inherit; transition: border-color .12s, background .12s, transform .12s; }
-  .scard:hover { border-color: var(--border-3); background: #191d26; text-decoration: none; transform: translateY(-1px); }
-  .scard .name { font-weight: 700; font-size: 15px; }
-  .scard .dom { color: var(--muted); font-size: 12px; margin-top: 2px; word-break: break-all; }
-  .scard .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; }
-  .scard .stat .v { font-size: 19px; font-weight: 700; font-variant-numeric: tabular-nums; }
-  .scard .stat .k { color: var(--muted); font-size: 11px; }
-  .scard .foot { margin-top: 12px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
-  .scard .foot .spacer { flex: 1; }
-  .panel.form { margin-top: 16px; border-radius: var(--radius-lg); padding: 18px; }
+  .head h2 { margin: 0; font-size: 16px; font-weight: 700; color: var(--text); }
+  .toolbar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .subbar { display: flex; align-items: center; gap: 10px; margin-top: 12px; flex-wrap: wrap; }
+  .subbar input#searchSites { width: 260px; max-width: 100%; }
+  .scards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin-top: 16px; }
+  @media (max-width: 960px) { .scards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 620px) { .scards { grid-template-columns: 1fr; } }
+  .scard {
+    position: relative; display: flex; flex-direction: column;
+    background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-lg);
+    padding: 16px 18px; color: inherit; box-shadow: var(--shadow-sm);
+    transition: border-color .12s, box-shadow .12s, transform .12s;
+    cursor: pointer; text-decoration: none;
+  }
+  .scard:hover { border-color: var(--border-3); box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06); transform: translateY(-1px); text-decoration: none; }
+  .scard-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .scard-title { min-width: 0; flex: 1; }
+  .scard .name { font-weight: 700; font-size: 15.5px; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .scard .dom { color: var(--muted); font-size: 12.5px; margin-top: 2px; display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .scard .dom-main { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .scard .dom-more { font-size: 11.5px; color: var(--muted); font-weight: 500; flex: 0 0 auto; }
+  .scard-more-btn {
+    width: 30px; height: 28px; padding: 0; border-radius: 6px;
+    border: 1px solid var(--border); background: var(--surface); color: var(--muted);
+    display: inline-flex; align-items: center; justify-content: center; font-size: 15px; line-height: 1; flex: 0 0 auto;
+  }
+  .scard-more-btn:hover { background: var(--surface-2); border-color: var(--border-2); color: var(--text); }
+  .scard .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 16px; }
+  .scard .stat { min-width: 0; }
+  .scard .stat .v { font-size: 20px; font-weight: 700; font-variant-numeric: tabular-nums; letter-spacing: -.015em; color: var(--text); }
+  .scard .stat .v.hs-good { color: var(--good-text); }
+  .scard .stat .v.hs-warn { color: var(--warn-text); }
+  .scard .stat .v.hs-bad { color: var(--bad-text); }
+  .scard .stat .k { color: var(--muted); font-size: 11.5px; margin-top: 1px; }
+  .scard .foot { margin-top: 14px; display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .bin-count {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; background: var(--surface-3); color: var(--text-2);
+  }
+  .period-wrap { position: relative; display: inline-flex; }
+  .panel.form { margin-top: 18px; border-radius: var(--radius-lg); padding: 20px; }
   .panel .phead { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
-  .panel .phead h3 { margin: 0; font-size: 14px; }
-  .panel .close { background: none; border: 0; color: var(--muted); font-size: 18px; line-height: 1; padding: 2px 6px; border-radius: 6px; }
+  .panel .phead h3 { margin: 0; font-size: 15px; }
+  .panel .close { background: none; border: 0; color: var(--muted); font-size: 20px; line-height: 1; padding: 2px 7px; border-radius: 6px; }
   .panel .close:hover { color: var(--text); background: var(--surface-2); }
   form.create { display: grid; gap: 12px; grid-template-columns: 1fr 1fr; }
-  form.create label { font-size: 13px; color: var(--muted); display: block; }
-  form.create input, form.create select, form.create textarea { width: 100%; margin-top: 3px; background-color: var(--bg); }
+  form.create label { font-size: 12.5px; color: var(--muted); display: block; }
+  form.create input, form.create select, form.create textarea { width: 100%; margin-top: 4px; background-color: var(--surface); }
   form.create button[type="submit"], form.create button.act { grid-column: span 2; justify-self: start; }
-  form.create button { min-height: 32px; padding: 5px 16px; border: 1px solid var(--accent-2); border-radius: var(--radius-sm); background: var(--accent-2); color: #fff; font-weight: 600; }
+  form.create button { min-height: 34px; padding: 5px 16px; border: 1px solid var(--accent-2); border-radius: var(--radius-sm); background: var(--accent-2); color: #fff; font-weight: 600; }
   form.create button:hover { background: var(--accent-3); border-color: var(--accent-3); }
   form.create button[type="button"] { background: var(--surface); border-color: var(--border-2); color: var(--text-2); font-weight: 500; }
   form.create button[type="button"]:hover { background: var(--surface-2); border-color: var(--border-3); color: var(--text); }
   form.create button.danger { background: var(--bad-bg); border-color: var(--bad-border); color: var(--bad-text); }
   form.create .actions { grid-column: span 2; display: flex; gap: 8px; flex-wrap: wrap; }
-  form.create .section-title { grid-column: span 2; margin: 4px 0 -4px; }
-  form.create .section-title strong { font-size: 13px; color: #c7cdd8; }
-  form.create .section-title span { font-size: 12px; color: var(--muted); }
-  form.create .subform { grid-column: span 2; border-top: 1px solid var(--border); padding-top: 16px; margin-top: 4px; }
+  .subform-sep { margin-top: 18px; border-top: 1px solid var(--border); padding-top: 18px; }
+  .section-hdr { font-size: 13.5px; color: var(--text); font-weight: 600; }
   .full { grid-column: span 2; }
-  .snippet { display: none; margin-top: 14px; background: #0c1117; border: 1px solid #2b3a2e; border-radius: var(--radius); padding: 14px; }
-  .snippet pre { margin: 8px 0 0; white-space: pre-wrap; word-break: break-all; font-size: 12.5px; color: #9ece9e; font-family: var(--mono); }
-  .err { color: var(--bad); font-size: 13px; grid-column: span 2; min-height: 1em; margin: 0; }
-  .helpbox { font-size: 12px; color: var(--muted); background: #0c1117; border: 1px solid var(--border); border-radius: var(--radius); padding: 10px; }
-  @media (max-width: 560px) { form.create { grid-template-columns: 1fr; } form.create button[type="submit"], form.create .actions, form.create .section-title, form.create .subform, .err, .full { grid-column: span 1; } }
+  .snippet { display: none; margin-top: 14px; background: var(--code-bg); border: 1px solid var(--good-border); border-radius: var(--radius); padding: 14px; }
+  .snippet pre { margin: 8px 0 0; white-space: pre-wrap; word-break: break-all; font-size: 12.5px; color: var(--code-text); font-family: var(--mono); }
+  .err { color: var(--bad-text); font-size: 13px; grid-column: span 2; min-height: 1em; margin: 0; }
+  .helpbox { font-size: 12.5px; color: var(--muted); background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
+  .tok-box { background: var(--code-bg); border: 1px solid var(--good-border); border-radius: var(--radius); padding: 12px; margin-bottom: 4px; }
+  .bin-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--row-border); flex-wrap: wrap; }
+  .bin-row:last-child { border-bottom: 0; }
+  .bin-acts { display: flex; gap: 8px; }
+  @media (max-width: 560px) { form.create { grid-template-columns: 1fr; } form.create button[type="submit"], form.create .actions, .err, .full { grid-column: span 1; } }
   #ranking th { white-space: nowrap; }
 </style>
 </head>
 <body>
 <script src="/i18n.js"></script>
 <header>
-  <span class="brand" id="brand">pvuv.ai</span>
+  <span class="brand" id="brand">Web analytics</span>
   <div class="hdr-right">
     <select id="lang" aria-label="Language"></select>
-    <a href="/health.html" id="selfcheckLink" class="btn" data-i18n="Self-check">Self-check</a>
+    <select id="themeSel" aria-label="Theme"></select>
     <button id="logout" class="btn" data-i18n="Sign out">Sign out</button>
   </div>
 </header>
@@ -62,33 +94,57 @@
   <div class="head">
     <h2 data-i18n="Your sites">Your sites</h2>
     <div class="toolbar">
-      <select id="period" aria-label="Date range">
-        <optgroup label="Rolling" data-i18n-label="Rolling">
-          <option value="24h" selected data-i18n="Last 24 hours">Last 24 hours</option>
-          <option value="today" data-i18n="Today">Today</option>
-          <option value="7d" data-i18n="Last 7 days">Last 7 days</option>
-          <option value="30d" data-i18n="Last 30 days">Last 30 days</option>
-          <option value="90d" data-i18n="Last 90 days">Last 90 days</option>
-        </optgroup>
-        <optgroup label="Calendar" data-i18n-label="Calendar">
-          <option value="yesterday" data-i18n="Yesterday">Yesterday</option>
-          <option value="this_week" data-i18n="This week">This week</option>
-          <option value="last_week" data-i18n="Last week">Last week</option>
-          <option value="this_month" data-i18n="This month">This month</option>
-          <option value="last_month" data-i18n="Last month">Last month</option>
-          <option value="this_year" data-i18n="This year">This year</option>
-        </optgroup>
-      </select>
+      <div class="period-wrap" id="periodWrap">
+        <select id="period" aria-label="Date range">
+          <optgroup label="Rolling" data-i18n-label="Rolling">
+            <option value="today" selected data-i18n="Today">Today</option>
+            <option value="24h" data-i18n="Last 24 hours">Last 24 hours</option>
+            <option value="7d" data-i18n="Last 7 days">Last 7 days</option>
+            <option value="30d" data-i18n="Last 30 days">Last 30 days</option>
+            <option value="90d" data-i18n="Last 90 days">Last 90 days</option>
+          </optgroup>
+          <optgroup label="Calendar" data-i18n-label="Calendar">
+            <option value="yesterday" data-i18n="Yesterday">Yesterday</option>
+            <option value="this_week" data-i18n="This week">This week</option>
+            <option value="last_week" data-i18n="Last week">Last week</option>
+            <option value="this_month" data-i18n="This month">This month</option>
+            <option value="last_month" data-i18n="Last month">Last month</option>
+            <option value="this_year" data-i18n="This year">This year</option>
+            <option value="__custom__" data-i18n="Custom range…">Custom range…</option>
+          </optgroup>
+        </select>
+        <div class="range-pop" id="customRangePop" hidden>
+          <label><span data-i18n="Start date">Start date</span><input type="date" id="customStart"></label>
+          <label><span data-i18n="End date">End date</span><input type="date" id="customEnd"></label>
+          <div class="range-acts">
+            <button type="button" class="btn sm" id="customCancel" data-i18n="Cancel">Cancel</button>
+            <button type="button" class="btn sm primary" id="customApply" data-i18n="Apply">Apply</button>
+          </div>
+        </div>
+      </div>
+      <button class="btn" id="btnBin"><span data-i18n="Recycle bin">Recycle bin</span><span class="bin-count" id="binCount" hidden>0</span></button>
       <button class="btn primary" id="btnAdd">＋ <span data-i18n="New site">New site</span></button>
       <button class="btn icon" id="btnSettings" title="Settings" data-i18n-title="Settings" aria-label="Settings">⚙</button>
     </div>
   </div>
+
+  <div class="subbar">
+    <input id="searchSites" type="search" placeholder="Search sites…" data-i18n-ph="Search sites…" autocomplete="off" aria-label="Search sites">
+    <select id="sortSites" aria-label="Sort sites">
+      <option value="visitors" data-i18n="Most visitors">Most visitors</option>
+      <option value="pageviews" data-i18n="Most pageviews">Most pageviews</option>
+      <option value="human" data-i18n="Highest human share">Highest human share</option>
+      <option value="name" data-i18n="Name A–Z">Name A–Z</option>
+      <option value="newest" data-i18n="Newest">Newest</option>
+    </select>
+  </div>
+
   <div id="sites"><p class="loading" data-i18n="loading…">loading…</p></div>
 
-  <section id="rankingSection" hidden style="margin-top:24px">
-    <div class="head">
+  <section id="rankingSection" hidden style="margin-top:26px">
+    <div class="head" style="margin-bottom:10px">
       <h2 data-i18n="Site ranking · clean traffic">Site ranking · clean traffic</h2>
-      <span style="font-size:12px;color:#8b93a1" data-i18n="ranking-help">Ranked by external clean pageviews — bots &amp; crawlers excluded, mutual visits between your own sites don't count.</span>
+      <span class="muted" style="font-size:12px" data-i18n="ranking-help">Ranked by external clean pageviews — bots &amp; crawlers excluded, mutual visits between your own sites don't count.</span>
     </div>
     <div class="panel" id="ranking"><p class="loading" data-i18n="loading…">loading…</p></div>
   </section>
@@ -101,8 +157,6 @@
       <div><label><span data-i18n="Site name">Site name</span><input id="name" required placeholder="My Blog" data-i18n-ph="My Blog"></label></div>
       <div><label><span data-i18n="Domains (comma-separated)">Domains (comma-separated)</span><input id="domains" required placeholder="example.com, www.example.com"></label></div>
       <div><label><span data-i18n="Ad protection mode">Ad protection mode</span>
-        <!-- values are the stored modes; labels say what each BLOCKS, in ascending
-             strength, because "loose" blocks more than "balanced" (see site.html) -->
         <select id="agmode">
           <option value="off" data-i18n="Off">Off</option>
           <option value="balanced" data-i18n="Balanced — bots &amp; crawlers">Balanced — bots &amp; crawlers</option>
@@ -110,11 +164,11 @@
           <option value="strict" data-i18n="Strictest — clean + interacted">Strictest — clean + interacted</option>
         </select></label></div>
       <div><label><span data-i18n="AdSense client (optional)">AdSense client (optional)</span><input id="adclient" placeholder="ca-pub-1234567890123456"></label></div>
-      <div><label><span data-i18n="Timezone">Timezone</span> <span style="color:#e0a34a" data-i18n="(can't be changed later)">(can't be changed later)</span>
+      <div><label><span data-i18n="Timezone">Timezone</span> <span style="color:var(--warn-text)" data-i18n="(can't be changed later)">(can't be changed later)</span>
         <input id="tz" list="tzlist" autocomplete="off" placeholder="Search timezone…" data-i18n-ph="Search timezone…"></label></div>
       <div><label><span data-i18n="Engagement threshold (seconds)">Engagement threshold (seconds)</span>
         <input id="engaged" type="number" min="1" max="300" value="15" placeholder="15">
-        <span style="color:#8b93a1;font-size:12px">a visit is "engaged" (not a bounce) after this dwell time. GA4 default 10s; we default 15s.</span>
+        <span class="muted" style="font-size:11.5px;display:block;margin-top:3px">a visit is "engaged" (not a bounce) after this dwell time. GA4 default 10s; we default 15s.</span>
       </label></div>
       <p class="err" id="err"></p>
       <button type="submit" data-i18n="Create site">Create site</button>
@@ -122,7 +176,7 @@
     <div class="snippet" id="snippet">
       <b data-i18n="Site created — embed this snippet:">Site created — embed this snippet:</b>
       <pre id="snippetCode"></pre>
-      <p style="color:#8b93a1;font-size:12px;margin:8px 0 0">
+      <p class="muted" style="font-size:12px;margin:8px 0 0">
         data-api must point at your ingest host — adjust it if yours is not
         in.&lt;your-domain&gt;. See DEPLOY.md.
       </p>
@@ -132,7 +186,7 @@
   <section class="panel form" id="homePanel" hidden>
     <div class="phead"><h3 data-i18n="Site & branding">Site &amp; branding</h3><button class="close" data-close="homePanel" aria-label="Close">×</button></div>
     <form class="create" id="homeSettings">
-      <div><label><span data-i18n="Brand name (header + homepage)">Brand name (header + homepage)</span><input id="hsName" maxlength="100" placeholder="PVUV.ai"></label></div>
+      <div><label><span data-i18n="Brand name (header + homepage)">Brand name (header + homepage)</span><input id="hsName" maxlength="100" placeholder="Web analytics"></label></div>
       <div><label><span data-i18n="Primary domain">Primary domain</span><input id="hsDomain" maxlength="120" placeholder="www.example.com"></label></div>
       <div class="full"><label><span data-i18n="Description">Description</span><input id="hsDesc" maxlength="500" placeholder="This site runs a self-hosted analytics instance."></label></div>
       <div><label><span data-i18n="Logo — light (for dark backgrounds)">Logo — light (for dark backgrounds)</span><input id="hsLogoLight" maxlength="500" placeholder="/logo-light.svg or https://…"></label></div>
@@ -141,80 +195,79 @@
       <p class="err" id="hsMsg"></p>
       <button type="submit" data-i18n="Save">Save</button>
     </form>
-    <p style="margin:14px 0 0;font-size:12.5px;color:#8b93a1;border-top:1px solid #262b36;padding-top:12px">
-      <span data-i18n="logo-help">Logos/favicon can be URLs or files you place in <code>workers/console/public/</code>.
-      The console header (dark) uses the light logo.</span> · <a href="/health.html" style="color:#7ab3ff;text-decoration:none" data-i18n="Run self-check ↗">Run self-check ↗</a>
+    <p class="muted" style="margin:14px 0 0;font-size:12.5px;border-top:1px solid var(--border);padding-top:12px">
+      <span data-i18n="logo-help">Logos/favicon can be URLs or files you place in <code>workers/console/public/</code>.</span> · <a href="/health.html" data-i18n="Run self-check ↗">Run self-check ↗</a>
     </p>
-    <form class="create" id="tzSettings" style="margin-top:16px;border-top:1px solid #262b36;padding-top:16px">
+    <form class="create subform-sep" id="tzSettings">
       <div class="full"><label><span data-i18n="Default timezone for new sites">Default timezone for new sites</span>
         <input id="tzDefault" list="tzlist" autocomplete="off" placeholder="Search timezone…" data-i18n-ph="Search timezone…"></label></div>
       <p class="err" id="tzMsg"></p>
       <button type="submit" data-i18n="Save default timezone">Save default timezone</button>
     </form>
-    <form class="create" id="aiSettings" style="margin-top:16px;border-top:1px solid #262b36;padding-top:16px">
-      <div class="full" style="margin-bottom:4px"><strong style="font-size:13px;color:#c7cdd8" data-i18n="AI analysis reports">AI analysis reports</strong>
-        <span style="font-size:12px;color:#8b93a1" data-i18n="ai-help"> — used on each site's dashboard to generate a written summary.</span></div>
+    <form class="create subform-sep" id="aiSettings">
+      <div class="full" style="margin-bottom:4px"><strong class="section-hdr" data-i18n="AI analysis reports">AI analysis reports</strong>
+        <span class="muted" style="font-size:12px" data-i18n="ai-help"> — used on each site's dashboard to generate a written summary.</span></div>
       <div><label><span data-i18n="Provider (API format)">Provider (API format)</span>
         <select id="aiProvider">
           <option value="openai" data-i18n="OpenAI-compatible">OpenAI-compatible</option>
           <option value="anthropic">Anthropic (Claude)</option>
         </select></label></div>
       <div><label><span data-i18n="Model name">Model name</span><input id="aiModel" maxlength="120" placeholder="gpt-4o-mini / claude-opus-4-8"></label></div>
-      <div class="full"><label><span data-i18n="API base URL">API base URL</span> <span style="color:#8b93a1" data-i18n="(optional — blank uses the provider default)">(optional — blank uses the provider default)</span>
+      <div class="full"><label><span data-i18n="API base URL">API base URL</span> <span class="muted" data-i18n="(optional — blank uses the provider default)">(optional — blank uses the provider default)</span>
         <input id="aiBaseUrl" maxlength="300" placeholder="https://api.openai.com/v1 or https://api.anthropic.com"></label></div>
-      <div><label><span data-i18n="API key">API key</span> <span id="aiKeyState" style="color:#8b93a1"></span>
+      <div><label><span data-i18n="API key">API key</span> <span id="aiKeyState" class="muted"></span>
         <input id="aiKey" type="password" maxlength="300" autocomplete="off" placeholder="sk-…"></label></div>
       <div><label><span data-i18n="Report language">Report language</span>
         <select id="aiLang"><option value="en">English</option><option value="zh">中文</option></select></label></div>
       <p class="err" id="aiMsg"></p>
       <button type="submit" data-i18n="Save AI settings">Save AI settings</button>
     </form>
-    <form class="create" id="tokenSettings" style="margin-top:16px;border-top:1px solid #262b36;padding-top:16px">
-      <div class="full" style="margin-bottom:4px"><strong style="font-size:13px;color:#c7cdd8" data-i18n="API tokens">API tokens</strong>
-        <span style="font-size:12px;color:#8b93a1" data-i18n="token-help"> — read-only credentials for the CLI, the MCP server (so your own chatbot can query this data) and other integrations. Shown once at creation.</span></div>
+    <form class="create subform-sep" id="tokenSettings">
+      <div class="full" style="margin-bottom:4px"><strong class="section-hdr" data-i18n="API tokens">API tokens</strong>
+        <span class="muted" style="font-size:12px" data-i18n="token-help"> — read-only credentials for the CLI, the MCP server and other integrations. Shown once at creation.</span></div>
       <div><label><span data-i18n="Token name">Token name</span><input id="tokName" maxlength="60" placeholder="Claude Desktop"></label></div>
       <div><label><span data-i18n="Scope">Scope</span>
         <select id="tokSite"><option value="" data-i18n="All my sites">All my sites</option></select></label></div>
       <p class="err" id="tokMsg"></p>
-      <div class="full" id="tokNew" hidden style="background:#0c1117;border:1px solid #2b3a2e;border-radius:8px;padding:12px;margin-bottom:4px">
-        <div style="font-size:12px;color:#9ece9e;margin-bottom:6px" data-i18n="Copy it now — it cannot be shown again.">Copy it now — it cannot be shown again.</div>
-        <code id="tokValue" style="font-size:12.5px;word-break:break-all;color:#e6e8eb"></code>
+      <div class="full tok-box" id="tokNew" hidden>
+        <div style="font-size:12px;color:var(--good-text);margin-bottom:6px" data-i18n="Copy it now — it cannot be shown again.">Copy it now — it cannot be shown again.</div>
+        <code id="tokValue" style="font-size:12.5px;word-break:break-all"></code>
       </div>
-      <div class="full" id="tokList" style="font-size:12px;color:#8b93a1"></div>
+      <div class="full muted" id="tokList" style="font-size:12.5px"></div>
       <button type="submit" data-i18n="Create token">Create token</button>
     </form>
-    <form class="create" id="botdirSettings" style="margin-top:16px;border-top:1px solid #262b36;padding-top:16px">
-      <div class="full" style="margin-bottom:4px"><strong style="font-size:13px;color:#c7cdd8" data-i18n="Crawler directory">Crawler directory</strong>
-        <span style="font-size:12px;color:#8b93a1" data-i18n="botdir-help"> — optional. Import a public bots-and-agents catalogue to label crawler traffic by kind (search / AI training / SEO / ads). Classification only: it never changes scoring, verdicts or ad protection.</span></div>
+    <form class="create subform-sep" id="botdirSettings">
+      <div class="full" style="margin-bottom:4px"><strong class="section-hdr" data-i18n="Crawler directory">Crawler directory</strong>
+        <span class="muted" style="font-size:12px" data-i18n="botdir-help"> — optional. Import a public bots-and-agents catalogue to label crawler traffic by kind (search / AI training / SEO / ads).</span></div>
       <div class="full"><label><span data-i18n="Directory JSON file">Directory JSON file</span>
         <input id="botdirFile" type="file" accept=".json,application/json"></label></div>
       <div class="full"><label><span data-i18n="…or paste the JSON">…or paste the JSON</span>
         <textarea id="botdirText" rows="4" style="font:12px/1.4 var(--mono)" placeholder='[{"name":"Googlebot","category":"Search"}, …]'></textarea></label></div>
       <p class="err" id="botdirMsg"></p>
-      <div class="full" id="botdirState" style="font-size:12px;color:#8b93a1"></div>
+      <div class="full muted" id="botdirState" style="font-size:12.5px"></div>
       <div class="actions"><button type="submit" data-i18n="Import directory">Import directory</button>
       <button type="button" id="botdirClear" class="danger" data-i18n="Remove">Remove</button></div>
     </form>
-    <form class="create" id="cfSettings" style="margin-top:16px;border-top:1px solid #262b36;padding-top:16px">
-      <div class="full" style="margin-bottom:4px"><strong style="font-size:13px;color:#c7cdd8" data-i18n="Cloudflare edge requests">Cloudflare edge requests</strong>
-        <span style="font-size:12px;color:#8b93a1" data-i18n="cf-help"> — optional, advanced. The tracking script only sees visitors whose browser ran JavaScript. AI crawlers and scrapers fetch your HTML and leave, so they never appear. Cloudflare saw all of them: add a read-only API token and the daily job pulls those request counts, so your dashboard can show what the script missed. Leave it empty and nothing changes.</span></div>
+    <form class="create subform-sep" id="cfSettings">
+      <div class="full" style="margin-bottom:4px"><strong class="section-hdr" data-i18n="Cloudflare edge requests">Cloudflare edge requests</strong>
+        <span class="muted" style="font-size:12px" data-i18n="cf-help"> — optional, advanced. Pull Cloudflare HTML request counts to see AI crawlers and scrapers that never ran JavaScript.</span></div>
       <div class="full helpbox" style="margin-bottom:4px">
         <span data-i18n="cf-steps">In the Cloudflare dashboard: <b>My Profile → API Tokens → Create Token → Create Custom Token</b>. Give it exactly these two permissions, both read-only:</span>
-        <div style="margin:6px 0 6px 0;font-family:ui-monospace,monospace;color:#c7cdd8">Zone · Zone · Read<br>Zone · Analytics · Read</div>
+        <div style="margin:6px 0;font-family:var(--mono);color:var(--text)">Zone · Zone · Read<br>Zone · Analytics · Read</div>
         <span data-i18n="cf-steps2">Under <i>Zone Resources</i> choose the zones your sites are on (or all zones in the account), then create the token and paste it below.</span>
-        <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" style="color:#7ab3ff;text-decoration:none;display:inline-block;margin-top:6px" data-i18n="Open Cloudflare API Tokens ↗">Open Cloudflare API Tokens ↗</a>
+        <a href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin-top:6px" data-i18n="Open Cloudflare API Tokens ↗">Open Cloudflare API Tokens ↗</a>
       </div>
-      <div class="full"><label><span data-i18n="Cloudflare API token">Cloudflare API token</span> <span id="cfKeyState" style="color:#8b93a1"></span>
+      <div class="full"><label><span data-i18n="Cloudflare API token">Cloudflare API token</span> <span id="cfKeyState" class="muted"></span>
         <input id="cfToken" type="password" maxlength="200" autocomplete="off" placeholder="••••••••••••••••"></label></div>
       <p class="err" id="cfMsg"></p>
-      <div class="full" id="cfState" style="font-size:12px;color:#8b93a1"></div>
+      <div class="full muted" id="cfState" style="font-size:12.5px"></div>
       <div class="actions"><button type="submit" data-i18n="Save & check">Save &amp; check</button>
       <button type="button" id="cfTest" data-i18n="Re-check">Re-check</button>
       <button type="button" id="cfClear" class="danger" data-i18n="Remove">Remove</button></div>
     </form>
-    <form class="create" id="storageSettings" style="margin-top:16px;border-top:1px solid var(--border);padding-top:16px" onsubmit="return false">
-      <div class="full" style="margin-bottom:4px"><strong style="font-size:13px;color:#c7cdd8" data-i18n="Storage & retention">Storage &amp; retention</strong>
-        <span style="font-size:12px;color:#8b93a1" data-i18n="storage-help"> — raw event rows are what fills the D1 database (roughly 0.8 KB each with indexes; a pageview produces several once behavior heartbeats are counted). Dashboards read from rollups that are kept forever; the windows below only decide how far back visitor journeys and the suspicious-visitor drill-down reach. Set them in <code>config.local.toml [retention]</code>, then redeploy the cron and console workers.</span></div>
+    <form class="create subform-sep" id="storageSettings" onsubmit="return false">
+      <div class="full" style="margin-bottom:4px"><strong class="section-hdr" data-i18n="Storage & retention">Storage &amp; retention</strong>
+        <span class="muted" style="font-size:12px" data-i18n="storage-help"> — raw event rows fill D1; rollups are kept forever.</span></div>
       <div class="full" id="storageState"><p class="loading" data-i18n="loading…">loading…</p></div>
       <div class="actions"><button type="button" id="storagePurge" data-i18n="Run purge now">Run purge now</button>
         <button type="button" id="storageRefresh" data-i18n="Refresh">Refresh</button></div>
@@ -222,19 +275,50 @@
     </form>
   </section>
 </main>
+
+<div class="modal" id="modal" hidden>
+  <div class="modal-box">
+    <div class="modal-head"><b id="modalTitle"></b><button class="modal-x" id="modalClose" aria-label="Close">×</button></div>
+    <div class="modal-body" id="modalBody"></div>
+  </div>
+</div>
+
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const t = (s) => window.PVI18N.t(s);
-let ingestHostCfg = ''; // from /api/me — see the snippet builder below
 const te = (s) => esc(t(s));
+const fmt = (n) => n == null ? '–' : Number(n).toLocaleString('en-US');
 async function guard(r) { if (r.status === 401) { location.href = '/login.html'; throw new Error('auth'); } return r; }
 
-// collapsible panels: only one open at a time; toolbar buttons toggle them
+let ingestHostCfg = '';
+let cachedSites = [];
+let summaryMap = new Map();
+let summaryUvApprox = false;
+let lastBranding = null;
+let openCardMenuId = null;
+
+// --- modal helpers ----------------------------------------------------------
+function openModal(title, html) {
+  document.getElementById('modalTitle').textContent = title;
+  document.getElementById('modalBody').innerHTML = html;
+  document.getElementById('modal').hidden = false;
+}
+function closeModal() { document.getElementById('modal').hidden = true; }
+document.getElementById('modalClose').addEventListener('click', closeModal);
+document.getElementById('modal').addEventListener('click', (e) => { if (e.target.id === 'modal') closeModal(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closeModal(); closeCardMenus(); document.getElementById('customRangePop').hidden = true; } });
+document.addEventListener('click', () => closeCardMenus());
+
+function closeCardMenus() {
+  openCardMenuId = null;
+  document.querySelectorAll('.scard .menu-pop').forEach((m) => { m.hidden = true; });
+}
+
+// --- collapsible panels -----------------------------------------------------
 function togglePanel(id) {
   for (const p of ['addPanel', 'homePanel']) {
     const el = document.getElementById(p);
-    if (p === id) el.hidden = !el.hidden;
-    else el.hidden = true;
+    el.hidden = p === id ? !el.hidden : true;
   }
   const opened = document.getElementById(id);
   if (!opened.hidden) opened.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -244,85 +328,399 @@ document.getElementById('btnSettings').addEventListener('click', () => { toggleP
 document.querySelectorAll('.panel .close').forEach((b) =>
   b.addEventListener('click', () => { document.getElementById(b.dataset.close).hidden = true; }));
 
-const fmt = (n) => n == null ? '–' : Number(n).toLocaleString('en-US');
-const dur = (ms) => ms == null ? '–' : ms >= 60000 ? Math.floor(ms/60000)+'m '+Math.round(ms%60000/1000)+'s' : Math.round((ms||0)/1000)+'s';
-
-async function loadSites() {
-  const period = document.getElementById('period').value;
-  const r = await guard(await fetch('/api/sites'));
-  const { sites } = await r.json();
-  const el = document.getElementById('sites');
-  if (!sites.length) {
-    el.innerHTML = `<p class="empty">${te('No sites yet — use the “＋ New site” button to add one.')}<br>`
-      + `${te('Just deployed?')} <a href="/health.html" style="color:#7ab3ff;text-decoration:none">${te('Run the self-check ↗')}</a></p>`;
-    return;
-  }
-  // one card per site, each showing its own overview so all sites' numbers
-  // are visible at a glance on this page; click a card for the full dashboard
-  el.innerHTML = '<div class="scards">' + sites.map((s) => `
-    <a class="scard" href="/site.html?id=${esc(s.site_id)}" data-id="${esc(s.site_id)}">
-      <div class="name">${esc(s.name)}</div>
-      <div class="dom">${esc(JSON.parse(s.allowed_domains).join(', '))}</div>
-      <div class="stats" id="st-${esc(s.site_id)}">
-        <div class="stat"><div class="v">…</div><div class="k">${te('Pageviews')}</div></div>
-        <div class="stat"><div class="v">…</div><div class="k">${te('Visitors')}</div></div>
-        <div class="stat"><div class="v">…</div><div class="k">${te('Sessions')}</div></div>
-      </div>
-      <div class="foot"><span class="tag" title="${te('Timezone')}">🕒 ${esc(s.timezone || 'UTC')}</span><span class="tag" title="${te('Ad protection mode')}">🛡 ${te(s.adguard_mode || 'off')}</span><span class="spacer"></span><span class="tag good" id="hs-${esc(s.site_id)}"></span></div>
-    </a>`).join('') + '</div>';
-
-  // ONE request for every card. This used to be one /overview per site, and
-  // /overview is a live raw scan of the whole period — a dozen sites meant a
-  // dozen concurrent whole-period scans, so the grid sat on "…" for a long time
-  // whenever one site was busy. /api/sites/summary reads completed days from
-  // the rollups and aggregates all sites in a single pass.
-  try {
-    const d = await (await fetch(`/api/sites/summary?period=${period}`)).json();
-    for (const o of d.sites || []) {
-      const st = document.getElementById('st-' + o.site_id);
-      const hs = document.getElementById('hs-' + o.site_id);
-      if (!st || !hs) continue;
-      const human = o.pv ? (((o.clean_count + o.suspect_count) / o.pv) * 100).toFixed(0) : 0;
-      st.innerHTML = `
-        <div class="stat"><div class="v">${fmt(o.pv)}</div><div class="k">${te('Pageviews')}</div></div>
-        <div class="stat"${d.uv_approx ? ` title="${te('uv-approx')}"` : ''}><div class="v">${d.uv_approx ? '≈' : ''}${fmt(o.uv)}</div><div class="k">${te('Visitors')}</div></div>
-        <div class="stat"><div class="v">${fmt(o.sessions)}</div><div class="k">${te('Sessions')}</div></div>`;
-      hs.textContent = o.pv ? human + '% ' + t('human') : t('no data yet');
-      hs.className = 'tag ' + (o.pv ? (human >= 90 ? 'good' : human >= 70 ? 'warn' : 'bad') : '');
+// --- period + custom date range --------------------------------------------
+let activePeriod = 'today';
+let lastPresetPeriod = 'today';
+function isoToday(offsetDays = 0) {
+  const d = new Date(Date.now() + offsetDays * 86400000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function setPeriodOption(val) {
+  const sel = document.getElementById('period');
+  let customOpt = sel.querySelector('option[data-custom-active]');
+  if (val && val.startsWith('custom:')) {
+    const [, s, e] = val.split(':');
+    if (!customOpt) {
+      customOpt = document.createElement('option');
+      customOpt.setAttribute('data-custom-active', '1');
+      sel.insertBefore(customOpt, sel.firstChild);
     }
-  } catch {
-    document.querySelectorAll('[id^="hs-"]').forEach((el) => { el.textContent = ''; });
+    customOpt.value = val;
+    customOpt.textContent = `${s} → ${e}`;
+    sel.value = val;
+    activePeriod = val;
+  } else {
+    if (customOpt) customOpt.remove();
+    if ([...sel.options].some((o) => o.value === val)) sel.value = val;
+    else sel.value = 'today';
+    activePeriod = sel.value;
+    lastPresetPeriod = activePeriod;
   }
 }
-// remember the sites-overview period across refreshes (default: last 24h)
 (() => {
-  const sel = document.getElementById('period');
   const saved = localStorage.getItem('pvuv.sitesPeriod');
-  if (saved && [...sel.options].some((o) => o.value === saved)) sel.value = saved;
+  if (saved && saved !== '__custom__') setPeriodOption(saved);
+  else setPeriodOption('today');
 })();
-// cross-site clean-traffic ranking (§14): self-hides with <2 sites (nothing to
-// rank). "External clean" excludes bots/crawlers and mutual visits between your
-// own sites, so it reflects genuinely external human traffic.
+
+document.getElementById('period').addEventListener('change', (e) => {
+  const v = e.target.value;
+  if (v === '__custom__') {
+    const pop = document.getElementById('customRangePop');
+    const cur = activePeriod.startsWith('custom:') ? activePeriod.split(':') : null;
+    document.getElementById('customStart').value = cur ? cur[1] : isoToday(-6);
+    document.getElementById('customEnd').value = cur ? cur[2] : isoToday(0);
+    pop.hidden = false;
+    e.target.value = activePeriod;
+    return;
+  }
+  document.getElementById('customRangePop').hidden = true;
+  setPeriodOption(v);
+  localStorage.setItem('pvuv.sitesPeriod', activePeriod);
+  loadSites();
+  loadRanking();
+});
+document.getElementById('customCancel').addEventListener('click', () => {
+  document.getElementById('customRangePop').hidden = true;
+});
+document.getElementById('customApply').addEventListener('click', () => {
+  const s = document.getElementById('customStart').value;
+  const e = document.getElementById('customEnd').value;
+  if (!s || !e) return;
+  const lo = s <= e ? s : e, hi = s <= e ? e : s;
+  const token = `custom:${lo}:${hi}`;
+  document.getElementById('customRangePop').hidden = true;
+  setPeriodOption(token);
+  localStorage.setItem('pvuv.sitesPeriod', activePeriod);
+  loadSites();
+  loadRanking();
+});
+document.getElementById('periodWrap').addEventListener('click', (e) => e.stopPropagation());
+
+// --- search & sort ----------------------------------------------------------
+(() => {
+  const savedSort = localStorage.getItem('pvuv.sitesSort');
+  const sel = document.getElementById('sortSites');
+  if (savedSort && [...sel.options].some((o) => o.value === savedSort)) sel.value = savedSort;
+})();
+document.getElementById('searchSites').addEventListener('input', renderSites);
+document.getElementById('sortSites').addEventListener('change', (e) => {
+  localStorage.setItem('pvuv.sitesSort', e.target.value);
+  renderSites();
+});
+
+function parseDomains(raw) {
+  try { const a = JSON.parse(raw || '[]'); return Array.isArray(a) ? a : []; } catch { return []; }
+}
+function snippetForSite(s) {
+  const ingestHost = ingestHostCfg || 'in.' + location.hostname.replace(/^(www|console|analytics)\./, '');
+  const attrs = [`data-site="${s.site_id}"`, `data-api="https://${ingestHost}"`];
+  if (s.adguard_mode && s.adguard_mode !== 'off') attrs.push(`data-adguard="${s.adguard_mode}"`);
+  if (s.adclient) attrs.push(`data-adclient="${s.adclient}"`);
+  return `<script defer src="${location.origin}/f.js"\n        ${attrs.join('\n        ')}><\/script>`;
+}
+
+function humanShareNum(o) {
+  if (!o || !o.pv) return null;
+  return ((o.clean_count + o.suspect_count) / o.pv) * 100;
+}
+
+function renderSites() {
+  const el = document.getElementById('sites');
+  if (!cachedSites.length) {
+    el.innerHTML = `<p class="empty">${te('No sites yet — use the “＋ New site” button to add one.')}<br>`
+      + `${te('Just deployed?')} <a href="/health.html">${te('Run the self-check ↗')}</a></p>`;
+    return;
+  }
+  const q = (document.getElementById('searchSites').value || '').trim().toLowerCase();
+  const sortBy = document.getElementById('sortSites').value;
+  const now = Date.now();
+
+  let list = cachedSites.filter((s) => {
+    if (!q) return true;
+    const doms = parseDomains(s.allowed_domains).join(' ').toLowerCase();
+    return (s.name || '').toLowerCase().includes(q)
+      || s.site_id.toLowerCase().includes(q)
+      || doms.includes(q);
+  });
+
+  list.sort((a, b) => {
+    const sa = summaryMap.get(a.site_id) || { pv: 0, uv: 0, clean_count: 0, suspect_count: 0 };
+    const sb = summaryMap.get(b.site_id) || { pv: 0, uv: 0, clean_count: 0, suspect_count: 0 };
+    if (sortBy === 'visitors') return (sb.uv - sa.uv) || (sb.pv - sa.pv) || (a.name || '').localeCompare(b.name || '');
+    if (sortBy === 'pageviews') return (sb.pv - sa.pv) || (sb.uv - sa.uv) || (a.name || '').localeCompare(b.name || '');
+    if (sortBy === 'human') {
+      const ha = humanShareNum(sa) ?? -1, hb = humanShareNum(sb) ?? -1;
+      return (hb - ha) || (sb.uv - sa.uv);
+    }
+    if (sortBy === 'name') return (a.name || '').localeCompare(b.name || '');
+    return (b.created_at || 0) - (a.created_at || 0);
+  });
+
+  if (!list.length) {
+    el.innerHTML = `<p class="empty">${te('No matching sites.')}</p>`;
+    return;
+  }
+
+  const modeLabel = (m) => {
+    if (!m || m === 'off') return t('Off');
+    if (m === 'balanced') return t('Balanced');
+    if (m === 'loose') return t('Aggressive');
+    if (m === 'strict') return t('Strictest');
+    return m;
+  };
+
+  el.innerHTML = '<div class="scards">' + list.map((s) => {
+    const doms = parseDomains(s.allowed_domains);
+    const primaryDom = doms[0] || '';
+    const extraCount = Math.max(0, doms.length - 1);
+    const o = summaryMap.get(s.site_id);
+    const hs = humanShareNum(o);
+    const hsClass = hs == null ? '' : hs >= 85 ? 'hs-good' : hs >= 60 ? 'hs-warn' : 'hs-bad';
+    const hsText = o ? (hs == null ? '–' : Math.round(hs) + '%') : '…';
+    const uvText = o ? ((summaryUvApprox ? '≈' : '') + fmt(o.uv)) : '…';
+    const pvText = o ? fmt(o.pv) : '…';
+    const isShadow = s.shadow_until && now < s.shadow_until;
+
+    return `<div class="scard" data-id="${esc(s.site_id)}" tabindex="0" role="link" aria-label="${esc(s.name)}">
+      <div class="scard-top">
+        <div class="scard-title">
+          <div class="name">${esc(s.name)}</div>
+          <div class="dom" title="${esc(doms.join(', '))}">
+            <span class="dom-main">${esc(primaryDom)}</span>
+            ${extraCount > 0 ? `<span class="dom-more">+${extraCount}</span>` : ''}
+          </div>
+        </div>
+        <div class="menu-wrap">
+          <button type="button" class="scard-more-btn" data-menu="${esc(s.site_id)}" aria-label="${te('Site actions')}" title="${te('Site actions')}">⋯</button>
+          <div class="menu-pop" id="cmenu-${esc(s.site_id)}" hidden>
+            <button type="button" class="menu-item" data-act="embed" data-id="${esc(s.site_id)}">&lt;/&gt; <span>${te('Embed code')}</span></button>
+            <button type="button" class="menu-item" data-act="share" data-id="${esc(s.site_id)}">🔗 <span>${te('Share link')}</span></button>
+            <button type="button" class="menu-item" data-act="settings" data-id="${esc(s.site_id)}">⚙ <span>${te('Settings')}</span></button>
+            <div class="menu-sep"></div>
+            <button type="button" class="menu-item danger" data-act="trash" data-id="${esc(s.site_id)}">🗑 <span>${te('Move to recycle bin')}</span></button>
+          </div>
+        </div>
+      </div>
+      <div class="stats">
+        <div class="stat"${summaryUvApprox ? ` title="${te('uv-approx')}"` : ''}><div class="v">${uvText}</div><div class="k">${te('Visitors')}</div></div>
+        <div class="stat"><div class="v">${pvText}</div><div class="k">${te('Pageviews')}</div></div>
+        <div class="stat"><div class="v ${hsClass}">${hsText}</div><div class="k">${te('Human share')}</div></div>
+      </div>
+      <div class="foot">
+        <span class="tag" title="${te('Timezone')}">🕒 ${esc(s.timezone || 'UTC')}</span>
+        <span class="tag" title="${te('Ad protection mode')}">🛡 ${esc(modeLabel(s.adguard_mode))}</span>
+        ${isShadow ? `<span class="tag info" title="${te('Shadow mode')}">${te('Shadow mode')}</span>` : ''}
+      </div>
+    </div>`;
+  }).join('') + '</div>';
+
+  el.querySelectorAll('.scard').forEach((card) => {
+    const id = card.dataset.id;
+    card.addEventListener('click', (e) => {
+      if (e.target.closest('.menu-wrap')) return;
+      location.href = '/site.html?id=' + encodeURIComponent(id);
+    });
+    card.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && e.target === card) location.href = '/site.html?id=' + encodeURIComponent(id);
+    });
+  });
+
+  el.querySelectorAll('[data-menu]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const id = btn.dataset.menu;
+      const pop = document.getElementById('cmenu-' + id);
+      const wasOpen = !pop.hidden;
+      closeCardMenus();
+      if (!wasOpen) { pop.hidden = false; openCardMenuId = id; }
+    });
+  });
+
+  el.querySelectorAll('.menu-item[data-act]').forEach((item) => {
+    item.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeCardMenus();
+      const s = cachedSites.find((x) => x.site_id === item.dataset.id);
+      if (!s) return;
+      const act = item.dataset.act;
+      if (act === 'embed') openEmbedModal(s);
+      else if (act === 'share') openShareModal(s);
+      else if (act === 'settings') openSiteSettingsModal(s);
+      else if (act === 'trash') moveToTrash(s);
+    });
+  });
+}
+
+function openEmbedModal(s) {
+  const code = snippetForSite(s);
+  openModal(`${t('Embed code')} · ${s.name}`, `
+    <p class="muted" style="margin:0 0 10px;font-size:13px">${te('Add this to every page, before </head> or at the end of <body>.')}</p>
+    <pre style="margin:0;white-space:pre-wrap;word-break:break-all;font-size:12.5px;background:var(--code-bg);color:var(--code-text);border:1px solid var(--border);border-radius:var(--radius);padding:12px">${esc(code)}</pre>
+    <div style="display:flex;gap:8px;margin-top:12px">
+      <button class="btn primary" id="mCopySnip">${te('Copy snippet')}</button>
+      <a class="btn" href="/site.html?id=${encodeURIComponent(s.site_id)}">${te('Open dashboard')} →</a>
+    </div>`);
+  document.getElementById('mCopySnip').addEventListener('click', async (e) => {
+    try { await navigator.clipboard.writeText(code); e.target.textContent = t('Copied!'); } catch { /* ignore */ }
+  });
+}
+
+function openShareModal(s) {
+  const render = () => {
+    const tok = s.public_token;
+    if (tok) {
+      const shareUrl = `${location.origin}/public.html?site=${encodeURIComponent(s.site_id)}&k=${encodeURIComponent(tok)}`;
+      openModal(`${t('Public dashboard')} · ${s.name}`, `
+        <p style="margin:0 0 10px">${te('Sharing is ON — anyone with this link can view a read-only dashboard (aggregates only, no visitor-level data).')}</p>
+        <div style="display:flex;gap:8px;margin-bottom:14px">
+          <input id="mShareUrl" readonly value="${esc(shareUrl)}" style="flex:1;font-family:var(--mono);font-size:12px">
+          <button class="btn" id="mShareCopy">${te('Copy')}</button>
+        </div>
+        <div style="display:flex;gap:8px">
+          <button class="btn" id="mShareRot">${te('Rotate link')}</button>
+          <button class="btn danger" id="mShareOff">${te('Disable sharing')}</button>
+        </div>`);
+      document.getElementById('mShareCopy').addEventListener('click', async (e) => {
+        try { await navigator.clipboard.writeText(shareUrl); e.target.textContent = t('Copied!'); } catch { /* ignore */ }
+      });
+      document.getElementById('mShareRot').addEventListener('click', () => toggleShare(true));
+      document.getElementById('mShareOff').addEventListener('click', () => toggleShare(false));
+    } else {
+      openModal(`${t('Public dashboard')} · ${s.name}`, `
+        <p style="margin:0 0 14px">${te('Create a read-only public link for this site — overview, trend, top pages, channels, quality and Web Vitals. No visitor-level data is exposed, and you can revoke the link at any time.')}</p>
+        <button class="btn primary" id="mShareOn">${te('Enable sharing')}</button>`);
+      document.getElementById('mShareOn').addEventListener('click', () => toggleShare(true));
+    }
+  };
+  const toggleShare = async (enable) => {
+    const r = await guard(await fetch(`/api/sites/${encodeURIComponent(s.site_id)}/share`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enable }),
+    }));
+    const d = await r.json();
+    if (r.ok) { s.public_token = enable ? d.token : null; render(); }
+  };
+  render();
+}
+
+function openSiteSettingsModal(s) {
+  const doms = parseDomains(s.allowed_domains).join(', ');
+  openModal(`${t('Settings')} · ${s.name}`, `
+    <form id="mSiteEdit" class="create">
+      <div class="full"><label><span>${te('Site name')}</span><input id="edName" required value="${esc(s.name)}"></label></div>
+      <div class="full"><label><span>${te('Domains (comma-separated)')}</span><input id="edDoms" required value="${esc(doms)}"></label></div>
+      <div><label><span>${te('Ad protection mode')}</span>
+        <select id="edAg">
+          <option value="off"${s.adguard_mode === 'off' ? ' selected' : ''}>${te('Off')}</option>
+          <option value="balanced"${s.adguard_mode === 'balanced' ? ' selected' : ''}>${te('Balanced — bots & crawlers')}</option>
+          <option value="loose"${s.adguard_mode === 'loose' ? ' selected' : ''}>${te('Aggressive — everything not clean')}</option>
+          <option value="strict"${s.adguard_mode === 'strict' ? ' selected' : ''}>${te('Strictest — clean + interacted')}</option>
+        </select></label></div>
+      <div><label><span>${te('AdSense client (optional)')}</span><input id="edAd" value="${esc(s.adclient || '')}" placeholder="ca-pub-1234567890123456"></label></div>
+      <p class="err" id="edErr"></p>
+      <div class="actions"><button type="submit">${te('Save')}</button><button type="button" id="edCancel">${te('Cancel')}</button></div>
+    </form>`);
+  document.getElementById('edCancel').addEventListener('click', closeModal);
+  document.getElementById('mSiteEdit').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const r = await guard(await fetch(`/api/sites/${encodeURIComponent(s.site_id)}/settings`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        name: document.getElementById('edName').value,
+        domains: document.getElementById('edDoms').value.split(',').map((x) => x.trim()).filter(Boolean),
+        adguard_mode: document.getElementById('edAg').value,
+        adclient: document.getElementById('edAd').value.trim(),
+      }),
+    }));
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) { document.getElementById('edErr').textContent = d.error || t('save failed'); return; }
+    closeModal();
+    loadSites();
+  });
+}
+
+async function moveToTrash(s) {
+  if (!confirm(t('Move "{name}" to the recycle bin? You can restore it later.').replace('{name}', s.name))) return;
+  const r = await guard(await fetch(`/api/sites/${encodeURIComponent(s.site_id)}/delete`, { method: 'POST' }));
+  if (r.ok) { loadSites(); loadRanking(); }
+}
+
+async function openRecycleBin() {
+  openModal(t('Recycle bin'), `<p class="loading">${te('loading…')}</p>`);
+  try {
+    const { sites } = await (await guard(await fetch('/api/sites/trash'))).json();
+    const body = document.getElementById('modalBody');
+    if (!sites || !sites.length) {
+      body.innerHTML = `<p class="empty">${te('Recycle bin is empty.')}</p>`;
+      return;
+    }
+    body.innerHTML = `<p class="muted" style="margin:0 0 12px;font-size:12.5px">${te('Soft-deleted sites stop accepting new events. Restore a site anytime or delete it permanently.')}</p>`
+      + sites.map((s) => {
+        const doms = parseDomains(s.allowed_domains).join(', ');
+        const when = s.deleted_at ? new Date(s.deleted_at).toISOString().slice(0, 16).replace('T', ' ') : '';
+        return `<div class="bin-row">
+          <div>
+            <b>${esc(s.name)}</b>
+            <div class="muted" style="font-size:12px">${esc(doms)}${when ? ` · ${te('deleted')} ${esc(when)}` : ''}</div>
+          </div>
+          <div class="bin-acts">
+            <button type="button" class="btn sm" data-restore="${esc(s.site_id)}">${te('Restore')}</button>
+            <button type="button" class="btn sm danger" data-perm="${esc(s.site_id)}" data-name="${esc(s.name)}">${te('Delete permanently')}</button>
+          </div>
+        </div>`;
+      }).join('');
+    body.querySelectorAll('[data-restore]').forEach((b) => b.addEventListener('click', async () => {
+      const r = await guard(await fetch(`/api/sites/${encodeURIComponent(b.dataset.restore)}/restore`, { method: 'POST' }));
+      if (r.ok) { openRecycleBin(); loadSites(); loadRanking(); }
+    }));
+    body.querySelectorAll('[data-perm]').forEach((b) => b.addEventListener('click', async () => {
+      if (!confirm(t('Permanently delete "{name}"? This cannot be undone.').replace('{name}', b.dataset.name))) return;
+      const r = await guard(await fetch(`/api/sites/${encodeURIComponent(b.dataset.perm)}/permanent`, { method: 'DELETE' }));
+      if (r.ok) { openRecycleBin(); loadSites(); }
+    }));
+  } catch {
+    document.getElementById('modalBody').innerHTML = `<p class="muted">${te('failed')}</p>`;
+  }
+}
+document.getElementById('btnBin').addEventListener('click', openRecycleBin);
+
+async function loadSites() {
+  const r = await guard(await fetch('/api/sites'));
+  const data = await r.json();
+  cachedSites = data.sites || [];
+  const bc = document.getElementById('binCount');
+  const tc = Number(data.trashed_count || 0);
+  bc.textContent = String(tc);
+  bc.hidden = tc === 0;
+
+  summaryMap = new Map();
+  renderSites();
+
+  if (!cachedSites.length) return;
+  try {
+    const d = await (await guard(await fetch(`/api/sites/summary?period=${encodeURIComponent(activePeriod)}`))).json();
+    summaryUvApprox = !!d.uv_approx;
+    summaryMap = new Map((d.sites || []).map((o) => [o.site_id, o]));
+    renderSites();
+  } catch { /* keep cards without summary */ }
+}
+
 async function loadRanking() {
   const sec = document.getElementById('rankingSection');
-  const period = document.getElementById('period').value;
   let sites = [];
-  try { sites = ((await (await guard(await fetch(`/api/ranking?period=${period}`))).json()).sites) || []; }
+  try { sites = ((await (await guard(await fetch(`/api/ranking?period=${encodeURIComponent(activePeriod)}`))).json()).sites) || []; }
   catch { sec.hidden = true; return; }
   if (sites.length < 2) { sec.hidden = true; return; }
   sec.hidden = false;
-  // external/internal come from rollup_source_daily, which the hourly job
-  // fills; right after deploying (or on a brand-new hour) it is empty while
-  // clean_pv already has live numbers — show a dash instead of a misleading 0
   const pending = sites.every((s) => !s.external_pv && !s.internal_pv) && sites.some((s) => s.clean_pv > 0);
   const dash = `<span class="muted" title="${te('populated by the hourly rollup — check back after :05')}">—</span>`;
   const body = sites.map((s, i) => `<tr>
-    <td style="color:#8b93a1">${i + 1}</td>
+    <td class="muted">${i + 1}</td>
     <td><a href="/site.html?id=${esc(s.site_id)}">${esc(s.name)}</a></td>
     <td class="num"><b>${pending ? dash : fmt(s.external_pv)}</b></td>
-    <td class="num" style="color:#8b93a1">${pending ? dash : fmt(s.internal_pv)}</td>
+    <td class="num muted">${pending ? dash : fmt(s.internal_pv)}</td>
     <td class="num">${fmt(s.clean_pv)}</td>
-    <td class="num" style="color:#8b93a1">${fmt(s.pv)}</td>
+    <td class="num muted">${fmt(s.pv)}</td>
     <td class="num">${s.quality_score}%</td>
   </tr>`).join('');
   document.getElementById('ranking').innerHTML = `<table>
@@ -331,11 +729,6 @@ async function loadRanking() {
       <th class="num">${te('Clean PV')}</th><th class="num">${te('Total PV')}</th><th class="num">${te('Human')}</th>
     </tr></thead><tbody>${body}</tbody></table>`;
 }
-document.getElementById('period').addEventListener('change', () => {
-  localStorage.setItem('pvuv.sitesPeriod', document.getElementById('period').value);
-  loadSites();
-  loadRanking();
-});
 
 // --- timezones -------------------------------------------------------------
 const TZ_LIST = (() => {
@@ -349,7 +742,6 @@ const browserTz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().
 const validTz = (z) => TZ_LIST.includes(z);
 let userTz = 'UTC';
 async function loadUserTz() {
-  // searchable datalist (type to filter hundreds of zones)
   document.getElementById('tzlist').innerHTML = TZ_LIST.map((z) => `<option value="${esc(z)}"></option>`).join('');
   try {
     const me = await (await fetch('/api/me')).json();
@@ -357,8 +749,6 @@ async function loadUserTz() {
     ingestHostCfg = me.ingest_host || '';
   } catch { userTz = 'UTC'; }
   if (!validTz(userTz)) userTz = 'UTC';
-  // new-site form: prefill the browser's timezone (unless a non-UTC default is set),
-  // so the common case needs no searching; submitting saves it for real.
   const createTz = (userTz !== 'UTC') ? userTz : (validTz(browserTz) ? browserTz : 'UTC');
   document.getElementById('tz').value = createTz;
   document.getElementById('tzDefault').value = userTz;
@@ -371,7 +761,7 @@ document.getElementById('tzSettings').addEventListener('submit', async (e) => {
   const r = await guard(await fetch('/api/settings/timezone', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ timezone: tz }),
   }));
-  if (r.ok) { userTz = tz; document.getElementById('tz').value = tz; el.style.color = '#6ee7a0'; el.textContent = t('saved'); }
+  if (r.ok) { userTz = tz; document.getElementById('tz').value = tz; el.style.color = 'var(--good-text)'; el.textContent = t('saved'); }
   else { el.style.color = ''; el.textContent = t('save failed'); }
 });
 
@@ -389,17 +779,7 @@ document.getElementById('create').addEventListener('submit', async (e) => {
   const data = await r.json();
   if (!r.ok) { document.getElementById('err').textContent = data.error || t('failed'); return; }
   document.getElementById('err').textContent = '';
-  // src: f.js as hosted by this console deployment (DEPLOY.md step 8);
-  // data-api: ingest host, assumed in.<apex> per the reference layout —
-  // deployers adjust if theirs differs (the SDK default is in.pvuv.ai).
-  // ingest host comes from deployment config; the sibling-subdomain guess is
-  // only a fallback for older deployments that predate INGEST_HOST
-  const ingestHost = ingestHostCfg || 'in.' + location.hostname.replace(/^(www|console)\./, '');
-  const attrs = [`data-site="${data.site_id}"`, `data-api="https://${ingestHost}"`];
-  if (data.adguard_mode !== 'off') attrs.push(`data-adguard="${data.adguard_mode}"`);
-  if (data.adclient) attrs.push(`data-adclient="${data.adclient}"`);
-  document.getElementById('snippetCode').textContent =
-    `<script defer src="${location.origin}/f.js"\n        ${attrs.join('\n        ')}><\/script>`;
+  document.getElementById('snippetCode').textContent = snippetForSite(data);
   document.getElementById('snippet').style.display = 'block';
   loadSites();
 });
@@ -409,11 +789,11 @@ document.getElementById('logout').addEventListener('click', async () => {
   location.href = '/login.html';
 });
 
-// apply configured branding to the header, favicon and title (console is dark,
-// so the header uses the LIGHT logo; the dark logo is for light backgrounds).
 function applyBranding(b) {
-  const name = (b.name || '').trim() || 'pvuv.ai';
-  const logo = b.logo_light || b.logo_dark;
+  lastBranding = b;
+  const name = (b.name || '').trim() || 'Web analytics';
+  const isDark = window.PVTHEME.resolved() === 'dark';
+  const logo = isDark ? (b.logo_light || b.logo_dark) : (b.logo_dark || b.logo_light);
   const brand = document.getElementById('brand');
   brand.innerHTML = logo ? `<img class="logo" src="${esc(logo)}" alt="${esc(name)}">` : esc(name);
   document.title = name + ' — Sites';
@@ -423,6 +803,8 @@ function applyBranding(b) {
     link.href = b.favicon;
   }
 }
+document.addEventListener('pvuv:theme', () => { if (lastBranding) applyBranding(lastBranding); });
+
 async function loadHomeSettings() {
   const r = await fetch('/api/home');
   if (!r.ok) return;
@@ -438,8 +820,7 @@ async function loadHomeSettings() {
 document.getElementById('homeSettings').addEventListener('submit', async (e) => {
   e.preventDefault();
   const r = await guard(await fetch('/api/settings', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       name: document.getElementById('hsName').value,
       primary_domain: document.getElementById('hsDomain').value,
@@ -450,22 +831,14 @@ document.getElementById('homeSettings').addEventListener('submit', async (e) => 
     }),
   }));
   const el = document.getElementById('hsMsg');
-  el.style.color = r.ok ? '#6ee7a0' : '';
+  el.style.color = r.ok ? 'var(--good-text)' : '';
   el.textContent = r.ok ? t('saved') : t('save failed');
-  if (r.ok) loadHomeSettings(); // re-apply header/favicon immediately
+  if (r.ok) loadHomeSettings();
 });
 
-// Crawler directory (§6.6): import a public bots-and-agents catalogue so
-// crawler traffic can be labelled by kind. Purely descriptive — the UI says so
-// explicitly, because an import that silently changed verdicts would be a trap.
-// API tokens (§10) — credentials for the CLI / MCP server / integrations.
-// The plaintext exists only in this one response; the server stores an HMAC.
 async function loadTokens() {
   const box = document.getElementById('tokList');
   const sel = document.getElementById('tokSite');
-  // fetch the site list here rather than reusing the one loadSites() renders:
-  // that one is a local, and depending on load order would leave the scope
-  // picker empty whenever the panel opens first
   while (sel.options.length > 1) sel.remove(1);
   try {
     const { sites } = await (await guard(await fetch('/api/sites'))).json();
@@ -474,19 +847,18 @@ async function loadTokens() {
       o.value = s.site_id; o.textContent = s.name;
       sel.appendChild(o);
     }
-  } catch { /* scope picker just stays at "All my sites" */ }
+  } catch { /* ignore */ }
   let d;
   try { d = await (await guard(await fetch('/api/tokens'))).json(); } catch { box.textContent = ''; return; }
   const live = (d.tokens || []).filter((x) => !x.revoked_at);
   if (!live.length) { box.textContent = t('No tokens yet.'); return; }
-  box.innerHTML = '<table style="width:100%;border-collapse:collapse;margin-top:4px">'
-    + live.map((x) => `<tr style="border-top:1px solid #1e2530">
-        <td style="padding:5px 0">${esc(x.name)}</td>
-        <td style="color:#c7cdd8"><code>${esc(x.prefix)}…</code></td>
+  box.innerHTML = '<table>'
+    + live.map((x) => `<tr>
+        <td>${esc(x.name)}</td>
+        <td><code>${esc(x.prefix)}…</code></td>
         <td>${x.site_id ? esc(x.site_id) : te('all sites')}</td>
-        <td style="color:#8b93a1">${x.last_used_at ? te('used') + ' ' + esc(new Date(x.last_used_at).toISOString().slice(0, 10)) : te('never used')}</td>
-        <td style="text-align:right"><button type="button" data-revoke="${esc(x.token_id)}"
-          style="background:none;border:1px solid #5a2020;color:#f87171;border-radius:5px;padding:2px 8px;cursor:pointer;font-size:11px">${te('Revoke')}</button></td>
+        <td class="muted">${x.last_used_at ? te('used') + ' ' + esc(new Date(x.last_used_at).toISOString().slice(0, 10)) : te('never used')}</td>
+        <td class="num"><button type="button" class="btn sm danger" data-revoke="${esc(x.token_id)}">${te('Revoke')}</button></td>
       </tr>`).join('') + '</table>';
   box.querySelectorAll('[data-revoke]').forEach((b) => b.addEventListener('click', async () => {
     if (!confirm(t('Revoke this token? Anything using it stops working immediately.'))) return;
@@ -513,7 +885,6 @@ document.getElementById('tokenSettings').addEventListener('submit', async (e) =>
   loadTokens();
 });
 
-// --- storage & retention -----------------------------------------------------
 const mb = (x) => x >= 1024 ? (x / 1024).toFixed(2) + ' GB' : x.toFixed(1) + ' MB';
 async function loadStorage() {
   const box = document.getElementById('storageState');
@@ -532,7 +903,7 @@ async function loadStorage() {
       <div class="card"><div class="v">${fmt(d.profiles)}</div><div class="k">${te('Visitor profiles')}</div><div class="h">${te('idle limit')} ${win(r.profiles_idle_days)}</div></div>
     </div>
     <table><tr><th>${te('Month')}</th><th class="num">${te('Rows')}</th><th class="num">${te('heartbeats')}</th><th class="num">${te('bot / crawler')}</th><th class="num">${te('Est. size')}</th></tr>${rows || `<tr><td colspan="5" class="muted">${te('no data yet')}</td></tr>`}</table>
-    <p class="muted" style="font-size:12px;margin:10px 0 0">${te('Windows:')} ${te('raw events')} <b>${win(r.raw_events_days)}</b> · ${te('heartbeats')} <b>${win(r.pulse_events_days)}</b> · ${te('bot / crawler')} <b>${win(r.bot_events_days)}</b> · ${te('idle profiles')} <b>${win(r.profiles_idle_days)}</b>. ${te('The daily job applies them at 03:30 UTC; whole months past the raw window are dropped at once, the rest is trimmed in batches.')}</p>`;
+    <p class="muted" style="font-size:12px;margin:10px 0 0">${te('Windows:')} ${te('raw events')} <b>${win(r.raw_events_days)}</b> · ${te('heartbeats')} <b>${win(r.pulse_events_days)}</b> · ${te('bot / crawler')} <b>${win(r.bot_events_days)}</b> · ${te('idle profiles')} <b>${win(r.profiles_idle_days)}</b>.</p>`;
 }
 document.getElementById('storageRefresh').addEventListener('click', loadStorage);
 document.getElementById('storagePurge').addEventListener('click', async () => {
@@ -542,7 +913,7 @@ document.getElementById('storagePurge').addEventListener('click', async () => {
   try {
     const d = await (await guard(await fetch('/api/storage/purge', { method: 'POST' }))).json();
     msg.textContent = `${t('Done:')} ${d.dropped_partitions.length} ${t('partitions dropped')}, ${fmt(d.pulse_rows_deleted)} ${t('heartbeats')}, ${fmt(d.bot_rows_deleted)} ${t('bot / crawler')}, ${fmt(d.sessions_deleted)} ${t('sessions')}, ${fmt(d.profiles_deleted)} ${t('profiles')}${d.more_pending ? ` — ${t('more remains; run again or let the nightly job continue')}` : ''}${d.errors && d.errors.length ? ` · ${d.errors.join(' | ')}` : ''}`;
-    msg.style.color = d.ok ? '#6ee7a0' : '';
+    msg.style.color = d.ok ? 'var(--good-text)' : '';
     loadStorage();
   } catch { msg.textContent = t('failed'); }
   btn.disabled = false;
@@ -557,7 +928,7 @@ async function loadBotdir() {
     box.innerHTML = `<b>${esc(String(d.count))}</b> ${te('bots imported')}`
       + (d.skipped ? ` · ${esc(String(d.skipped))} ${te('skipped')}` : '')
       + ` · ${te('updated')} ${esc(new Date(d.updated_at).toISOString().slice(0, 16).replace('T', ' '))}<br>`
-      + cats.map(([c, n]) => `${esc(c)} <span style="color:#c7cdd8">${esc(String(n))}</span>`).join(' · ');
+      + cats.map(([c, n]) => `${esc(c)} <b>${esc(String(n))}</b>`).join(' · ');
   } catch { box.textContent = ''; }
 }
 document.getElementById('botdirSettings').addEventListener('submit', async (e) => {
@@ -576,7 +947,7 @@ document.getElementById('botdirSettings').addEventListener('submit', async (e) =
   }));
   const d = await r.json().catch(() => ({}));
   if (!r.ok) { msg.textContent = d.error ? t(d.error) : t('Import failed.'); return; }
-  msg.style.color = '#6ee7a0';
+  msg.style.color = 'var(--good-text)';
   msg.textContent = t('Imported {n} bots.').replace('{n}', d.count);
   document.getElementById('botdirText').value = '';
   document.getElementById('botdirFile').value = '';
@@ -602,8 +973,7 @@ async function loadAiSettings() {
 document.getElementById('aiSettings').addEventListener('submit', async (e) => {
   e.preventDefault();
   const r = await guard(await fetch('/api/settings/ai', {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
+    method: 'POST', headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       provider: document.getElementById('aiProvider').value,
       model: document.getElementById('aiModel').value,
@@ -614,15 +984,11 @@ document.getElementById('aiSettings').addEventListener('submit', async (e) => {
   }));
   const el = document.getElementById('aiMsg');
   const body = await r.json().catch(() => ({}));
-  el.style.color = r.ok ? '#6ee7a0' : '';
+  el.style.color = r.ok ? 'var(--good-text)' : '';
   el.textContent = r.ok ? t('saved') : (body.error || t('save failed'));
   if (r.ok) { document.getElementById('aiKey').value = ''; loadAiSettings(); }
 });
 
-// --- Cloudflare edge requests (optional) ------------------------------------
-// The token itself is never returned by the API; GET only reports whether one
-// is saved plus the last pull's outcome, so the field stays blank on reload and
-// a blank submit means "keep the saved token, just re-check it".
 function renderCfState(d) {
   const box = document.getElementById('cfState');
   document.getElementById('cfKeyState').textContent = d.token_set
@@ -635,8 +1001,8 @@ function renderCfState(d) {
   if (!s) { box.textContent = t('Saved. The first pull runs with tonight’s daily job.'); return; }
   const when = esc(new Date(s.checked_at).toISOString().slice(0, 16).replace('T', ' '));
   if (s.error) {
-    box.innerHTML = `<span style="color:#f0a0a0">${te('Last check failed')} · ${when}</span><br>`
-      + `<span style="font-family:ui-monospace,monospace">${esc(s.error)}</span>`;
+    box.innerHTML = `<span style="color:var(--bad-text)">${te('Last check failed')} · ${when}</span><br>`
+      + `<code>${esc(s.error)}</code>`;
     return;
   }
   box.innerHTML = `${te('Last pull')} ${when} · <b>${esc(String(s.days_written ?? 0))}</b> ${esc(window.PVI18N.tk('site-days', 'site-days'))}`
@@ -646,7 +1012,7 @@ async function loadCfSettings() {
   try {
     const d = await (await guard(await fetch('/api/settings/cfedge'))).json();
     renderCfState(d);
-  } catch { /* leave the panel as-is */ }
+  } catch { /* ignore */ }
 }
 async function saveCf(token) {
   const msg = document.getElementById('cfMsg');
@@ -656,13 +1022,11 @@ async function saveCf(token) {
   }));
   const d = await r.json().catch(() => ({}));
   if (!r.ok) {
-    // Cloudflare's own message, verbatim — "Authentication error" vs a missing
-    // permission are different fixes and the deployer needs to know which
-    msg.style.color = '#f0a0a0';
+    msg.style.color = 'var(--bad-text)';
     msg.textContent = d.error || t('Could not verify that token.');
     return;
   }
-  msg.style.color = '#6ee7a0';
+  msg.style.color = 'var(--good-text)';
   const matched = (d.sites || []).filter((s) => s.zone);
   msg.textContent = matched.length
     ? t('Token works. Matched {n} site(s): ').replace('{n}', matched.length)
@@ -671,10 +1035,7 @@ async function saveCf(token) {
   document.getElementById('cfToken').value = '';
   loadCfSettings();
 }
-document.getElementById('cfSettings').addEventListener('submit', (e) => {
-  e.preventDefault();
-  saveCf(document.getElementById('cfToken').value.trim());
-});
+document.getElementById('cfSettings').addEventListener('submit', (e) => { e.preventDefault(); saveCf(document.getElementById('cfToken').value.trim()); });
 document.getElementById('cfTest').addEventListener('click', () => saveCf(''));
 document.getElementById('cfClear').addEventListener('click', async () => {
   const msg = document.getElementById('cfMsg');
@@ -683,23 +1044,24 @@ document.getElementById('cfClear').addEventListener('click', async () => {
   loadCfSettings();
 });
 
-// language switcher: mount, apply static labels, and re-render dynamic content
 window.PVI18N.mountSelect(document.getElementById('lang'));
+window.PVTHEME.mountSelect(document.getElementById('themeSel'));
 window.PVI18N.applyStatic();
 document.addEventListener('pvuv:lang', () => {
   window.PVI18N.applyStatic();
-  loadSites();
+  renderSites();
   loadRanking();
-  loadAiSettings(); // refreshes the key-state hint text
+  loadAiSettings();
   loadCfSettings();
 });
 
+loadUserTz();
 loadSites();
 loadRanking();
 loadHomeSettings();
-loadUserTz();
 loadAiSettings();
 loadCfSettings();
+loadBotdir();
 </script>
 </body>
 </html>

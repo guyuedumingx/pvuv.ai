@@ -25,7 +25,7 @@ export interface UAInfo {
 }
 
 const CRAWLER_RE =
-  /googlebot|mediapartners-google|adsbot|bingbot|slurp|duckduckbot|baiduspider|yandexbot|applebot|petalbot|bytespider|semrushbot|ahrefsbot|mj12bot|dotbot|facebookexternalhit|twitterbot|linkedinbot|telegrambot|whatsapp|gptbot|claudebot|ccbot|amazonbot/i;
+  /googlebot|google-inspectiontool|googleother|google-extended|mediapartners-google|adsbot|bingbot|bingpreview|slurp|duckduckbot|duckassistbot|baiduspider|yandexbot|applebot|applebot-extended|petalbot|bytespider|semrushbot|ahrefsbot|mj12bot|dotbot|facebookexternalhit|meta-externalagent|meta-externalfetcher|twitterbot|linkedinbot|telegrambot|discordbot|slackbot|whatsapp|gptbot|oai-searchbot|chatgpt-user|claudebot|claude-web|claude-user|anthropic-ai|perplexitybot|perplexity-user|mistralai-user|cohere-ai|deepseekbot|diffbot|youbot|timpibot|omgili|ccbot|amazonbot/i;
 
 export function parseUA(ua: string | null): UAInfo {
   const s = ua ?? '';
@@ -286,6 +286,26 @@ export async function enrichEvent(
   const rd = refDomain(typeof ev.r === 'string' ? ev.r : undefined);
   const ref_domain = rd && isInternalRef(rd, urlInfo.hostname, allowedDomains) ? null : canonicalSource(rd);
 
+  // HTTP status (for 404 tracking): explicit ev.st, props.status/http_status, or event === '404'
+  const rawStatus = typeof ev.st === 'number'
+    ? ev.st
+    : typeof ev.p?.status === 'number'
+      ? ev.p.status
+      : typeof ev.p?.http_status === 'number'
+        ? ev.p.http_status
+        : ev.e === '404' ? 404 : null;
+  const http_status = rawStatus != null && Number.isFinite(rawStatus) && rawStatus >= 100 && rawStatus <= 599
+    ? Math.round(rawStatus) : null;
+
+  const release = str(ev.rel ?? ev.p?.release, 64);
+
+  // A/B experiment exposure fields: populated when both experiment + variant
+  // are supplied (via pvuv('experiment', name, variant) or props).
+  const rawExp = ev.p?.experiment ?? ev.p?.exp;
+  const rawVar = ev.p?.variant ?? ev.p?.variation ?? ev.p?.arm;
+  const experiment = rawExp != null && rawVar != null ? str(rawExp, 80) : null;
+  const variant = experiment ? str(rawVar, 80) : null;
+
   return {
     eid,
     site_id: ev.s,
@@ -349,6 +369,10 @@ export async function enrichEvent(
     tls_fp: null,
     tcp_rtt: typeof cf?.clientTcpRtt === 'number' ? Math.min(Math.round(cf.clientTcpRtt), 60_000) : null,
     http_protocol: (cf?.httpProtocol as string | undefined)?.slice(0, 16) ?? null,
+    http_status,
+    release,
+    experiment,
+    variant,
     ts,
     created_at: ctx.now,
   };

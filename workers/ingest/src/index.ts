@@ -10,7 +10,7 @@
 import { enrichEvent, parseUA, isChromiumUA, isHeadlessUA, hashIP, fingerprintHash, type RequestContext } from './enrich';
 import { scoreRealtime } from './score';
 import { classifyAsn } from '../../../shared/asn';
-import { matchBot, type BotEntry } from '../../../shared/botdir';
+import { matchBot, matchBuiltinBot, type BotEntry } from '../../../shared/botdir';
 import { hmacSign, signVerdictState, verifyVerdictState, type VerdictState } from '../../../shared/ids';
 import type { XPayload, Verdict } from '../../../shared/flags';
 import {
@@ -69,6 +69,7 @@ function resolveClient(request: Request, env: Env): ClientCtx {
   if (env.PROXY_TOKEN && request.headers.get('x-pv-proxy') === env.PROXY_TOKEN) {
     const h = (k: string) => request.headers.get(k) || undefined;
     const asn = h('x-pv-asn');
+    const rtt = h('x-pv-rtt');
     const cf = {
       asn: asn ? parseInt(asn, 10) : undefined,
       asOrganization: h('x-pv-asorg'),
@@ -76,6 +77,14 @@ function resolveClient(request: Request, env: Env): ClientCtx {
       country: h('x-pv-country'),
       region: h('x-pv-region'),
       city: h('x-pv-city'),
+      colo: h('x-pv-colo') ?? realCf?.colo,
+      httpProtocol: h('x-pv-http') ?? realCf?.httpProtocol,
+      clientTcpRtt: rtt ? parseInt(rtt, 10) : undefined,
+      tlsVersion: h('x-pv-tlsv'),
+      tlsCipher: h('x-pv-tlsc'),
+      tlsClientExtensionsSha1: h('x-pv-tlse'),
+      tlsClientHelloLength: h('x-pv-tlsl'),
+      verifiedBotCategory: h('x-pv-botcat'),
     } as unknown as IncomingRequestCfProperties;
     return { cf, ip: h('x-pv-ip') ?? realIp };
   }
@@ -193,9 +202,15 @@ async function handleIngest(request: Request, env: Env, ctx: ExecutionContext): 
   // being counted as a bot.
   const declaredAgent = isDeclaredAgent(request, reqCtx.ua);
   const verifiedCategory = verifiedBotCategory(cf);
-  const botCategory = verifiedCategory
+  const clientAsn = typeof cf?.asn === 'number' ? cf.asn : null;
+  const builtinBot = matchBuiltinBot(reqCtx.ua, { verified: !!verifiedCategory, asn: clientAsn });
+  const botCategory =
+    (builtinBot?.category === 'verified_googlebot' ? 'verified_googlebot' : null)
+    ?? verifiedCategory
     ?? (declaredAgent ? 'ai_agent_declared' : null)
-    ?? matchBot(reqCtx.ua, await botDirectory(env))?.category ?? null;
+    ?? matchBot(reqCtx.ua, await botDirectory(env))?.category
+    ?? builtinBot?.category
+    ?? null;
   const asnType = classifyAsn(typeof cf?.asn === 'number' ? cf.asn : undefined, cf?.asOrganization);
   // transport fingerprint: one keyed hash per request (see migration 0018)
   const tlsFp = await transportFingerprint(env.HMAC_KEY, cf);
@@ -396,7 +411,7 @@ async function getSiteConfig(env: Env, siteId: string): Promise<SiteConfig | nul
   if (cached) return cached.__miss ? null : cached;
 
   const row = await env.DB
-    .prepare('SELECT site_id, allowed_domains, adguard_mode, adclient, status, shadow_until FROM sites WHERE site_id = ?')
+    .prepare('SELECT site_id, allowed_domains, adguard_mode, adclient, status, shadow_until FROM sites WHERE site_id = ? AND deleted_at IS NULL')
     .bind(siteId)
     .first<{ site_id: string; allowed_domains: string; adguard_mode: string; adclient: string | null; status: string; shadow_until: number | null }>();
   if (!row) {
@@ -452,7 +467,7 @@ async function transportFingerprint(secret: string, cf: IncomingRequestCfPropert
  *  bots are already caught by CRAWLER_RE). Conservative list — a browser-based
  *  agent with a plain Chrome UA is NOT detectable here (that's the behavioral
  *  layer's job, T1). */
-const AGENT_UA_RE = /chatgpt-user|oai-searchbot|claude-user|perplexity-user|comet\//i;
+const AGENT_UA_RE = /chatgpt-user|oai-searchbot|claude-user|perplexity-user|mistralai-user|duckassistbot|comet\//i;
 
 /** Self-declared automation: a Web Bot Auth signature header (RFC 9421 +
  *  Signature-Agent, the Cloudflare/IETF signed-agents scheme) or an official

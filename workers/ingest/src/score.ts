@@ -157,33 +157,33 @@ export function scoreRealtime(input: ScoreInput): ScoreResult {
 
   if (input.blocklisted) fire('BLOCKLIST_CLUSTER');
 
-  // --- forged organic-search referrer (§6.1) ---------------------------------
-  // Real Google/Bing organic clicks arrive over https, from residential/mobile
-  // networks, with the query stripped from the referrer and Sec-Fetch-Site:
-  // cross-site. Crawlers/AI browsers that spoof `referer: google.com` to pass as
-  // organic search break one of these. Two independent signals:
-  //   • search referrer + datacenter ASN  (real searchers aren't in the cloud)
-  //   • structurally implausible referrer  (http, ?q= leak, sec-fetch mismatch)
+  // --- forged organic-search referrer (§6.1, Issue #10) ----------------------
+  // Real Google/Bing organic clicks arrive over https (or android-app:// from
+  // the Google Android app), from residential/mobile networks, and Google trims
+  // ?q= / /search from the referrer.
+  // NOTE: Do NOT inspect the `/in` or `/v` request's `Sec-Fetch-Site` header
+  // here — that header describes the beacon fetch from the measured page to the
+  // analytics endpoint (`same-origin` on every first-party proxy, `same-site`
+  // on a sibling subdomain), NOT the original navigation from Google. Checking
+  // it falsely flagged legitimate proxied organic search visitors as forged.
   if (input.referrer) {
     let refHost: string | null = null;
     let scheme = '';
-    let hasQuery = false;
+    let hasLeakedQuery = false;
     try {
       const u = new URL(input.referrer);
       refHost = u.hostname.toLowerCase();
       scheme = u.protocol;
-      hasQuery = u.search.length > 1 || /\/search\b/i.test(u.pathname);
+      hasLeakedQuery = u.searchParams.has('q') || /\/search\b/i.test(u.pathname);
     } catch { /* unparseable referrer → not a usable signal */ }
 
     const engine = refHost ? searchEngineHost(refHost) : null;
     if (engine) {
       if (input.asnType === 'datacenter') fire('SEARCH_REF_DATACENTER');
 
-      const sfs = input.headers.get('sec-fetch-site');
-      const notHttps = scheme !== 'https:';                       // majors are https-only
-      const queryLeak = engine === 'google' && hasQuery;          // Google always trims to origin
-      const secFetchContradiction = sfs === 'same-origin' || sfs === 'none';    // ≠ external nav
-      if (notHttps || queryLeak || secFetchContradiction) fire('FORGED_SEARCH_REFERRER');
+      const isDowngradedHttp = scheme === 'http:';                   // majors are https-only
+      const queryLeak = engine === 'google' && hasLeakedQuery;       // Google always trims ?q= / /search
+      if (isDowngradedHttp || queryLeak) fire('FORGED_SEARCH_REFERRER');
     }
   }
 

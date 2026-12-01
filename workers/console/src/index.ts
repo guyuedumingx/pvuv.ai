@@ -19,7 +19,7 @@
  * reuse the api worker's query layer against the same D1.
  */
 
-import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from '../../api/src/queries';
+import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, growth, trackingHealth, experiments, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep, type FunnelOptions } from '../../api/src/queries';
 import { parseBotDirectory } from '../../../shared/botdir';
 import { createToken } from '../../../shared/tokens';
 import { verifySession, SESSION_COOKIE } from '../../api/src/auth';
@@ -606,19 +606,105 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   // to fire one /overview per site, each a whole-period raw scan
   if (path === '/api/sites/summary' && request.method === 'GET') {
     const rows = await env.DB.prepare(
-      "SELECT site_id, timezone FROM sites WHERE owner_id = ? AND name != '__pvuv_selftest'",
+      "SELECT site_id, timezone FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest'",
     ).bind(user).all<{ site_id: string; timezone: string | null }>();
     return json(await sitesSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
   }
 
+  // recycle bin: soft-deleted sites
+  if (path === '/api/sites/trash' && request.method === 'GET') {
+    const rows = await env.DB.prepare(
+      "SELECT site_id, name, allowed_domains, adguard_mode, timezone, created_at, deleted_at FROM sites WHERE owner_id = ? AND (deleted_at IS NOT NULL OR status = 'deleted') AND name != '__pvuv_selftest' ORDER BY deleted_at DESC, created_at DESC",
+    ).bind(user).all();
+    return json({ sites: rows.results });
+  }
+
   if (path === '/api/sites') {
     if (request.method === 'GET') {
-      const rows = await env.DB.prepare(
-        "SELECT site_id, name, allowed_domains, adguard_mode, adclient, timezone, created_at, status, shadow_until, public_token, EXISTS(SELECT 1 FROM visitor_profiles vp WHERE vp.site_id = sites.site_id) AS has_data FROM sites WHERE owner_id = ? AND name != '__pvuv_selftest' ORDER BY created_at DESC",
-      ).bind(user).all();
-      return json({ sites: rows.results });
+      const [rows, trashCount] = await Promise.all([
+        env.DB.prepare(
+          "SELECT site_id, name, allowed_domains, adguard_mode, adclient, timezone, created_at, status, shadow_until, public_token, EXISTS(SELECT 1 FROM visitor_profiles vp WHERE vp.site_id = sites.site_id) AS has_data FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest' ORDER BY created_at DESC",
+        ).bind(user).all(),
+        env.DB.prepare(
+          "SELECT COUNT(*) AS n FROM sites WHERE owner_id = ? AND (deleted_at IS NOT NULL OR status = 'deleted') AND name != '__pvuv_selftest'",
+        ).bind(user).first<{ n: number }>(),
+      ]);
+      return json({ sites: rows.results, trashed_count: trashCount?.n ?? 0 });
     }
     if (request.method === 'POST') return createSite(request, env, user);
+  }
+
+  // soft-delete (move to recycle bin), restore, permanent delete, and site settings
+  const siteActionMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})(?:\/(delete|restore|permanent|settings))?$/);
+  if (siteActionMatch && (request.method === 'DELETE' || request.method === 'POST' || request.method === 'PATCH')) {
+    const [, siteId, action] = siteActionMatch;
+    if ((request.method === 'DELETE' && !action) || (request.method === 'POST' && action === 'delete')) {
+      const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+      if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
+      const now = Date.now();
+      await env.DB.prepare("UPDATE sites SET status = 'deleted', deleted_at = ? WHERE site_id = ?").bind(now, siteId).run();
+      await env.SITE_CONFIG.delete(`site:${siteId}`);
+      return json({ ok: true, deleted_at: now });
+    }
+    if (request.method === 'POST' && action === 'restore') {
+      const site = await env.DB.prepare(
+        'SELECT owner_id, allowed_domains, adguard_mode, adclient, shadow_until FROM sites WHERE site_id = ?',
+      ).bind(siteId).first<{ owner_id: string; allowed_domains: string; adguard_mode: string; adclient: string | null; shadow_until: number | null }>();
+      if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
+      await env.DB.prepare("UPDATE sites SET status = 'active', deleted_at = NULL WHERE site_id = ?").bind(siteId).run();
+      let domains: string[] = [];
+      try { domains = JSON.parse(site.allowed_domains); } catch { /* ignore */ }
+      await env.SITE_CONFIG.put(`site:${siteId}`, JSON.stringify({
+        site_id: siteId, allowed_domains: domains, adguard_mode: site.adguard_mode,
+        adclient: site.adclient, status: 'active', shadow_until: site.shadow_until ?? null,
+      }), { expirationTtl: 300 });
+      return json({ ok: true });
+    }
+    if (request.method === 'DELETE' && action === 'permanent') {
+      const site = await env.DB.prepare('SELECT owner_id, status, deleted_at FROM sites WHERE site_id = ?')
+        .bind(siteId).first<{ owner_id: string; status: string; deleted_at: number | null }>();
+      if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
+      if (site.status !== 'deleted' && site.deleted_at == null) {
+        return json({ error: 'move site to recycle bin before deleting permanently' }, 400);
+      }
+      await env.DB.batch([
+        env.DB.prepare('DELETE FROM funnels WHERE site_id = ?').bind(siteId),
+        env.DB.prepare('DELETE FROM tracking_plans WHERE site_id = ?').bind(siteId),
+        env.DB.prepare('DELETE FROM sites WHERE site_id = ? AND owner_id = ?').bind(siteId, user),
+      ]);
+      await env.SITE_CONFIG.delete(`site:${siteId}`);
+      return json({ ok: true });
+    }
+    if ((request.method === 'POST' || request.method === 'PATCH') && action === 'settings') {
+      const site = await env.DB.prepare('SELECT owner_id, name, allowed_domains, adguard_mode, adclient, shadow_until FROM sites WHERE site_id = ?')
+        .bind(siteId).first<{ owner_id: string; name: string; allowed_domains: string; adguard_mode: string; adclient: string | null; shadow_until: number | null }>();
+      if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
+      let body: { name?: string; domains?: string[]; adguard_mode?: string; adclient?: string };
+      try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+      const nextName = body.name !== undefined ? body.name.trim().slice(0, 100) : site.name;
+      if (!nextName) return json({ error: 'name required' }, 400);
+      let nextDomains: string[] = [];
+      try { nextDomains = JSON.parse(site.allowed_domains); } catch { nextDomains = []; }
+      if (body.domains !== undefined) {
+        nextDomains = body.domains
+          .map((d) => String(d).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, ''))
+          .filter((d) => /^[a-z0-9.-]+$/.test(d));
+        if (nextDomains.length === 0) return json({ error: 'at least one valid domain required' }, 400);
+      }
+      const nextMode = body.adguard_mode !== undefined && ADGUARD_MODES.has(body.adguard_mode)
+        ? body.adguard_mode : site.adguard_mode;
+      const nextAdclient = body.adclient !== undefined
+        ? (body.adclient && /^ca-pub-\d{6,20}$/.test(body.adclient) ? body.adclient : null)
+        : site.adclient;
+      await env.DB.prepare(
+        'UPDATE sites SET name = ?, allowed_domains = ?, adguard_mode = ?, adclient = ? WHERE site_id = ?',
+      ).bind(nextName, JSON.stringify(nextDomains), nextMode, nextAdclient, siteId).run();
+      await env.SITE_CONFIG.put(`site:${siteId}`, JSON.stringify({
+        site_id: siteId, allowed_domains: nextDomains, adguard_mode: nextMode,
+        adclient: nextAdclient, status: 'active', shadow_until: site.shadow_until ?? null,
+      }), { expirationTtl: 300 });
+      return json({ ok: true, name: nextName, domains: nextDomains, adguard_mode: nextMode, adclient: nextAdclient });
+    }
   }
 
   // public-dashboard sharing: enable mints a fresh random token (also rotates
@@ -748,6 +834,36 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     }
   }
 
+  // ── tracking plan (migration 0022): expected custom events checked in Tracking health
+  const tpMatch = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/tracking_plan(?:\/([^/]+))?$/);
+  if (tpMatch) {
+    const [, siteId, rawName] = tpMatch;
+    const site = await env.DB.prepare('SELECT owner_id FROM sites WHERE site_id = ?').bind(siteId).first<{ owner_id: string }>();
+    if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
+    if (request.method === 'POST') {
+      let body: { event_name?: string; description?: string; required_props?: string[] };
+      try { body = await request.json(); } catch { return json({ error: 'bad json' }, 400); }
+      const name = String(body.event_name ?? '').trim().slice(0, 64);
+      if (!name || !/^[a-zA-Z0-9_.:$-]+$/.test(name)) return json({ error: 'invalid event name' }, 400);
+      const desc = String(body.description ?? '').trim().slice(0, 200);
+      const reqProps = Array.isArray(body.required_props)
+        ? body.required_props.map((p) => String(p).trim()).filter(Boolean).slice(0, 10)
+        : [];
+      const now = Date.now();
+      await env.DB.prepare(`
+        INSERT INTO tracking_plans (site_id, event_name, description, required_props, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(site_id, event_name) DO UPDATE SET description = excluded.description, required_props = excluded.required_props, updated_at = excluded.updated_at
+      `).bind(siteId, name, desc, reqProps.length ? JSON.stringify(reqProps) : null, now, now).run();
+      return json({ ok: true, event_name: name });
+    }
+    if (request.method === 'DELETE' && rawName) {
+      const name = decodeURIComponent(rawName);
+      await env.DB.prepare('DELETE FROM tracking_plans WHERE site_id = ? AND event_name = ?').bind(siteId, name).run();
+      return json({ ok: true });
+    }
+  }
+
   // site-scoped queries — reuse the api worker's query layer
   const m = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/([a-z_]+)(?:\/([^/]+)\/([a-z_]+))?$/);
   if (m && request.method === 'GET') {
@@ -772,13 +888,38 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     if (resource === 'edge') return json(await edge(env.DB, siteId, period));
     if (resource === 'alerts') return json(await alerts(env.DB, siteId, period, filters));
     if (resource === 'anomalies') return json(await anomalies(env.DB, siteId));
+    if (resource === 'growth') {
+      return json(await growth(env.DB, siteId, period, {
+        range: q.get('range'), metric: q.get('metric'), mode: q.get('mode'), scale: q.get('scale'),
+      }));
+    }
+    if (resource === 'tracking_health') {
+      return json(await trackingHealth(env.DB, siteId, period));
+    }
+    if (resource === 'experiments') {
+      return json(await experiments(env.DB, siteId, period, {
+        experiment: q.get('experiment'),
+        goal: q.get('goal'),
+        window_days: q.has('window_days') ? parseInt(q.get('window_days')!, 10) : undefined,
+        split: q.get('split'),
+        traffic: q.get('traffic'),
+        where: q.get('where'),
+      }));
+    }
     if (resource === 'funnel' || resource === 'funnel_dropoff') {
       const fsteps = await resolveFunnelSteps(env.DB, siteId, q);
+      const fopts: FunnelOptions = {
+        breakdown: q.get('breakdown'),
+        order: q.get('order'),
+        window: q.get('window'),
+        traffic: q.get('traffic'),
+        visitors: q.get('visitors'),
+      };
       if (resource === 'funnel_dropoff') {
         return json(await funnelDropoff(env.DB, siteId, period, fsteps, parseInt(q.get('step') ?? '0', 10), filters,
-          parseInt(q.get('limit') ?? '50', 10)));
+          parseInt(q.get('limit') ?? '50', 10), fopts));
       }
-      return json(await funnel(env.DB, siteId, period, fsteps, filters, { breakdown: q.get('breakdown') }));
+      return json(await funnel(env.DB, siteId, period, fsteps, filters, fopts));
     }
     if (resource === 'traffic') {
       return json(await traffic(env.DB, siteId, period, {
@@ -993,7 +1134,8 @@ function parseFilters(raw: string | null): Filter[] {
       .map((f) => {
         const values = Array.isArray(f.values)
           ? f.values.filter((v: unknown) => typeof v === 'string').slice(0, 20) as string[] : [];
-        return values.length ? { dim: f.dim, value: f.value, values } : { dim: f.dim, value: f.value };
+        const op: 'include' | 'exclude' = f.op === 'exclude' ? 'exclude' : 'include';
+        return values.length ? { dim: f.dim, value: f.value, values, op } : { dim: f.dim, value: f.value, op };
       });
   } catch { return []; }
 }

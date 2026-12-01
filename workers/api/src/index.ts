@@ -19,7 +19,7 @@
  * session cookie and can only read their own sites.
  */
 
-import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep } from './queries';
+import { parsePeriod, siteTimezone, overview, sitesSummary, realtime, timeseries, breakdown, quality, alerts, anomalies, funnel, funnelDropoff, growth, trackingHealth, experiments, traffic, visitorsList, visitorProfile, ranking, adguardImpact, edge, vitals, conversionTiming, ApiError, FILTERABLE, type Filter, type FunnelStep, type FunnelOptions } from './queries';
 import { verifySession } from './auth';
 import { bearerFrom, hashToken, looksLikeApiToken } from '../../../shared/tokens';
 import { hmacSign } from '../../../shared/ids';
@@ -62,7 +62,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   // this before it can query anything, since site ids aren't guessable.
   if (url.pathname === '/v1/sites') {
     const caller = await resolveCaller(request, env);
-    const where: string[] = ["status = 'active'"];
+    const where: string[] = ["status = 'active'", 'deleted_at IS NULL'];
     const binds: unknown[] = [];
     if (caller.ownerId) { where.push('owner_id = ?'); binds.push(caller.ownerId); }
     if (caller.siteId) { where.push('site_id = ?'); binds.push(caller.siteId); }
@@ -83,7 +83,7 @@ async function route(request: Request, env: Env): Promise<Response> {
   // raw scan per site. See sitesSummary.
   if (url.pathname === '/v1/sites/summary') {
     const caller = await resolveCaller(request, env);
-    const where: string[] = ["status = 'active'", "name != '__pvuv_selftest'"];
+    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'"];
     const binds: unknown[] = [];
     if (caller.ownerId) { where.push('owner_id = ?'); binds.push(caller.ownerId); }
     if (caller.siteId) { where.push('site_id = ?'); binds.push(caller.siteId); }
@@ -136,11 +136,36 @@ async function route(request: Request, env: Env): Promise<Response> {
       if (!row) throw new ApiError(404, 'no such funnel');
       fsteps = parseFunnelSteps(row.steps);
     }
+    const fopts: FunnelOptions = {
+      breakdown: q.get('breakdown'),
+      order: q.get('order'),
+      window: q.get('window'),
+      traffic: q.get('traffic'),
+      visitors: q.get('visitors'),
+    };
     if (resource === 'funnel_dropoff') {
       return json(await funnelDropoff(env.DB, siteId, period, fsteps, parseInt(q.get('step') ?? '0', 10), filters,
-        parseInt(q.get('limit') ?? '50', 10)));
+        parseInt(q.get('limit') ?? '50', 10), fopts));
     }
-    return json(await funnel(env.DB, siteId, period, fsteps, filters, { breakdown: q.get('breakdown') }));
+    return json(await funnel(env.DB, siteId, period, fsteps, filters, fopts));
+  }
+  if (resource === 'growth') {
+    return json(await growth(env.DB, siteId, period, {
+      range: q.get('range'), metric: q.get('metric'), mode: q.get('mode'), scale: q.get('scale'),
+    }));
+  }
+  if (resource === 'tracking_health') {
+    return json(await trackingHealth(env.DB, siteId, period));
+  }
+  if (resource === 'experiments') {
+    return json(await experiments(env.DB, siteId, period, {
+      experiment: q.get('experiment'),
+      goal: q.get('goal'),
+      window_days: q.has('window_days') ? parseInt(q.get('window_days')!, 10) : undefined,
+      split: q.get('split'),
+      traffic: q.get('traffic'),
+      where: q.get('where'),
+    }));
   }
   if (resource === 'traffic') {
     return json(await traffic(env.DB, siteId, period, {
@@ -260,7 +285,8 @@ function parseFilters(raw: string | null): Filter[] {
       .map((f) => {
         const values = Array.isArray(f.values)
           ? f.values.filter((v: unknown) => typeof v === 'string').slice(0, 20) as string[] : [];
-        return values.length ? { dim: f.dim, value: f.value, values } : { dim: f.dim, value: f.value };
+        const op: 'include' | 'exclude' = f.op === 'exclude' ? 'exclude' : 'include';
+        return values.length ? { dim: f.dim, value: f.value, values, op } : { dim: f.dim, value: f.value, op };
       });
   } catch { return []; }
 }

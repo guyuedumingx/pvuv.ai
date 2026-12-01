@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <title>Analytics — pvuv.ai</title>
+<script src="/theme.js"></script>
 <link rel="stylesheet" href="/console.css">
 <style>
   header .pub { font-size: 11.5px; color: var(--muted); border: 1px solid var(--border-2); border-radius: 10px; padding: 1px 8px; white-space: nowrap; }
@@ -19,6 +20,7 @@
 <header>
   <b id="siteName">…</b><span class="pub" data-i18n="public dashboard">public dashboard</span>
   <div class="hdr-right">
+    <select id="themeSel" aria-label="Theme"></select>
     <select id="period" aria-label="Date range">
       <option value="today" data-i18n="Today">Today</option>
       <option value="7d" data-i18n="Last 7 days">Last 7 days</option>
@@ -152,6 +154,7 @@ async function loadMeta() {
   } catch { fail(); }
 }
 
+window.PVTHEME.mountSelect(document.getElementById('themeSel'));
 document.getElementById('period').addEventListener('change', load);
 if (window.PVI18N) { window.PVI18N.applyStatic(); document.addEventListener('pvuv:lang', load); }
 if (site && key) { loadMeta(); load(); }
