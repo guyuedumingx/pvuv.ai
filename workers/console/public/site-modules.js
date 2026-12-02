@@ -149,17 +149,21 @@
       crawlerTrack += '<polygon points="' + cx.toFixed(1) + ',' + (CY - 4.5) + ' ' + (cx + 4.5).toFixed(1) + ',' + CY + ' ' + cx.toFixed(1) + ',' + (CY + 4.5) + ' ' + (cx - 4.5).toFixed(1) + ',' + CY + '" fill="#6b7280"><title>' + C.esc(tipTxt) + '</title></polygon>';
     });
 
-    var annSvg = window.PVDeep ? window.PVDeep.buildAnnotationSvg(days, xs, PT, PT + plotH) : '';
+    var ann = (window.PVDeep && window.PVDeep.buildAnnotationLayers)
+      ? window.PVDeep.buildAnnotationLayers(days, xs, PT, PT + plotH)
+      : { linesSvg: '', badgesSvg: '', groups: {} };
 
     var VH = H + 12;
     host.innerHTML = pillsHtml
       + '<div class="svg-host" id="grSvgHost">'
       + '<svg viewBox="0 0 ' + W + ' ' + VH + '" style="width:100%;display:block">'
-      + grid.join('') + linesSvg + annSvg + xLabels + crawlerTrack
-      + '<line id="grHair" y1="' + PT + '" y2="' + (PT + plotH) + '" stroke="#9ca3af" stroke-width="1" stroke-dasharray="3 3" opacity="0"/>'
+      + grid.join('') + ann.linesSvg + linesSvg + xLabels + crawlerTrack
+      + '<line id="grHair" y1="' + PT + '" y2="' + (PT + plotH) + '" stroke="#9ca3af" stroke-width="1" stroke-dasharray="3 3" opacity="0" pointer-events="none"/>'
       + '<rect id="grHit" x="' + P + '" y="' + PT + '" width="' + plotW + '" height="' + plotH + '" fill="transparent" style="cursor:crosshair"/>'
+      + ann.badgesSvg
       + '</svg>'
       + '<div class="tt" id="grTip" hidden></div>'
+      + '<div class="ann-pop" id="grAnnPop" hidden></div>'
       + '</div>'
       + '<p class="muted" style="font-size:12px;margin:10px 0 0">'
       + C.te('Click a channel above to show or hide its line. ○ a channel\'s first visitor · ◆ a crawler\'s first sighting. Visitors are counted per day: someone who returns on another day counts again.')
@@ -175,14 +179,31 @@
     var minorBtn = document.getElementById('grMinorToggle');
     if (minorBtn) minorBtn.addEventListener('click', function () { growthShowMinor = !growthShowMinor; renderGrowthChart(); });
 
-    // hover crosshair tooltip
-    var svg = host.querySelector('svg');
-    var hit = host.querySelector('#grHit');
-    var hair = host.querySelector('#grHair');
-    var tip = host.querySelector('#grTip');
-    if (svg && hit && tip && days.length > 0) {
+    // hover crosshair tooltip & annotation marker popovers
+    var svgHost = host.querySelector('#grSvgHost');
+    var svg = svgHost && svgHost.querySelector('svg');
+    var hit = svgHost && svgHost.querySelector('#grHit');
+    var hair = svgHost && svgHost.querySelector('#grHair');
+    var tip = svgHost && svgHost.querySelector('#grTip');
+    var annPop = svgHost && svgHost.querySelector('#grAnnPop');
+    if (svgHost && svg && hit && tip && days.length > 0) {
+      var hideTip = function () { hair.setAttribute('opacity', '0'); tip.hidden = true; };
+      var annCtrl = (window.PVChartTip && annPop && ann.groups && Object.keys(ann.groups).length)
+        ? window.PVChartTip.bindAnnotationMarkers(svgHost, svg, annPop, ann.groups, {
+            t: C.t,
+            esc: C.esc,
+            meta: (window.PVDeep && window.PVDeep.ANN_META) || {},
+            maxItems: 5,
+            maxWidth: 360,
+            onBeforeShow: hideTip,
+            onManage: function () { if (window.PVDeep) window.PVDeep.openAnnotationsModal(); },
+          })
+        : { hide: function () {}, hideIfUnpinned: function () {}, isPinned: function () { return false; } };
+
       var pt = svg.createSVGPoint();
       var showTip = function (evt) {
+        if (evt.type === 'pointerdown') annCtrl.hide();
+        else annCtrl.hideIfUnpinned();
         var m = svg.getScreenCTM(); if (!m) return;
         pt.x = evt.clientX; pt.y = evt.clientY;
         var vx = pt.matrixTransform(m.inverse()).x;
@@ -197,33 +218,48 @@
         var rows = ['<div class="tl">' + C.esc(day) + '</div>'];
         visible.forEach(function (s) {
           var val = s.vals[idx];
-          rows.push('<div><span style="display:inline-block;width:8px;height:8px;border-radius:2px;background:' + s.col + ';margin-right:6px"></span>'
-            + C.esc(C.sourceLabel(s.ch.key)) + ': <b>' + C.esc(isPct ? val + '%' : C.fmt(val)) + '</b></div>');
+          rows.push('<div class="tt-row"><span style="flex:0 0 auto;display:inline-block;width:8px;height:8px;border-radius:2px;background:' + s.col + '"></span>'
+            + '<span class="tt-row-lbl">' + C.esc(C.sourceLabel(s.ch.key)) + '</span>: <b>' + C.esc(isPct ? val + '%' : C.fmt(val)) + '</b></div>');
         });
         var crs = crawlersByDay.get(day);
         if (crs && crs.length) {
           rows.push('<div class="tl" style="margin-top:3px">◆ ' + C.esc(crs.map(function (c) { return C.t(C.CRAWLER_CAT[c.name] || c.name); }).join(', ')) + '</div>');
         }
-        if (window.PVDeep) {
+        if (window.PVDeep && window.PVChartTip) {
           var anns = window.PVDeep.annotationsForBucket(day);
-          if (anns.length) {
-            var am = window.PVDeep.ANN_META || {};
-            anns.forEach(function (a) {
-              var ico = (am[a.category] || { icon: '📝' }).icon;
-              rows.push('<div class="tl" style="color:#93c5fd;margin-top:2px">' + ico + ' ' + C.esc(a.title) + '</div>');
-            });
-          }
+          var sumRow = window.PVChartTip.buildAnnotationSummaryRow(anns, C.t, C.esc);
+          if (sumRow) rows.push(sumRow);
         }
         tip.innerHTML = rows.join('');
-        tip.hidden = false;
-        var rect = svg.getBoundingClientRect();
-        tip.style.left = Math.max(90, Math.min(rect.width - 90, x * (rect.width / W))) + 'px';
-        tip.style.top = '48px';
+        var hostRect = svgHost.getBoundingClientRect();
+        var svgRect = svg.getBoundingClientRect();
+        var sx = svgRect.width / W;
+        var sy = svgRect.height / VH;
+        var ox = svgRect.left - hostRect.left;
+        var oy = svgRect.top - hostRect.top;
+        var anchorY = evt.clientY - hostRect.top;
+        if (window.PVChartTip) {
+          window.PVChartTip.positionTooltip(svgHost, tip, {
+            anchorX: ox + x * sx,
+            anchorY: anchorY,
+            plotTop: oy + PT * sy,
+            plotBottom: oy + (PT + plotH) * sy,
+            safeBottom: oy + (PT + plotH) * sy,
+            maxWidth: 300,
+            gap: 16,
+            pad: 8,
+            mode: 'data',
+          });
+        } else {
+          tip.hidden = false;
+          tip.style.left = Math.max(8, Math.min(hostRect.width - tip.offsetWidth - 8, ox + x * sx + 16)) + 'px';
+          tip.style.top = '8px';
+        }
       };
-      var hideTip = function () { hair.setAttribute('opacity', '0'); tip.hidden = true; };
       hit.addEventListener('pointermove', showTip);
       hit.addEventListener('pointerdown', showTip);
       hit.addEventListener('pointerleave', hideTip);
+      svgHost.addEventListener('pointerleave', hideTip);
     }
   }
 
