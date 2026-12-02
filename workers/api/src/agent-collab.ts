@@ -230,6 +230,7 @@ export async function getSiteDiagnosisBundle(
       uv_clean: ov.uv_clean,
       sessions: ov.sessions,
       bounce_rate: ov.bounce_rate,
+      avg_duration_ms: ov.avg_duration_ms,
       visit_duration_ms: ov.visit_duration_ms,
       human_share: humanShare,
       blocked_bots: (ov.bot_count || 0) + (ov.crawler_count || 0),

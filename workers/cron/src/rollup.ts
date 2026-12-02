@@ -21,7 +21,7 @@ import type { Env } from './index';
 import {
   localYMD, localDaySpan, addDays, dayStr, safeTimezone, parseDayStr, type LocalDaySpan,
 } from '../../../shared/tz';
-import { SESSION_IDLE_MS, SESSION_MAX_SPAN_MS } from '../../../shared/ids';
+import { SESSION_IDLE_MS, SESSION_MAX_SPAN_MS, sessionEngagedDurationSql, sessionVisitDurationSql } from '../../../shared/ids';
 import { FLAG, FAKE_SEARCH_MASK, searchRefDomainSql } from '../../../shared/flags';
 import { monthSuffix, eventsTableName, eventsIndexDDL, ensureEventColumns, RESERVED_EVENTS_SQL } from '../../../shared/events';
 
@@ -498,14 +498,11 @@ export async function rollupSiteDay(
         SELECT
           ROUND(AVG(CASE WHEN s.is_bounce = 1 THEN 1.0 ELSE 0.0 END), 4),
           ROUND(AVG(CASE WHEN s.pageviews <= 1 THEN 1.0 ELSE 0.0 END), 4),
-          CAST(AVG(s.duration_ms) AS INTEGER),
-          -- Plausible/UA visit duration: last−first pageview per session, exit
-          -- page and single-page visits count as 0 (last_pageview_at =
-          -- started_at → 0). Sessions predating migration 0010 have NULL
-          -- last_pageview_at (unknown) — AVG skips them rather than counting
-          -- them as 0 and diluting the average.
-          CAST(AVG(CASE WHEN s.last_pageview_at IS NOT NULL
-                        THEN s.last_pageview_at - s.started_at END) AS INTEGER)
+          CAST(AVG(${sessionEngagedDurationSql('s')}) AS INTEGER),
+          -- Unified visit duration: combines active dwell with bounded
+          -- pageview + exit-page activity span (single-page visits no longer
+          -- collapse to 0 and visit_duration_ms >= avg_duration_ms holds).
+          CAST(AVG(${sessionVisitDurationSql('s')}) AS INTEGER)
         FROM sessions s WHERE s.site_id = ? AND s.started_at >= ? AND s.started_at < ?
       )
     WHERE site_id = ? AND day = ?

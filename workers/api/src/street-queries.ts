@@ -11,6 +11,7 @@
 
 import { localYMD, localDaySpan, localDaySpansInRange, addDays, dayStr, tzOffsetMs, safeTimezone } from '../../../shared/tz';
 import { RESERVED_EVENTS_SQL } from '../../../shared/events';
+import { sessionEngagedDurationSql } from '../../../shared/ids';
 import { canonicalSource } from '../../../shared/source';
 import {
   computeSiteLevel, inferBuildingArchetype, computeBusinessGrade, computeStreetGrade,
@@ -363,8 +364,8 @@ export async function sitesStreetSummary(
             SELECT site_id,
               COUNT(*) AS n,
               COALESCE(SUM(CASE WHEN is_bounce = 1 THEN 1 ELSE 0 END), 0) AS bounces,
-              COALESCE(SUM(CASE WHEN duration_ms IS NOT NULL THEN duration_ms ELSE 0 END), 0) AS dur_sum,
-              COUNT(duration_ms) AS dur_n
+              COALESCE(SUM(${sessionEngagedDurationSql()}), 0) AS dur_sum,
+              COUNT(*) AS dur_n
             FROM sessions
             WHERE site_id IN (${marks}) AND started_at >= ? AND started_at < ?
               AND verdict NOT IN ('bot','crawler')

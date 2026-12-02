@@ -37,6 +37,37 @@ export const SESSION_IDLE_MS = 30 * 60 * 1000;
  *  bound the rollup's candidate-session scans. */
 export const SESSION_MAX_SPAN_MS = 86_400_000;
 
+/**
+ * Clamped foreground engaged dwell time for one session row (ms, 0..24h).
+ * Shared across live queries and daily rollups so `avg_duration_ms` never drifts.
+ */
+export function sessionEngagedDurationSql(alias = ''): string {
+  const p = alias ? `${alias}.` : '';
+  return `MIN(${SESSION_MAX_SPAN_MS}, MAX(0, COALESCE(${p}duration_ms, 0)))`;
+}
+
+/**
+ * Total visit duration for one session row (ms, 0..24h), unified across live
+ * overview/timeseries queries and daily rollups:
+ * - `dur`       = foreground engaged dwell (`duration_ms`, clamped to 0..24h)
+ * - `pvSpan`    = first→last pageview span (0 for single-page or pre-0010 rows)
+ * - `tailSpan`  = exit-page / single-page activity span after `anchor = max(started_at, last_pageview_at)`
+ *                 up to `last_active_at`, included only when `<= SESSION_IDLE_MS` (30 min) so
+ *                 abandoned background tabs closed hours later never inflate short visits
+ * - result      = `MIN(SESSION_MAX_SPAN_MS, MAX(dur, pvSpan + tailSpan))`
+ *
+ * Guarantees single-page sessions reflect real stay duration (never forced to 0)
+ * and `visit_duration_ms >= avg_duration_ms` always holds without inversion.
+ */
+export function sessionVisitDurationSql(alias = ''): string {
+  const p = alias ? `${alias}.` : '';
+  const dur = sessionEngagedDurationSql(alias);
+  const anchor = `MAX(${p}started_at, COALESCE(${p}last_pageview_at, ${p}started_at))`;
+  const pvSpan = `MIN(${SESSION_MAX_SPAN_MS}, MAX(0, COALESCE(${p}last_pageview_at, ${p}started_at) - ${p}started_at))`;
+  const tailSpan = `CASE WHEN ${p}last_active_at > ${anchor} AND ${p}last_active_at - ${anchor} <= ${SESSION_IDLE_MS} THEN ${p}last_active_at - ${anchor} ELSE 0 END`;
+  return `MIN(${SESSION_MAX_SPAN_MS}, MAX(${dur}, ${pvSpan} + ${tailSpan}))`;
+}
+
 // ---------------------------------------------------------------------------
 // ID generation
 // ---------------------------------------------------------------------------

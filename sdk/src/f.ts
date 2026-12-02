@@ -303,7 +303,7 @@ function main(): void {
   on(win, 'scroll', () => { interacted = true; }, OP);
 
   let visAt = vis() ? now() : 0;
-  let dwell = 0, pageDwell = 0, pageAt = now(), maxScr = 0, scrDone = false, scrOn = false, scrWait = false;
+  let pageDwell = 0, pageAt = now(), maxScr = 0, sentScr = 0, scrDone = false, scrOn = false, scrWait = false;
   const measureScr = () => {
     if (noScr || scrDone) return;
     const h = doc.documentElement, tot = M.max(h.scrollHeight, 1);
@@ -321,10 +321,10 @@ function main(): void {
 
   function attachBeh(ev: IncomingEvent, isLeave: boolean): boolean {
     let any = false;
-    if (visAt > 0) { const d = M.max(0, now() - visAt); dwell += d; pageDwell += d; visAt = 0; }
-    if (dwell > 0) { ev.d = dwell; dwell = 0; any = true; }
-    if (!noScr && (maxScr > 0 || ev.d)) { ev.sd = maxScr; any = true; }
-    if (isLeave && !noFric && pageDwell > 0 && pageDwell < 3000 && now() - pageAt < 3500) qbD = M.max(qbD, 1);
+    const t = now();
+    if (visAt) { const d = M.max(0, t - visAt); pageDwell += d; visAt = !isLeave && vis() ? t : 0; if (d) { ev.d = d; any = true; } }
+    if (!noScr && (maxScr > sentScr || ev.d)) { ev.sd = sentScr = maxScr; any = true; }
+    if (isLeave && !noFric && pageDwell > 0 && pageDwell < 3000 && t - pageAt < 3500) { qbD = 1; pageAt = 0; }
     const p: Record<string, unknown> = ev.p || {};
     let hasP = !!ev.p;
     if (errD) { ev.er = errD; errD = 0; any = true; const ks = keys(errMsgs); if (ks.length) { p.err = ks.map((m) => ({ m, n: errMsgs[m] })); errMsgs = {}; hasP = true; } }
@@ -361,8 +361,8 @@ function main(): void {
     const body = js(q.length === 1 ? q[0] : q); q = [];
     try { if (!(beacon && nav.sendBeacon?.(api + '/in', body))) post('/in', body).catch(() => {}); } catch {}
   }
-  function enqueue(ev: IncomingEvent, bypass?: boolean): void {
-    if (bypass ? sessSent >= 220 : (pvSent >= 40 || sessSent >= 200)) return;
+  function enqueue(ev: IncomingEvent): void {
+    if (pvSent >= 40 || sessSent >= 200) return;
     pvSent++; sessSent++; q.push(ev);
     if (q.length >= 10) flush(false);
     else if (!fTm) {
@@ -375,7 +375,7 @@ function main(): void {
 
   const PULSES = [15e3, 3e4, 6e4, 12e4];
   let pStep = 0, pTm: ReturnType<typeof setTimeout> | null = null;
-  function sendPulse(): void { if (tracking) { const ev = baseEv('page_pulse'); if (attachBeh(ev, false)) enqueue(ev); } }
+  function sendPulse(): void { if (tracking && pvSent < 40 && sessSent < 200) { const ev = baseEv('page_pulse'); if (attachBeh(ev, false)) enqueue(ev); } }
   function schedPulse(): void {
     if (pTm) clearTimeout(pTm);
     pTm = setTimeout(() => { pTm = null; try { if (vis()) { sendPulse(); pStep = M.min(pStep + 1, 3); } schedPulse(); } catch {} }, PULSES[pStep]);
@@ -402,7 +402,7 @@ function main(): void {
     curUrl = loc.href; curSid = session();
     tracking = !excludes.some((re) => re.test(loc.pathname));
     if (!tracking) return;
-    pvSent = dwell = pageDwell = maxScr = ckTotal = rageD = ragePv = deadD = deadChk = qbD = errD = errPv = pStep = 0;
+    pvSent = pageDwell = maxScr = sentScr = ckTotal = rageD = ragePv = deadD = deadChk = qbD = errD = errPv = pStep = 0;
     pmN = pmVm = pmV2 = pmTs = pmTn = pmPs = pmLt = pmCn = pmAs = pmAn = 0;
     pmPa = null; scrDone = scrWait = false; pageAt = now(); ckMap = {}; errMsgs = {}; errSeen = {}; fm = {}; ring.length = 0;
     delete x.x14; delete x.x15;

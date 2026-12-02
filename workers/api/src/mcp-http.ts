@@ -125,7 +125,7 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
       type: 'object',
       properties: {
         ...SITE_PROP, ...PERIOD_PROP,
-        metric: { type: 'string', description: 'pv | uv | sessions | bounce_rate | visit_duration_ms | human_share' },
+        metric: { type: 'string', description: 'pv | uv | sessions | bounce_rate | visit_duration_ms | avg_duration_ms | human_share' },
         interval: { type: 'string', enum: ['minute', 'hour', 'day', 'week', 'month'] },
         compare: { type: 'boolean' },
       },
@@ -535,7 +535,7 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
         ...SITE_PROP, ...PERIOD_PROP,
         segment_a: { type: 'string', description: 'Segment A ID, preset ID, "all", or JSON filter array' },
         segment_b: { type: 'string', description: 'Segment B ID, preset ID, "all", or JSON filter array' },
-        metric: { type: 'string', description: 'pv | uv | sessions | bounce_rate | avg_duration_ms' },
+        metric: { type: 'string', description: 'pv | uv | sessions | bounce_rate | visit_duration_ms | avg_duration_ms' },
         interval: { type: 'string', enum: ['hour', 'day', 'week'] },
       },
       required: ['site_id', 'segment_a', 'segment_b'],

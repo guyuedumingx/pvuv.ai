@@ -127,7 +127,7 @@ function sessionUpsert(db: D1Database, row: EventRow, engagedMs: number): D1Prep
   const isPageview = row.event === 'pageview' ? 1 : 0;
   // a custom (goal) event is an engagement signal; identify/lifecycle events are not
   const isCustom = isConversion(row.event) ? 1 : 0;
-  const duration = row.duration_ms ?? 0;
+  const duration = Math.min(Math.max(0, Math.round(row.duration_ms ?? 0)), SESSION_MAX_SPAN_MS);
   // periodic behavior carriers accumulate dwell/flags but are NOT counted as
   // activity: events_count keeps meaning "things the visitor did"
   const counted = row.event === 'page_pulse' ? 0 : 1;
@@ -143,8 +143,8 @@ function sessionUpsert(db: D1Database, row: EventRow, engagedMs: number): D1Prep
     ON CONFLICT(site_id, session_id) DO UPDATE SET
       user_id         = COALESCE(excluded.user_id, sessions.user_id),
       exit_page       = CASE WHEN ?6 = 1 THEN excluded.exit_page ELSE sessions.exit_page END,
-      -- Plausible/UA visit duration = last_pageview_at − started_at; only
-      -- pageview events (?6 = 1) advance the last-pageview clock
+      -- Track the latest pageview timestamp for multi-page visit span calculation;
+      -- only pageview events (?6 = 1) advance the last-pageview clock
       last_pageview_at = CASE WHEN ?6 = 1 THEN MAX(COALESCE(sessions.last_pageview_at, 0), ?19) ELSE sessions.last_pageview_at END,
       pageviews       = sessions.pageviews + ?6,
       events_count    = sessions.events_count + ?25,
@@ -174,6 +174,7 @@ function sessionUpsert(db: D1Database, row: EventRow, engagedMs: number): D1Prep
       -- 'crawler' label (set independent of score) to 'clean'
       verdict         = CASE WHEN excluded.bot_score > sessions.bot_score
                              THEN excluded.verdict ELSE sessions.verdict END,
+      started_at      = MIN(sessions.started_at, excluded.started_at),
       last_active_at  = MAX(sessions.last_active_at, excluded.last_active_at)
   `).bind(
     row.session_id,                                   // 1

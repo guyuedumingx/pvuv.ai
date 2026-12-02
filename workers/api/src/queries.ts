@@ -19,6 +19,7 @@ import {
   addDays, weekdayMon0, dayStr, tzOffsetMs, safeTimezone, type LocalDaySpan,
 } from '../../../shared/tz';
 import { monthSuffix, ensureEventColumns, RESERVED_EVENTS_SQL } from '../../../shared/events';
+import { sessionEngagedDurationSql, sessionVisitDurationSql } from '../../../shared/ids';
 import { CONFIG } from '../../../shared/config.gen';
 import { canonicalSource } from '../../../shared/source';
 import { AI_DOMAINS, isAiDomain } from '../../../shared/channel';
@@ -502,12 +503,11 @@ async function sessionAgg(db: D1Database, siteId: string, startTs: number, endTs
       COUNT(*) AS sessions,
       ROUND(AVG(CASE WHEN is_bounce = 1 THEN 1.0 ELSE 0.0 END), 4) AS bounce_rate,
       ROUND(AVG(CASE WHEN pageviews <= 1 THEN 1.0 ELSE 0.0 END), 4) AS bounce_rate_single,
-      CAST(AVG(duration_ms) AS INTEGER) AS avg_duration_ms,
-      -- NULL last_pageview_at = session predating migration 0010 (unknown), which
-      -- AVG skips; genuine single-page visits have last_pageview_at = started_at
-      -- (→ 0) and are correctly included. Never treat unknown as 0 — that would
-      -- dilute the average toward zero while old data dominates the window.
-      CAST(AVG(CASE WHEN last_pageview_at IS NOT NULL THEN last_pageview_at - started_at END) AS INTEGER) AS visit_duration_ms
+      CAST(AVG(${sessionEngagedDurationSql()}) AS INTEGER) AS avg_duration_ms,
+      -- Unified visit duration (shared with rollup_site_daily): reflects
+      -- single-page & exit-page dwell while bounding abandoned background tabs
+      -- and guaranteeing visit_duration_ms >= avg_duration_ms.
+      CAST(AVG(${sessionVisitDurationSql()}) AS INTEGER) AS visit_duration_ms
     FROM sessions WHERE site_id = ? AND started_at >= ? AND started_at < ?${sf.sql ? ` AND ${sf.sql}` : ''}
   `).bind(siteId, startTs, endTs, ...sf.binds).first<{ bounce_rate: number | null; bounce_rate_single: number | null; avg_duration_ms: number | null; visit_duration_ms: number | null; sessions: number }>();
   return row ?? { bounce_rate: null, bounce_rate_single: null, avg_duration_ms: null, visit_duration_ms: null, sessions: 0 };
@@ -785,6 +785,7 @@ export async function overview(db: D1Database, siteId: string, period: Period, f
       sessions: pctDelta(base.sessions, prev.sessions),
       pv: pctDelta(base.pv, prev.pv),
       bounce_rate: pctDelta(base.bounce_rate, prev.bounce_rate),
+      avg_duration_ms: pctDelta(base.avg_duration_ms, prev.avg_duration_ms),
       visit_duration_ms: pctDelta(base.visit_duration_ms, prev.visit_duration_ms),
       human_share: pctDelta(humanShare, prevHumanShare),
       revenue: pctDelta(base.revenue, prev.revenue),
@@ -904,11 +905,9 @@ async function sessionRaw(db: D1Database, siteId: string, startTs: number, endTs
     SELECT COUNT(*) AS sessions,
            COALESCE(SUM(is_bounce), 0) AS bounces,
            COALESCE(SUM(CASE WHEN pageviews <= 1 THEN 1 ELSE 0 END), 0) AS bounces_single,
-           COALESCE(SUM(duration_ms), 0) AS duration_sum,
-           -- visit duration sums/counts only sessions with a known last pageview
-           -- (post-migration); NULL = unknown, excluded from BOTH sum and denom
-           COALESCE(SUM(CASE WHEN last_pageview_at IS NOT NULL THEN last_pageview_at - started_at ELSE 0 END), 0) AS visit_duration_sum,
-           COALESCE(SUM(CASE WHEN last_pageview_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS visit_duration_n
+           COALESCE(SUM(${sessionEngagedDurationSql()}), 0) AS duration_sum,
+           COALESCE(SUM(${sessionVisitDurationSql()}), 0) AS visit_duration_sum,
+           COUNT(*) AS visit_duration_n
     FROM sessions WHERE site_id = ? AND started_at >= ? AND started_at < ?${sf.sql ? ` AND ${sf.sql}` : ''}
   `).bind(siteId, startTs, endTs, ...sf.binds).first<{ sessions: number; bounces: number; bounces_single: number; duration_sum: number; visit_duration_sum: number; visit_duration_n: number }>();
   return r ?? { sessions: 0, bounces: 0, bounces_single: 0, duration_sum: 0, visit_duration_sum: 0, visit_duration_n: 0 };
@@ -976,9 +975,9 @@ async function subDaySeries(db: D1Database, siteId: string, period: Period, inte
       SELECT CAST((started_at - ?) / ? AS INTEGER) AS b,
         COUNT(*) AS sc, COALESCE(SUM(is_bounce), 0) AS bc,
         COALESCE(SUM(CASE WHEN pageviews <= 1 THEN 1 ELSE 0 END), 0) AS bsc,
-        COALESCE(SUM(duration_ms), 0) AS ds,
-        COALESCE(SUM(CASE WHEN last_pageview_at IS NOT NULL THEN last_pageview_at - started_at ELSE 0 END), 0) AS vds,
-        COALESCE(SUM(CASE WHEN last_pageview_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS vdn
+        COALESCE(SUM(${sessionEngagedDurationSql()}), 0) AS ds,
+        COALESCE(SUM(${sessionVisitDurationSql()}), 0) AS vds,
+        COUNT(*) AS vdn
       FROM sessions WHERE site_id = ? AND started_at >= ? AND started_at < ?${sf.sql ? ` AND ${sf.sql}` : ''} GROUP BY b
     `).bind(period.startTs, step, siteId, period.startTs, period.endTs, ...sf.binds).all<{ b: number; sc: number; bc: number; bsc: number; ds: number; vds: number; vdn: number }>();
     for (const r of rows.results) {
@@ -1129,9 +1128,9 @@ async function dailyAccs(db: D1Database, siteId: string, period: Period): Promis
               COUNT(*) AS sessions,
               COALESCE(SUM(is_bounce = 1), 0) AS bounces,
               COALESCE(SUM(pageviews <= 1), 0) AS bounces_single,
-              COALESCE(SUM(duration_ms), 0) AS duration_sum,
-              COALESCE(SUM(CASE WHEN last_pageview_at IS NOT NULL THEN last_pageview_at - started_at ELSE 0 END), 0) AS visit_duration_sum,
-              COUNT(last_pageview_at) AS visit_duration_n
+              COALESCE(SUM(${sessionEngagedDurationSql()}), 0) AS duration_sum,
+              COALESCE(SUM(${sessionVisitDurationSql()}), 0) AS visit_duration_sum,
+              COUNT(*) AS visit_duration_n
             FROM sessions
             WHERE site_id = ? AND started_at >= ? AND started_at < ?
             GROUP BY local_day

@@ -1798,6 +1798,7 @@ function renderCards(o) {
   if (o.uv_suspect > 0) extraParts.push(`+${fmt(o.uv_suspect)} ${t('suspect')}`);
   if ((o.uv_bot || 0) + (o.uv_crawler || 0) > 0) extraParts.push(`+${fmt((o.uv_bot || 0) + (o.uv_crawler || 0))} ${t('bots')}`);
   const visitorSub = extraParts.length ? `<span class="kpi-sub">${esc(extraParts.join(' · '))}</span>` : '';
+  const durSub = o.avg_duration_ms != null ? `<span class="kpi-sub">· ${esc(t('Engaged'))} ${dur(o.avg_duration_ms)}</span>` : '';
   const dl = o.deltas || {};
 
   const kpis = [
@@ -1809,8 +1810,8 @@ function renderCards(o) {
       help: 'Every recorded pageview in this period' },
     { metric: 'bounce_rate', label: 'Bounce rate', val: pct(o.bounce_rate), extra: '', delta: dl.bounce_rate, invert: true,
       help: `GA4 engaged bounce: ${pct(o.bounce_rate)} · 1-page bounce: ${pct(o.bounce_rate_single)}` },
-    { metric: 'visit_duration_ms', label: 'Visit duration', val: dur(o.visit_duration_ms), extra: '', delta: dl.visit_duration_ms, invert: false,
-      help: `Visit duration: ${dur(o.visit_duration_ms)} · Visible engaged time: ${dur(o.avg_duration_ms)}` },
+    { metric: 'visit_duration_ms', label: 'Visit duration', val: dur(o.visit_duration_ms), extra: durSub, delta: dl.visit_duration_ms, invert: false,
+      help: `Visit duration (incl. single-page & exit dwell): ${dur(o.visit_duration_ms)} · Foreground engaged time: ${dur(o.avg_duration_ms)}` },
     { metric: 'human_share', label: 'Human share', val: o.pv ? cleanShare.toFixed(1) + '%' : '–', extra: '', delta: dl.human_share, invert: false,
       help: 'Share of pageviews not judged bot or crawler' },
   ];

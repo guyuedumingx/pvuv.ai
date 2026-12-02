@@ -906,3 +906,110 @@ test('Dual-tag coexistence Scenario 4: solo mode (no pvuv.ai script) keeps _pv_ 
   assert.ok(hPref.storage.get('_custom_id'), 'respects explicit data-prefix');
   assert.equal(hPref.storage.get('_pv_id'), undefined, 'does not write _pv_id when data-prefix is set');
 });
+
+test('Dwell timer: continuous multi-pulse foreground accumulation + final page_leave (no 15s cutoff)', () => {
+  const h = createHarness({ 'data-site': 'site_pulse', 'data-api': 'https://in.example.com' });
+
+  // Stay continuously visible across all 4 pulse backoff steps (15s, 30s, 60s, 120s) + 25s tail = 250s total
+  h.advance(15_000); // pulse 1: 15s
+  h.advance(30_000); // pulse 2: 30s (45s total)
+  h.advance(60_000); // pulse 3: 60s (105s total)
+  h.advance(120_000); // pulse 4: 120s (225s total)
+  h.advance(25_000); // 250s total
+  h.doc.visibilityState = 'hidden';
+  h.dispatchDoc('visibilitychange');
+
+  const pulses = h.allSentEvents().filter((e) => e.e === 'page_pulse');
+  const leaves = h.allSentEvents().filter((e) => e.e === 'page_leave');
+
+  assert.equal(pulses.length, 4, 'expected 4 periodic page_pulse events');
+  assert.deepEqual(pulses.map((p) => p.d), [15_000, 30_000, 60_000, 120_000], 'each pulse reports exact incremental foreground dwell');
+  assert.equal(leaves.length, 1, 'expected 1 final page_leave');
+  assert.equal(leaves[0].d, 25_000, 'final page_leave reports remaining 25s dwell');
+
+  const totalDwell = [...pulses, ...leaves].reduce((sum, e) => sum + (e.d || 0), 0);
+  assert.equal(totalDwell, 250_000, 'total accumulated dwell matches exact 250s visible duration');
+});
+
+test('Dwell timer: click-triggered pulse keeps clock running, background pause excludes hidden time, and visibilitychange+pagehide never duplicates', () => {
+  // 1. Click-triggered pulse (25 clicks at t=8s) must keep timer running for scheduled pulse (15s) & leave (22s)
+  const h1 = createHarness({ 'data-site': 'site_clk_pulse', 'data-api': 'https://in.example.com' });
+  const btn = h1.makeEl({ tagName: 'BUTTON', id: 'play', text: 'Play' });
+  h1.advance(8_000);
+  for (let i = 0; i < 25; i++) {
+    h1.dispatchDoc('click', { target: btn, clientX: 20 + i, clientY: 20 });
+  }
+  h1.advance(7_000); // t=15s -> scheduled pulse
+  h1.advance(7_000); // t=22s -> leave
+  h1.doc.visibilityState = 'hidden';
+  h1.dispatchDoc('visibilitychange');
+  h1.advance(5);
+  h1.dispatchWin('pagehide'); // consecutive pagehide right after visibilitychange
+
+  const evs1 = h1.allSentEvents().filter((e) => e.e === 'page_pulse' || e.e === 'page_leave');
+  const pulses1 = evs1.filter((e) => e.e === 'page_pulse');
+  const leaves1 = evs1.filter((e) => e.e === 'page_leave');
+  assert.deepEqual(pulses1.map((e) => e.d), [8_000, 7_000], 'click pulse (8s) + scheduled pulse (7s) both report accurate increments');
+  assert.equal(leaves1.length, 1, 'consecutive visibilitychange + pagehide emits only 1 page_leave (no duplicate 0ms leave)');
+  assert.equal(leaves1[0].d, 7_000);
+  assert.equal(evs1.reduce((s, e) => s + (e.d || 0), 0), 22_000);
+
+  // 2. Background hide (5 min) excluded; returning resumes timer; closing background tab 10h later emits NO zombie page_leave
+  const h2 = createHarness({ 'data-site': 'site_bg', 'data-api': 'https://in.example.com' });
+  h2.advance(20_000); // 15s pulse + 5s remaining
+  h2.doc.visibilityState = 'hidden';
+  h2.dispatchDoc('visibilitychange'); // emits page_leave (5s)
+
+  h2.advance(5 * 60_000); // 5 minutes in background — zero dwell, zero pulses!
+  h2.doc.visibilityState = 'visible';
+  h2.dispatchDoc('visibilitychange'); // resumes clock
+
+  h2.advance(40_000); // 40s visible (may include a pulse + leave)
+  h2.doc.visibilityState = 'hidden';
+  h2.dispatchDoc('visibilitychange');
+
+  // 10 hours later user closes the background tab -> pagehide fires
+  h2.advance(10 * 3600_000);
+  h2.dispatchWin('pagehide');
+
+  const evs2 = h2.allSentEvents().filter((e) => e.e === 'page_pulse' || e.e === 'page_leave');
+  const total2 = evs2.reduce((s, e) => s + (e.d || 0), 0);
+  assert.equal(total2, 60_000, 'total visible dwell is exactly 20s + 40s = 60s (5m + 10h hidden excluded)');
+  assert.ok(evs2.every((e) => (e.d || 0) > 0), 'no zero-duration zombie pulse or page_leave events');
+
+  // 3. Quick-back (<3s) with consecutive visibilitychange + pagehide emits qb=1 ONCE (no duplicate)
+  const h3 = createHarness({ 'data-site': 'site_qb_dedup', 'data-api': 'https://in.example.com' });
+  h3.advance(1200);
+  h3.doc.visibilityState = 'hidden';
+  h3.dispatchDoc('visibilitychange');
+  h3.advance(5);
+  h3.dispatchWin('pagehide');
+  const leaves3 = h3.allSentEvents().filter((e) => e.e === 'page_leave');
+  assert.equal(leaves3.length, 1, 'quick-back does not emit duplicate page_leave on pagehide');
+  assert.equal(leaves3[0].d, 1200);
+  assert.equal(leaves3[0].qb, 1);
+
+  // 4. bfcache pagehide -> pageshow pauses while hidden and resumes accurately
+  const h4 = createHarness({ 'data-site': 'site_bfcache', 'data-api': 'https://in.example.com' });
+  h4.advance(4_000);
+  h4.dispatchWin('pagehide');
+  h4.advance(10_000); // frozen in bfcache (t=4s..14s excluded)
+  h4.dispatchWin('pageshow');
+  h4.advance(6_000); // t=14s..20s (includes 1s pulse at t=15s + 5s leave at t=20s)
+  h4.doc.visibilityState = 'hidden';
+  h4.dispatchDoc('visibilitychange');
+  const evs4 = h4.allSentEvents().filter((e) => e.e === 'page_pulse' || e.e === 'page_leave');
+  assert.equal(evs4.reduce((s, e) => s + (e.d || 0), 0), 10_000, 'bfcache hidden interval excluded; visible 4s + 6s = 10s');
+  assert.ok(evs4.every((e) => (e.d || 0) > 0), 'no zero-duration events across bfcache restore');
+
+  // 5. High-event page hitting pvSent >= 40 cap preserves dwell for final page_leave
+  const h5 = createHarness({ 'data-site': 'site_cap_dwell', 'data-api': 'https://in.example.com' });
+  h5.advance(5_000);
+  for (let i = 0; i < 45; i++) h5.sandbox.pvuv('event', 'game_step', { i });
+  h5.advance(25_000); // crosses 15s pulse boundary while pvSent >= 40
+  h5.doc.visibilityState = 'hidden';
+  h5.dispatchDoc('visibilitychange');
+  const leaves5 = h5.allSentEvents().filter((e) => e.e === 'page_leave');
+  assert.equal(leaves5.length, 1);
+  assert.equal(leaves5[0].d, 30_000, 'dwell is NOT silently discarded when pulse hits per-pv event cap');
+});
