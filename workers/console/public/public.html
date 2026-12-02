@@ -34,14 +34,6 @@
   .delta-badge.up { background: var(--good-bg); color: var(--good-text); }
   .delta-badge.down { background: var(--bad-bg); color: var(--bad-text); }
   .delta-badge.flat { background: var(--surface-2); color: var(--muted); }
-  .svg-host { position: relative; }
-  .tt {
-    position: absolute; z-index: 10; pointer-events: none; white-space: nowrap;
-    background: var(--surface); border: 1px solid var(--border-2); border-radius: 8px;
-    padding: 7px 10px; font-size: 12px; line-height: 1.45; box-shadow: var(--shadow-pop);
-    transform: translate(-50%, -100%); color: var(--text);
-  }
-  .tt[hidden] { display: none; }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-3); margin-top: 8px; }
   .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 5px; }
   footer { text-align: center; color: var(--muted); font-size: 12.5px; padding: 26px 0 34px; }
@@ -51,6 +43,7 @@
 </head>
 <body>
 <script src="/i18n.js"></script>
+<script src="/chart-tooltip.js"></script>
 <header>
   <span class="brand-title" id="siteName">…</span>
   <span class="pub-pill" data-i18n="Build in Public">Build in Public</span>
@@ -206,14 +199,33 @@ function renderChart(points) {
   </svg><div class="tt" id="pubTip" hidden></div>`;
 
   const tip = document.getElementById('pubTip');
+  const svg = el.querySelector('svg');
   el.querySelectorAll('.pt').forEach((c) => {
-    c.addEventListener('pointerenter', (evt) => {
-      const p = drawn[Number(c.dataset.i)];
-      const rect = el.getBoundingClientRect();
-      tip.innerHTML = `<div class="muted">${esc(p.label)}</div><div><b>${fmt(p.value)}</b></div>`;
-      tip.hidden = false;
-      tip.style.left = Math.max(60, Math.min(rect.width - 60, evt.clientX - rect.left)) + 'px';
-      tip.style.top = Math.max(36, evt.clientY - rect.top - 10) + 'px';
+    c.addEventListener('pointerenter', () => {
+      const i = Number(c.dataset.i);
+      const p = drawn[i];
+      const hostRect = el.getBoundingClientRect();
+      const svgRect = svg.getBoundingClientRect();
+      const ox = svgRect.left - hostRect.left;
+      const oy = svgRect.top - hostRect.top;
+      tip.innerHTML = `<div class="tl">${esc(p.label)}</div><div class="tv">${fmt(p.value)}</div>`;
+      if (window.PVChartTip) {
+        window.PVChartTip.positionTooltip(el, tip, {
+          anchorX: ox + xs(i) * (svgRect.width / W),
+          anchorY: oy + ys(p.value) * (svgRect.height / H),
+          plotTop: oy + PT * (svgRect.height / H),
+          plotBottom: oy + (H - PB) * (svgRect.height / H),
+          safeBottom: oy + (H - PB) * (svgRect.height / H),
+          maxWidth: 280,
+          gap: 14,
+          pad: 8,
+          mode: 'data',
+        });
+      } else {
+        tip.hidden = false;
+        tip.style.left = Math.max(8, Math.min(hostRect.width - tip.offsetWidth - 8, ox + xs(i) * (svgRect.width / W) + 14)) + 'px';
+        tip.style.top = Math.max(8, oy + ys(p.value) * (svgRect.height / H) - tip.offsetHeight - 10) + 'px';
+      }
     });
     c.addEventListener('pointerleave', () => { tip.hidden = true; });
   });

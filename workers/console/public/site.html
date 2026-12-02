@@ -104,19 +104,7 @@
   /* KPI subtext inline */
   .kpi-sub { font-size: 11.5px; color: var(--muted); font-weight: 400; margin-left: 4px; }
 
-  /* chart hover tooltip */
-  #chart, .svg-host { position: relative; }
-  .tt {
-    position: absolute; z-index: 10; pointer-events: none; white-space: nowrap;
-    background: var(--surface); border: 1px solid var(--border-2); border-radius: 8px;
-    padding: 8px 10px; font-size: 12px; line-height: 1.45; box-shadow: var(--shadow-pop);
-    transform: translate(-50%, -100%); color: var(--text);
-  }
-  .tt[hidden] { display: none; }
-  .tt .tl { color: var(--muted); margin-bottom: 2px; }
-  .tt .tv { font-weight: 600; color: var(--text); }
-  .tt .ti { color: var(--bad-text); }
-  .tt .tp { color: var(--muted); font-style: italic; }
+  /* chart hover tooltip styles live in /console.css */
 
   .flags { color: var(--muted); font-size: 12px; }
   .legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12.5px; color: var(--text-3); margin-top: 8px; }
@@ -844,6 +832,7 @@
   </div>
 </div>
 
+<script src="/chart-tooltip.js"></script>
 <script src="/site-modules.js"></script>
 <script src="/site-deep.js"></script>
 <script src="/site-briefing.js"></script>
@@ -1625,8 +1614,10 @@ function lineChart(points, metric, prevSeries) {
   const lstep = Math.max(1, Math.ceil(points.length / 8));
   const labels = points.filter((_, i) => i % lstep === 0);
 
-  // Timeline annotations flag pins
-  const annSvg = window.PVDeep ? window.PVDeep.buildAnnotationSvg(points, xs, PT, H - P) : '';
+  // Timeline annotations flag pins (guide lines under hit rect, interactive badges on top)
+  const ann = (window.PVDeep && window.PVDeep.buildAnnotationLayers)
+    ? window.PVDeep.buildAnnotationLayers(points, xs, PT, H - P)
+    : { linesSvg: '', badgesSvg: '', groups: {} };
 
   // Red Invalid heatmap strip right under X-axis
   const hasInvalid = drawn.some((p) => (p.invalid ?? 0) > 0);
@@ -1655,34 +1646,50 @@ function lineChart(points, metric, prevSeries) {
   el.innerHTML = `${legendHtml}<svg viewBox="0 0 ${W} ${VH}" style="width:100%;display:block">
     ${grid.join('')}
     ${prevLine}
+    ${ann.linesSvg}
     ${solid ? `<polyline points="${solid}" fill="none" stroke="${lineCol}" stroke-width="2"/>` : ''}
     ${dashed ? `<polyline points="${dashed}" fill="none" stroke="${lineCol}" stroke-width="2" stroke-dasharray="4 3" opacity="0.75"/>` : ''}
     ${points.map(dot).join('')}
-    ${annSvg}
     ${strip}
     ${hasInvalid ? `<text x="${P - 10}" y="${SY + SH - 1}" text-anchor="end">${esc(t('Invalid'))}</text>` : ''}
     ${labels.map((p) => `<text x="${xs(points.indexOf(p))}" y="${VH - 6}" text-anchor="middle" ${p.status === 'future' ? 'opacity="0.4"' : ''}>${esc(p.label)}</text>`).join('')}
-    <g id="chairG" opacity="0">
+    <g id="chairG" opacity="0" pointer-events="none">
       <line id="chairL" y1="${PT}" y2="${H - P}" stroke="#9ca3af" stroke-width="1" stroke-dasharray="3 3"/>
       <circle id="chairD" r="4.2" fill="${lineCol}" stroke="${surfCol}" stroke-width="2"/>
     </g>
     <rect id="chairHit" x="${P}" y="0" width="${W - P - 16}" height="${VH}" fill="transparent" style="cursor:crosshair"/>
+    ${ann.badgesSvg}
   </svg>
-  <div class="tt" id="chartTip" hidden></div>`;
+  <div class="tt" id="chartTip" hidden></div>
+  <div class="ann-pop" id="chartAnnPop" hidden></div>`;
 
-  attachChartHover(el, points, metric, { W, VH, P, xs, ys }, prevPts);
+  attachChartHover(el, points, metric, { W, VH, H, P, PT, SY, hasInvalid, xs, ys }, prevPts, ann.groups);
 }
 
-function attachChartHover(el, points, metric, geo, prevPts) {
+function attachChartHover(el, points, metric, geo, prevPts, annGroups) {
   const svg = el.querySelector('svg');
   const hit = el.querySelector('#chairHit');
   const g = el.querySelector('#chairG');
   const line = el.querySelector('#chairL');
   const dotEl = el.querySelector('#chairD');
   const tip = el.querySelector('#chartTip');
+  const annPop = el.querySelector('#chartAnnPop');
   if (!svg || !hit || !tip) return;
   const readable = points.map((p, i) => i).filter((i) => points[i].status !== 'future');
   if (!readable.length) return;
+  const hideTipOnly = () => { g.setAttribute('opacity', '0'); tip.hidden = true; };
+
+  const annCtrl = (window.PVChartTip && annPop && annGroups && Object.keys(annGroups).length)
+    ? window.PVChartTip.bindAnnotationMarkers(el, svg, annPop, annGroups, {
+        t, esc,
+        meta: (window.PVDeep && window.PVDeep.ANN_META) || {},
+        maxItems: 5,
+        maxWidth: 360,
+        onBeforeShow: hideTipOnly,
+        onManage: () => window.PVDeep && window.PVDeep.openAnnotationsModal(),
+      })
+    : { hide: () => {}, hideIfUnpinned: () => {}, isPinned: () => false };
+
   const pt = svg.createSVGPoint();
   const toViewX = (evt) => {
     const m = svg.getScreenCTM();
@@ -1691,6 +1698,8 @@ function attachChartHover(el, points, metric, geo, prevPts) {
     return pt.matrixTransform(m.inverse()).x;
   };
   const show = (evt) => {
+    if (evt.type === 'pointerdown') annCtrl.hide();
+    else annCtrl.hideIfUnpinned();
     const vx = toViewX(evt);
     if (vx == null) return;
     let idx = readable[0], best = Infinity;
@@ -1710,35 +1719,47 @@ function attachChartHover(el, points, metric, geo, prevPts) {
       if (pp && pp.value != null) {
         const dPct = pp.value > 0 && p.value != null ? ((p.value - pp.value) / pp.value * 100) : null;
         const dStr = dPct != null ? ` (${dPct >= 0 ? '+' : ''}${dPct.toFixed(1)}%)` : '';
-        rows.push(`<div class="tl" style="color:#c4b5fd">${esc(t('Previous'))} (${esc(pp.label)}): ${esc(fmtMetric(metric, pp.value))}${esc(dStr)}</div>`);
+        rows.push(`<div class="tl tprev">${esc(t('Previous'))} (${esc(pp.label)}): ${esc(fmtMetric(metric, pp.value))}${esc(dStr)}</div>`);
       }
     }
     if (p.pv) {
       const share = (p.invalid || 0) / p.pv;
       rows.push(`<div class="${share > 0 ? 'ti' : 'tl'}">${esc(t('Invalid'))}: ${pctf(share)} <span class="tl">(${fmt(p.invalid || 0)}/${fmt(p.pv)})</span></div>`);
     }
-    if (window.PVDeep && p.day) {
+    if (window.PVDeep && window.PVChartTip && p.day) {
       const anns = window.PVDeep.annotationsForBucket(p.day, p.day_end);
-      if (anns.length) {
-        const am = window.PVDeep.ANN_META || {};
-        anns.forEach((a) => {
-          const ico = (am[a.category] || { icon: '📝' }).icon;
-          rows.push(`<div class="tl" style="color:#93c5fd;margin-top:2px">${ico} ${esc(a.title)}</div>`);
-        });
-      }
+      const sumRow = window.PVChartTip.buildAnnotationSummaryRow(anns, t, esc);
+      if (sumRow) rows.push(sumRow);
     }
     tip.innerHTML = rows.join('');
-    tip.hidden = false;
-    const rect = svg.getBoundingClientRect();
-    const sx = rect.width / geo.W;
-    tip.style.left = Math.max(85, Math.min(rect.width - 85, x * sx)) + 'px';
-    tip.style.top = Math.max(tip.offsetHeight + 4, y * (rect.height / geo.VH) - 10) + 'px';
+    const hostRect = el.getBoundingClientRect();
+    const svgRect = svg.getBoundingClientRect();
+    const sx = svgRect.width / geo.W;
+    const sy = svgRect.height / geo.VH;
+    const ox = svgRect.left - hostRect.left;
+    const oy = svgRect.top - hostRect.top;
+    if (window.PVChartTip) {
+      window.PVChartTip.positionTooltip(el, tip, {
+        anchorX: ox + x * sx,
+        anchorY: oy + y * sy,
+        plotTop: oy + geo.PT * sy,
+        plotBottom: oy + (geo.H - geo.P) * sy,
+        safeBottom: geo.hasInvalid ? (oy + geo.SY * sy - 6) : (oy + geo.VH * sy - 8),
+        maxWidth: 300,
+        gap: 16,
+        pad: 8,
+        mode: 'data',
+      });
+    } else {
+      tip.hidden = false;
+      tip.style.left = Math.max(8, Math.min(hostRect.width - tip.offsetWidth - 8, ox + x * sx + 16)) + 'px';
+      tip.style.top = Math.max(8, oy + y * sy - tip.offsetHeight - 10) + 'px';
+    }
   };
-  const hide = () => { g.setAttribute('opacity', '0'); tip.hidden = true; };
   hit.addEventListener('pointermove', show);
   hit.addEventListener('pointerdown', show);
-  hit.addEventListener('pointerleave', hide);
-  el.addEventListener('pointerleave', hide);
+  hit.addEventListener('pointerleave', hideTipOnly);
+  el.addEventListener('pointerleave', hideTipOnly);
 }
 
 function populateControls() {

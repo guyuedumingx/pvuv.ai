@@ -208,9 +208,20 @@
     var showTip = function (evt, html) {
       var rect = skHost.getBoundingClientRect();
       tip.innerHTML = html;
-      tip.hidden = false;
-      tip.style.left = Math.max(85, Math.min(rect.width - 85, evt.clientX - rect.left)) + 'px';
-      tip.style.top = Math.max(40, evt.clientY - rect.top - 10) + 'px';
+      if (window.PVChartTip) {
+        window.PVChartTip.positionTooltip(skHost, tip, {
+          anchorX: evt.clientX - rect.left,
+          anchorY: evt.clientY - rect.top,
+          maxWidth: 300,
+          gap: 14,
+          pad: 8,
+          mode: 'data',
+        });
+      } else {
+        tip.hidden = false;
+        tip.style.left = Math.max(8, Math.min(rect.width - tip.offsetWidth - 8, evt.clientX - rect.left + 14)) + 'px';
+        tip.style.top = Math.max(8, evt.clientY - rect.top - tip.offsetHeight - 10) + 'px';
+      }
     };
     var resetHi = function () {
       allLinks.forEach(function (el) { el.setAttribute('opacity', '0.22'); });
@@ -924,9 +935,11 @@
     return cachedAnnotations.filter(function (a) { return a.event_date >= day && a.event_date <= end; });
   }
 
-  // Render SVG annotation flag pins along any day-based SVG chart (accepts string[] or {day, day_end}[])
-  function buildAnnotationSvg(buckets, xs, topY, bottomY) {
-    if (!cachedAnnotations.length || !buckets || !buckets.length) return '';
+  // Render layered SVG annotation guide lines (under hit rect) + interactive flag badges (above hit rect)
+  function buildAnnotationLayers(buckets, xs, topY, bottomY) {
+    if (!cachedAnnotations.length || !buckets || !buckets.length) {
+      return { linesSvg: '', badgesSvg: '', groups: {} };
+    }
     var byIdx = new Map();
     cachedAnnotations.forEach(function (a) {
       var idx = -1;
@@ -941,22 +954,38 @@
       list.push(a);
       byIdx.set(idx, list);
     });
-    var svg = '';
+    var linesSvg = '';
+    var badgesSvg = '';
+    var groups = {};
     byIdx.forEach(function (list, idx) {
       var x = xs(idx);
       var first = list[0];
       var m = ANN_META[first.category] || ANN_META.note;
-      var tipTxt = list.map(function (a) {
-        var am = ANN_META[a.category] || ANN_META.note;
-        return a.event_date + ' ' + am.icon + ' ' + a.title;
-      }).join(' | ');
-      svg += '<g class="ann-pin" data-date="' + C.esc(first.event_date) + '">'
-        + '<line x1="' + x.toFixed(1) + '" y1="' + topY + '" x2="' + x.toFixed(1) + '" y2="' + bottomY + '" stroke="' + m.color + '" stroke-width="1.2" stroke-dasharray="3 2" opacity="0.72"/>'
-        + '<rect x="' + (x - 8).toFixed(1) + '" y="' + (topY - 2).toFixed(1) + '" width="16" height="14" rx="3.5" fill="' + m.color + '"><title>' + C.esc(tipTxt) + '</title></rect>'
-        + '<text x="' + x.toFixed(1) + '" y="' + (topY + 8.5).toFixed(1) + '" text-anchor="middle" style="fill:#fff;font-size:9px;pointer-events:none">' + (list.length > 1 ? list.length : m.icon) + '</text>'
+      var b = buckets[idx];
+      var d0 = typeof b === 'string' ? b : (b.day || first.event_date);
+      var d1 = typeof b === 'string' ? b : (b.day_end || b.day || first.event_date);
+      var dateLabel = d0 && d1 && d1 !== d0 ? (d0 + ' → ' + d1) : (d0 || first.event_date || '');
+      var key = String(idx) + ':' + dateLabel;
+      var bw = list.length >= 10 ? 22 : 18;
+      var hitW = Math.max(26, bw + 8);
+      var countStr = (list.length === 1 ? C.t('{n} annotation') : C.t('{n} annotations')).replace('{n}', String(list.length));
+      var ariaLabel = dateLabel + ' · ' + countStr;
+
+      groups[key] = { key: key, idx: idx, x: x, y: topY - 2, dateLabel: dateLabel, list: list };
+
+      linesSvg += '<line class="ann-line" x1="' + x.toFixed(1) + '" y1="' + topY + '" x2="' + x.toFixed(1) + '" y2="' + bottomY + '" stroke="' + m.color + '" stroke-width="1.2" stroke-dasharray="3 2" opacity="0.72" pointer-events="none"/>';
+      badgesSvg += '<g class="ann-badge" data-ann-key="' + C.esc(key) + '" data-date="' + C.esc(first.event_date) + '" role="button" tabindex="0" aria-label="' + C.esc(ariaLabel) + '">'
+        + '<rect x="' + (x - hitW / 2).toFixed(1) + '" y="' + (topY - 5).toFixed(1) + '" width="' + hitW + '" height="22" fill="transparent"/>'
+        + '<rect class="ann-badge-bg" x="' + (x - bw / 2).toFixed(1) + '" y="' + (topY - 2).toFixed(1) + '" width="' + bw + '" height="15" rx="4" fill="' + m.color + '" stroke="var(--surface)" stroke-width="1"/>'
+        + '<text x="' + x.toFixed(1) + '" y="' + (topY + 9).toFixed(1) + '" text-anchor="middle" style="fill:#fff;font-size:9.5px;font-weight:600;pointer-events:none">' + (list.length > 1 ? list.length : m.icon) + '</text>'
         + '</g>';
     });
-    return svg;
+    return { linesSvg: linesSvg, badgesSvg: badgesSvg, groups: groups };
+  }
+
+  function buildAnnotationSvg(buckets, xs, topY, bottomY) {
+    var layers = buildAnnotationLayers(buckets, xs, topY, bottomY);
+    return layers.linesSvg + layers.badgesSvg;
   }
 
   // =========================================================================
@@ -1016,6 +1045,7 @@
     loadAnnotations: loadAnnotations,
     getAnnotations: function () { return cachedAnnotations; },
     annotationsForBucket: annotationsForBucket,
+    buildAnnotationLayers: buildAnnotationLayers,
     buildAnnotationSvg: buildAnnotationSvg,
     ANN_META: ANN_META,
   };
