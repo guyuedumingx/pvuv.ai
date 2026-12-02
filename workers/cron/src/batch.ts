@@ -34,7 +34,8 @@ import type { Env } from './index';
 import { CONFIG } from '../../../shared/config.gen';
 import { FLAG } from '../../../shared/flags';
 import { monthSuffix, eventsTableName } from '../../../shared/events';
-import { localYMD, localDaySpan, addDays } from '../../../shared/tz';
+import { localYMD, localDaySpan, addDays, safeTimezone } from '../../../shared/tz';
+import { SESSION_IDLE_MS } from '../../../shared/ids';
 import { existingEventTables, rollupSiteDay } from './rollup';
 
 // Two watermarks so the ONE non-idempotent step (the Welford profile fold) is
@@ -671,16 +672,17 @@ async function sessionDriftReverdict(
 /** Roll up the previous local day for every active site, once. Idempotent. */
 async function settleYesterday(db: D1Database, existing: Set<string>): Promise<void> {
   const now = Date.now();
+  const idleCutoff = now - SESSION_IDLE_MS;
   const sites = await db
-    .prepare("SELECT site_id, COALESCE(timezone, 'UTC') AS timezone FROM sites WHERE status = 'active'")
+    .prepare("SELECT site_id, COALESCE(timezone, 'UTC') AS timezone FROM sites WHERE status = 'active' AND deleted_at IS NULL")
     .all<{ site_id: string; timezone: string }>();
   for (const s of sites.results) {
-    const tz = s.timezone || 'UTC';
+    const tz = safeTimezone(s.timezone);
     const t = localYMD(now, tz);
     const y = addDays(t.y, t.m0, t.d, -1);
     const span = localDaySpan(tz, y.y, y.m0, y.d);
     try {
-      await rollupSiteDay(db, s.site_id, span.day, span.startTs, span.endTs, existing);
+      await rollupSiteDay(db, s.site_id, span.day, span.startTs, span.endTs, existing, idleCutoff);
     } catch (err) {
       console.error(`batch: settle rollup failed for ${s.site_id} ${span.day}`, err);
     }

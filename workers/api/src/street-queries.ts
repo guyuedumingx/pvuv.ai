@@ -9,14 +9,14 @@
  *   2. siteBriefing(db, site, period) — Restrained Business Grade & Daily Briefing drawer for `/site`.
  */
 
-import { localYMD, localDaySpan, addDays, dayStr, tzOffsetMs } from '../../../shared/tz';
+import { localYMD, localDaySpan, localDaySpansInRange, addDays, dayStr, tzOffsetMs, safeTimezone } from '../../../shared/tz';
 import { RESERVED_EVENTS_SQL } from '../../../shared/events';
 import { canonicalSource } from '../../../shared/source';
 import {
   computeSiteLevel, inferBuildingArchetype, computeBusinessGrade, computeStreetGrade,
   type BuildingArchetype, type BusinessGradeLetter, type GradeSubScores, type LevelInfo,
 } from '../../../shared/tycoon';
-import { parsePeriod, eventTables, overview, vitals, breakdown, timeseries, type Period } from './queries';
+import { parsePeriod, eventTables, buildLocalDayCaseSql, overview, vitals, breakdown, timeseries, type Period } from './queries';
 import { frictionDiagnostics } from './deep-queries';
 
 export interface StreetSiteMeta {
@@ -229,7 +229,7 @@ export async function sitesStreetSummary(
   now: number = Date.now(),
 ): Promise<StreetSummaryResponse> {
   const token = (periodToken || 'today').trim() || 'today';
-  const defaultPeriod = parsePeriod(token, sites[0]?.timezone || 'UTC', now);
+  const defaultPeriod = parsePeriod(token, safeTimezone(sites[0]?.timezone), now);
   const defaultHourOrder = buildHourOrder(defaultPeriod);
 
   if (sites.length === 0) {
@@ -252,7 +252,7 @@ export async function sitesStreetSummary(
   const byTz = new Map<string, StreetSiteMeta[]>();
 
   for (const s of sites) {
-    const tz = s.timezone || 'UTC';
+    const tz = safeTimezone(s.timezone);
     const list = byTz.get(tz) ?? [];
     list.push(s);
     byTz.set(tz, list);
@@ -263,6 +263,7 @@ export async function sitesStreetSummary(
     const split = hybridSplitLocal(period);
     const hourOrder = buildHourOrder(period);
     const offsetMs = tzOffsetMs(now, tz);
+    if (split.hasPast && period.start !== period.end) uvApprox = true;
 
     for (const s of group) {
       accMap.set(s.site_id, emptyAcc(s, hourOrder));
@@ -272,48 +273,69 @@ export async function sitesStreetSummary(
     const rawStartTs = Math.max(period.startTs, period.endTs - RAW_WINDOW_CAP_DAYS * 86_400_000);
     const rawEndTs = period.endTs;
     const rawTables = await eventTables(db, rawStartTs, rawEndTs);
+    const rawStartYmd = localYMD(rawStartTs, tz);
+    const rawEndYmd = localYMD(Math.max(rawStartTs, rawEndTs - 1), tz);
+    const rawDaySpans = period.subDay
+      ? []
+      : localDaySpansInRange(tz, dayStr(rawStartYmd.y, rawStartYmd.m0, rawStartYmd.d), dayStr(rawEndYmd.y, rawEndYmd.m0, rawEndYmd.d));
 
-    const liveStartTs = split.today ? split.today.startTs : rawEndTs + 1;
-    const liveEndTs = split.today ? split.today.endTs : rawEndTs;
+    // Keep UNION ALL bind count safely under D1's 100-parameter limit
+    const chunkSize = Math.max(1, Math.min(SUMMARY_CHUNK, Math.floor(90 / Math.max(1, rawTables.length)) - 2));
 
-    for (let i = 0; i < group.length; i += SUMMARY_CHUNK) {
-      const chunk = group.slice(i, i + SUMMARY_CHUNK);
+    for (let i = 0; i < group.length; i += chunkSize) {
+      const chunk = group.slice(i, i + chunkSize);
       const ids = chunk.map((s) => s.site_id);
       const marks = ids.map(() => '?').join(',');
 
+      const rolledUpDays = new Map<string, Set<string>>();
+      interface LiveDayRow {
+        site_id: string;
+        local_day: string | null;
+        live_pv: number; live_uv: number; live_uv_clean: number; live_sessions: number;
+        live_clean: number; live_suspect: number; live_bot: number; live_crawler: number;
+        live_goals: number; live_rev: number;
+      }
+      let liveRows: LiveDayRow[] = [];
+
       const tasks: Array<Promise<void>> = [];
 
-      // 1. Completed past days from rollup_site_daily
+      // 1. Completed past days from rollup_site_daily (tracked per (site, day)
+      //    so any unrolled past day gracefully falls back to live events below
+      //    without double-counting days that DO have a rollup row).
       if (split.hasPast) {
-        uvApprox = true;
         tasks.push((async () => {
           const rows = await db.prepare(`
-            SELECT site_id,
-              COALESCE(SUM(pv), 0) AS pv,
-              COALESCE(SUM(uv), 0) AS uv,
-              COALESCE(SUM(sessions), 0) AS sessions,
-              COALESCE(SUM(clean_count), 0) AS clean_count,
-              COALESCE(SUM(suspect_count), 0) AS suspect_count,
-              COALESCE(SUM(bot_count), 0) AS bot_count,
-              COALESCE(SUM(crawler_count), 0) AS crawler_count,
-              COALESCE(SUM(conversions), 0) AS conversions,
-              COALESCE(SUM(revenue_usd), 0) AS revenue_usd
+            SELECT site_id, day,
+              COALESCE(pv, 0) AS pv,
+              COALESCE(uv, 0) AS uv,
+              COALESCE(sessions, 0) AS sessions,
+              COALESCE(clean_count, 0) AS clean_count,
+              COALESCE(suspect_count, 0) AS suspect_count,
+              COALESCE(bot_count, 0) AS bot_count,
+              COALESCE(crawler_count, 0) AS crawler_count,
+              COALESCE(conversions, 0) AS conversions,
+              COALESCE(revenue_usd, 0) AS revenue_usd
             FROM rollup_site_daily
             WHERE site_id IN (${marks}) AND day BETWEEN ? AND ?
-            GROUP BY site_id
           `).bind(...ids, split.pastStart, split.pastEnd).all<{
-            site_id: string; pv: number; uv: number; sessions: number;
+            site_id: string; day: string; pv: number; uv: number; sessions: number;
             clean_count: number; suspect_count: number; bot_count: number; crawler_count: number;
             conversions: number; revenue_usd: number;
           }>();
           for (const r of rows.results) {
             const a = accMap.get(r.site_id);
             if (!a) continue;
+            let daySet = rolledUpDays.get(r.site_id);
+            if (!daySet) { daySet = new Set(); rolledUpDays.set(r.site_id, daySet); }
+            daySet.add(r.day);
             a.pv += r.pv; a.uv += r.uv; a.sessions += r.sessions;
             a.clean_count += r.clean_count; a.suspect_count += r.suspect_count;
             a.bot_count += r.bot_count; a.crawler_count += r.crawler_count;
             a.goals_count += r.conversions;
             a.event_revenue += r.revenue_usd;
+            // Approximate clean visitors proportionally for rolled-up days (which don't store uv_clean)
+            const rHumanPv = r.clean_count + r.suspect_count;
+            a.uv_clean += r.pv > 0 ? Math.round(r.uv * (rHumanPv / r.pv)) : 0;
           }
         })());
       }
@@ -378,23 +400,12 @@ export async function sitesStreetSummary(
         }
       })());
 
-      // 4. Raw monthly partitions: today's live metrics + friction/404/vitals + hourly buckets
+      // 4a. Raw monthly partitions: friction/404/vitals + hourly buckets
       for (const table of rawTables) {
         tasks.push((async () => {
           const [aggRows, hourRows] = await Promise.all([
             db.prepare(`
-              WITH b(ls, le) AS (SELECT ?, ?)
               SELECT e.site_id,
-                COALESCE(SUM(CASE WHEN e.event = 'pageview' AND e.ts >= b.ls AND e.ts < b.le THEN 1 ELSE 0 END), 0) AS live_pv,
-                COUNT(DISTINCT CASE WHEN e.event = 'pageview' AND e.ts >= b.ls AND e.ts < b.le THEN e.visitor_id END) AS live_uv,
-                COUNT(DISTINCT CASE WHEN e.event = 'pageview' AND e.ts >= b.ls AND e.ts < b.le AND e.verdict NOT IN ('bot','crawler') THEN e.visitor_id END) AS live_uv_clean,
-                COUNT(DISTINCT CASE WHEN e.event = 'pageview' AND e.ts >= b.ls AND e.ts < b.le THEN e.session_id END) AS live_sessions,
-                COALESCE(SUM(CASE WHEN e.event = 'pageview' AND e.ts >= b.ls AND e.ts < b.le AND e.verdict = 'clean' THEN 1 ELSE 0 END), 0) AS live_clean,
-                COALESCE(SUM(CASE WHEN e.event = 'pageview' AND e.ts >= b.ls AND e.ts < b.le AND e.verdict = 'suspect' THEN 1 ELSE 0 END), 0) AS live_suspect,
-                COALESCE(SUM(CASE WHEN e.event = 'pageview' AND e.ts >= b.ls AND e.ts < b.le AND e.verdict = 'bot' THEN 1 ELSE 0 END), 0) AS live_bot,
-                COALESCE(SUM(CASE WHEN e.event = 'pageview' AND e.ts >= b.ls AND e.ts < b.le AND e.verdict = 'crawler' THEN 1 ELSE 0 END), 0) AS live_crawler,
-                COALESCE(SUM(CASE WHEN e.ts >= b.ls AND e.ts < b.le AND e.event NOT IN (${RESERVED_EVENTS_SQL}) AND e.verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS live_goals,
-                COALESCE(SUM(CASE WHEN e.ts >= b.ls AND e.ts < b.le AND e.verdict NOT IN ('bot','crawler') THEN COALESCE(e.revenue_usd, 0) ELSE 0 END), 0) AS live_rev,
                 COALESCE(SUM(CASE WHEN e.verdict NOT IN ('bot','crawler') THEN COALESCE(e.rage_count, 0) ELSE 0 END), 0) AS rage_count,
                 COALESCE(SUM(CASE WHEN e.verdict NOT IN ('bot','crawler') THEN COALESCE(e.dead_count, 0) ELSE 0 END), 0) AS dead_count,
                 COALESCE(SUM(CASE WHEN e.verdict NOT IN ('bot','crawler') THEN COALESCE(e.err_count, 0) ELSE 0 END), 0) AS err_count,
@@ -407,14 +418,10 @@ export async function sitesStreetSummary(
                 COALESCE(SUM(CASE WHEN e.verdict NOT IN ('bot','crawler') AND e.inp_ms > 0 AND e.inp_ms < 60000 THEN e.inp_ms ELSE 0 END), 0) AS inp_sum,
                 COALESCE(SUM(CASE WHEN e.verdict NOT IN ('bot','crawler') AND e.inp_ms > 0 AND e.inp_ms < 60000 THEN 1 ELSE 0 END), 0) AS inp_n
               FROM ${table} e
-              CROSS JOIN b
               WHERE e.site_id IN (${marks}) AND e.ts >= ? AND e.ts < ?
               GROUP BY e.site_id
-            `).bind(liveStartTs, liveEndTs, ...ids, rawStartTs, rawEndTs).all<{
+            `).bind(...ids, rawStartTs, rawEndTs).all<{
               site_id: string;
-              live_pv: number; live_uv: number; live_uv_clean: number; live_sessions: number;
-              live_clean: number; live_suspect: number; live_bot: number; live_crawler: number;
-              live_goals: number; live_rev: number;
               rage_count: number; dead_count: number; err_count: number; quick_back_count: number; hits_404: number;
               lcp_sum: number; lcp_n: number; cls_sum: number; cls_n: number; inp_sum: number; inp_n: number;
             }>(),
@@ -436,13 +443,6 @@ export async function sitesStreetSummary(
           for (const r of aggRows.results) {
             const a = accMap.get(r.site_id);
             if (!a) continue;
-            if (split.today) {
-              a.pv += r.live_pv; a.uv += r.live_uv; a.uv_clean += r.live_uv_clean;
-              a.sessions += r.live_sessions;
-              a.clean_count += r.live_clean; a.suspect_count += r.live_suspect;
-              a.bot_count += r.live_bot; a.crawler_count += r.live_crawler;
-              a.goals_count += r.live_goals; a.event_revenue += r.live_rev;
-            }
             a.rage += r.rage_count; a.dead += r.dead_count;
             a.errors += r.err_count; a.quick_backs += r.quick_back_count;
             a.hits_404 += r.hits_404;
@@ -464,7 +464,76 @@ export async function sitesStreetSummary(
         })());
       }
 
+      // 4b. Live raw metrics (UNION ALL across covering partitions so cross-month
+      //     local days get exact DISTINCT visitor/session counts) for today AND
+      //     any past local day missing from rollup_site_daily.
+      if (rawTables.length > 0 && (split.today || split.hasPast)) {
+        tasks.push((async () => {
+          const unionParts = rawTables.map(
+            (t) => `SELECT site_id, ts, event, visitor_id, session_id, verdict, revenue_usd FROM ${t} WHERE site_id IN (${marks}) AND ts >= ? AND ts < ?`,
+          );
+          const unionBinds = rawTables.flatMap(() => [...ids, rawStartTs, rawEndTs]);
+
+          if (period.subDay) {
+            const rows = await db.prepare(`
+              SELECT site_id,
+                NULL AS local_day,
+                COALESCE(SUM(CASE WHEN event = 'pageview' THEN 1 ELSE 0 END), 0) AS live_pv,
+                COUNT(DISTINCT CASE WHEN event = 'pageview' THEN visitor_id END) AS live_uv,
+                COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict NOT IN ('bot','crawler') THEN visitor_id END) AS live_uv_clean,
+                COUNT(DISTINCT CASE WHEN event = 'pageview' THEN session_id END) AS live_sessions,
+                COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict = 'clean' THEN 1 ELSE 0 END), 0) AS live_clean,
+                COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict = 'suspect' THEN 1 ELSE 0 END), 0) AS live_suspect,
+                COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict = 'bot' THEN 1 ELSE 0 END), 0) AS live_bot,
+                COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict = 'crawler' THEN 1 ELSE 0 END), 0) AS live_crawler,
+                COALESCE(SUM(CASE WHEN event NOT IN (${RESERVED_EVENTS_SQL}) AND verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS live_goals,
+                COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(revenue_usd, 0) ELSE 0 END), 0) AS live_rev
+              FROM (${unionParts.join(' UNION ALL ')})
+              GROUP BY site_id
+            `).bind(...unionBinds).all<LiveDayRow>();
+            liveRows = rows.results;
+          } else if (rawDaySpans.length > 0) {
+            const dayCase = buildLocalDayCaseSql(rawDaySpans);
+            const rows = await db.prepare(`
+              SELECT site_id,
+                ${dayCase} AS local_day,
+                COALESCE(SUM(CASE WHEN event = 'pageview' THEN 1 ELSE 0 END), 0) AS live_pv,
+                COUNT(DISTINCT CASE WHEN event = 'pageview' THEN visitor_id END) AS live_uv,
+                COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict NOT IN ('bot','crawler') THEN visitor_id END) AS live_uv_clean,
+                COUNT(DISTINCT CASE WHEN event = 'pageview' THEN session_id END) AS live_sessions,
+                COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict = 'clean' THEN 1 ELSE 0 END), 0) AS live_clean,
+                COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict = 'suspect' THEN 1 ELSE 0 END), 0) AS live_suspect,
+                COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict = 'bot' THEN 1 ELSE 0 END), 0) AS live_bot,
+                COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict = 'crawler' THEN 1 ELSE 0 END), 0) AS live_crawler,
+                COALESCE(SUM(CASE WHEN event NOT IN (${RESERVED_EVENTS_SQL}) AND verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS live_goals,
+                COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(revenue_usd, 0) ELSE 0 END), 0) AS live_rev
+              FROM (${unionParts.join(' UNION ALL ')})
+              GROUP BY site_id, local_day
+            `).bind(...unionBinds).all<LiveDayRow>();
+            liveRows = rows.results;
+          }
+        })());
+      }
+
       await Promise.all(tasks);
+
+      // Merge live today + missing-rollup past days without double-counting rolled-up days
+      for (const r of liveRows) {
+        const a = accMap.get(r.site_id);
+        if (!a) continue;
+        if (!period.subDay) {
+          if (!r.local_day) continue;
+          const isToday = !!split.today && r.local_day === split.today.day;
+          const isPastInRange = split.hasPast && r.local_day >= split.pastStart && r.local_day <= split.pastEnd;
+          if (!isToday && !isPastInRange) continue;
+          if (isPastInRange && rolledUpDays.get(r.site_id)?.has(r.local_day)) continue;
+        }
+        a.pv += r.live_pv; a.uv += r.live_uv; a.uv_clean += r.live_uv_clean;
+        a.sessions += r.live_sessions;
+        a.clean_count += r.live_clean; a.suspect_count += r.live_suspect;
+        a.bot_count += r.live_bot; a.crawler_count += r.live_crawler;
+        a.goals_count += r.live_goals; a.event_revenue += r.live_rev;
+      }
     }
   }
 
@@ -523,10 +592,8 @@ export async function sitesStreetSummary(
     const avgCls = a.cls_n > 0 ? a.cls_sum / a.cls_n : null;
     const avgInp = a.inp_n > 0 ? a.inp_sum / a.inp_n : null;
 
-    // For clean visitor count: exact on live-only periods, approximated proportionally from rollup otherwise
-    const uvClean = a.uv_clean > 0 || !a.pv
-      ? a.uv_clean
-      : Math.round(a.uv * (humanPv / Math.max(a.pv, 1)));
+    // Clean visitor count combines exact live/fallback counts with proportional rollup estimates per day
+    const uvClean = Math.min(a.uv, a.uv_clean);
     const visitors = a.uv;
     const rpv = Math.max(uvClean, visitors) > 0
       ? Math.round((revenueTotal / Math.max(uvClean, visitors)) * 100) / 100
