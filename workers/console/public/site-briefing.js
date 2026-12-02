@@ -8,11 +8,19 @@
   var THEME_STORAGE_KEY = 'pvuv.buildingThemes';
   var ASSET_BASE = '/assets/tycoon/';
   var ARCH_IMG = {
-    starter: 'building-starter.webp',
-    tool: 'building-tool.webp',
-    game: 'building-game.webp',
-    content: 'building-content.webp',
     flagship: 'building-flagship.webp',
+    arcade:   'building-game.webp',
+    game:     'building-game.webp',
+    racing:   'building-racing.webp',
+    puzzle:   'building-puzzle.webp',
+    chalet:   'building-chalet.webp',
+    cinema:   'building-cinema.webp',
+    music:    'building-music.webp',
+    gallery:  'building-gallery.webp',
+    bank:     'building-bank.webp',
+    content:  'building-content.webp',
+    tool:     'building-tool.webp',
+    starter:  'building-starter.webp',
   };
   var GUARD_IMG = ASSET_BASE + 'prop-bot-shield.webp';
 

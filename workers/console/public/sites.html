@@ -6,7 +6,7 @@
 <title>Sites — pvuv.ai</title>
 <script src="/theme.js"></script>
 <link rel="stylesheet" href="/console.css">
-<link rel="stylesheet" href="/street-view.css">
+<link rel="stylesheet" href="/street-view.css?v=2.1">
 <style>
   .brand img.logo { height: 26px; display: block; }
   .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
@@ -96,13 +96,13 @@
     <div class="head-left">
       <h2 data-i18n="Your sites">Your sites</h2>
       <div class="view-seg" id="viewSwitcher" role="tablist" aria-label="View mode">
-        <button type="button" role="tab" id="btnViewReports" data-view="reports" aria-selected="true" class="active">
-          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="2" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/></svg>
-          <span data-i18n="Reports">Reports</span>
+        <button type="button" role="tab" id="btnViewStreet" data-view="street" aria-selected="true" class="active">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2L2.5 5.2v5.6L8 14l5.5-3.2V5.2L8 2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M2.5 5.2L8 8.4l5.5-3.2M8 8.4V14" stroke="currentColor" stroke-width="1.3"/></svg>
+          <span data-i18n="Town View">Town View</span>
         </button>
-        <button type="button" role="tab" id="btnViewStreet" data-view="street" aria-selected="false">
-          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 7L4 3.2h8L13.5 7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><path d="M3.2 7h9.6v5.5a1 1 0 0 1-1 1H4.2a1 1 0 0 1-1-1V7Z" stroke="currentColor" stroke-width="1.4"/><path d="M6.6 13.5v-3.2h2.8v3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-          <span data-i18n="Site Street">Site Street</span>
+        <button type="button" role="tab" id="btnViewReports" data-view="reports" aria-selected="false">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="2" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/></svg>
+          <span data-i18n="Card View">Card View</span>
         </button>
       </div>
     </div>
@@ -143,7 +143,10 @@
   </div>
 
   <div class="subbar">
-    <input id="searchSites" type="search" placeholder="Search sites…" data-i18n-ph="Search sites…" autocomplete="off" aria-label="Search sites">
+    <div class="search-fly-wrap">
+      <input id="searchSites" type="search" placeholder="Search sites…" data-i18n-ph="Search sites…" autocomplete="off" aria-label="Search sites">
+      <div class="search-fly-pop" id="searchFlyPop" hidden></div>
+    </div>
     <select id="sortSites" aria-label="Sort sites">
       <option value="visitors" data-i18n="Most visitors">Most visitors</option>
       <option value="pageviews" data-i18n="Most pageviews">Most pageviews</option>
@@ -301,7 +304,8 @@
   </div>
 </div>
 
-<script src="/street-view.js"></script>
+<script src="/town-core.js?v=2.1"></script>
+<script src="/street-view.js?v=2.1"></script>
 <script src="/agent-collab.js"></script>
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -320,15 +324,26 @@ let streetReqSeq = 0;
 let lastBranding = null;
 let openCardMenuId = null;
 
-// Dual-mode view state: 'reports' | 'street' (Concept C)
+// Optional ?demoSites=45 preview parameter for verifying Ring 2/3/4 scalability (1..150)
+const demoSitesTarget = (() => {
+  try {
+    const raw = new URLSearchParams(location.search).get('demoSites');
+    if (!raw) return 0;
+    const n = parseInt(raw, 10);
+    return Number.isFinite(n) && n > 0 ? Math.min(150, Math.max(1, n)) : 0;
+  } catch { return 0; }
+})();
+
+// Dual-mode view state: 'street' (Site Town 2.0 default) | 'reports' (Card View)
 let activeView = (() => {
   const h = (location.hash || '').replace(/^#/, '').toLowerCase();
   if (h === 'street' || h === 'reports') return h;
+  if (demoSitesTarget > 0) return 'street';
   try {
     const saved = localStorage.getItem('pvuv.sitesView');
     if (saved === 'street' || saved === 'reports') return saved;
   } catch { /* ignore */ }
-  return 'reports';
+  return 'street';
 })();
 
 function syncViewUI() {
@@ -339,6 +354,11 @@ function syncViewUI() {
   document.getElementById('btnViewStreet').setAttribute('aria-selected', String(isStreet));
   document.getElementById('sites').hidden = isStreet;
   document.getElementById('streetRoot').hidden = !isStreet;
+  document.getElementById('sortSites').hidden = isStreet;
+  const mainEl = document.querySelector('main');
+  if (mainEl) mainEl.classList.toggle('town-wide', isStreet);
+  const flyPop = document.getElementById('searchFlyPop');
+  if (flyPop && !isStreet) flyPop.hidden = true;
   if (!isStreet && window.PVStreet) window.PVStreet.stop();
 }
 
@@ -398,8 +418,8 @@ document.querySelectorAll('.panel .close').forEach((b) =>
   b.addEventListener('click', () => { document.getElementById(b.dataset.close).hidden = true; }));
 
 // --- period + custom date range --------------------------------------------
-let activePeriod = 'today';
-let lastPresetPeriod = 'today';
+let activePeriod = '7d';
+let lastPresetPeriod = '7d';
 function isoToday(offsetDays = 0) {
   const d = new Date(Date.now() + offsetDays * 86400000);
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
@@ -421,7 +441,7 @@ function setPeriodOption(val) {
   } else {
     if (customOpt) customOpt.remove();
     if ([...sel.options].some((o) => o.value === val)) sel.value = val;
-    else sel.value = 'today';
+    else sel.value = '7d';
     activePeriod = sel.value;
     lastPresetPeriod = activePeriod;
   }
@@ -429,7 +449,7 @@ function setPeriodOption(val) {
 (() => {
   const saved = localStorage.getItem('pvuv.sitesPeriod');
   if (saved && saved !== '__custom__') setPeriodOption(saved);
-  else setPeriodOption('today');
+  else setPeriodOption('7d');
 })();
 
 document.getElementById('period').addEventListener('change', (e) => {
@@ -472,7 +492,69 @@ document.getElementById('periodWrap').addEventListener('click', (e) => e.stopPro
   const sel = document.getElementById('sortSites');
   if (savedSort && [...sel.options].some((o) => o.value === savedSort)) sel.value = savedSort;
 })();
-document.getElementById('searchSites').addEventListener('input', renderSites);
+
+function closeSearchFlyPop() {
+  const pop = document.getElementById('searchFlyPop');
+  if (pop) pop.hidden = true;
+}
+
+function updateTownSearchDropdown(query, matchedIds) {
+  const pop = document.getElementById('searchFlyPop');
+  if (!pop) return;
+  if (!query || activeView !== 'street' || !matchedIds || !matchedIds.length) {
+    pop.hidden = true;
+    return;
+  }
+  const activePayload = buildActiveTownPayload();
+  const sMap = new Map((activePayload.streetData && activePayload.streetData.sites || []).map((x) => [x.site_id, x]));
+  const items = activePayload.sites.filter((s) => matchedIds.includes(s.site_id)).slice(0, 8);
+  if (!items.length) { pop.hidden = true; return; }
+  pop.innerHTML = items.map((s, idx) => {
+    const st = sMap.get(s.site_id);
+    const dom = parseDomains(s.allowed_domains)[0] || '';
+    const arch = window.PVStreet ? window.PVStreet.resolveArchetype(s.site_id, st ? st.archetype_default : 'starter') : 'starter';
+    const img = window.PVStreet ? window.PVStreet.buildingUrl(arch) : '/assets/tycoon/building-starter.webp';
+    return `<button type="button" class="search-fly-item${idx === 0 ? ' active' : ''}" data-fly-site="${esc(s.site_id)}">
+      <img src="${esc(img)}" alt="">
+      <div class="search-fly-meta">
+        <div class="search-fly-name">${esc(s.name)}</div>
+        <div class="search-fly-dom">${esc(dom)}</div>
+      </div>
+      <span class="search-fly-uv">${st ? fmt(st.visitors) : '–'}</span>
+    </button>`;
+  }).join('');
+  pop.hidden = false;
+  pop.querySelectorAll('[data-fly-site]').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      closeSearchFlyPop();
+      if (window.PVStreet) window.PVStreet.flyToSite(btn.dataset.flySite, true);
+    });
+  });
+}
+
+document.getElementById('searchSites').addEventListener('input', (e) => {
+  if (activeView === 'street' && window.PVStreet) {
+    const q = (e.target.value || '').trim();
+    const matched = window.PVStreet.setSearchQuery(q);
+    updateTownSearchDropdown(q, matched);
+    return;
+  }
+  closeSearchFlyPop();
+  renderSites();
+});
+document.getElementById('searchSites').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && activeView === 'street' && window.PVStreet) {
+    e.preventDefault();
+    closeSearchFlyPop();
+    window.PVStreet.flyToSearchMatch();
+  } else if (e.key === 'Escape') {
+    closeSearchFlyPop();
+  }
+});
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.search-fly-wrap')) closeSearchFlyPop();
+});
 document.getElementById('sortSites').addEventListener('change', (e) => {
   localStorage.setItem('pvuv.sitesSort', e.target.value);
   renderSites();
@@ -528,17 +610,94 @@ function handleSiteCardAction(act, siteId) {
   else if (act === 'trash') moveToTrash(s);
 }
 
+const DEMO_SITE_SEEDS = [
+  ['TurboDrift Arena', 'turbodrift.gg'], ['WordSmith Daily', 'wordsmithdaily.com'], ['Alpine Cabin Guide', 'alpinecabins.ch'],
+  ['SceneCraft AI', 'scenecraft.video'], ['BeatForge Studio', 'beatforge.audio'], ['PixelLoom Gallery', 'pixelloom.art'],
+  ['CompoundCalc Bank', 'compoundcalc.finance'], ['MemoirPress', 'memoirpress.blog'], ['PDFQuick Tool', 'pdfquick.dev'],
+  ['RetroQuest Arcade', 'retroquest.play'], ['TinyZip Mini', 'tinyzip.io'], ['CinemaCut AI', 'cinemacut.film'],
+  ['SynthWave Beats', 'synthwave.music'], ['SVGIcon Atelier', 'svgicon.design'], ['TaxVault Calc', 'taxvault.money'],
+  ['Crossword Cafe', 'crosswordcafe.puzzle'], ['DriftMoto 300', 'driftmoto.racing'], ['Nordic Chalet Co', 'nordicchalet.travel'],
+  ['BookCraft Notes', 'bookcraft.wiki'], ['PhotoEdit Pro', 'photoedit.tool'], ['TriviaPulse Quiz', 'triviapulse.quiz'],
+  ['PodcastMix Studio', 'podcastmix.sound'], ['WealthIndex Growth', 'wealthindex.invest'], ['StoryArc Docs', 'storyarc.write'],
+  ['SpeedLap Garage', 'speedlap.car'], ['CanvasDraw Craft', 'canvasdraw.svg'], ['CompressKit Lite', 'compresskit.file'],
+  ['ArcadeSquad Live', 'arcadesquad.game'], ['FilmReel Maker', 'filmreel.movie'], ['MiniConvert API', 'miniconvert.api'],
+];
+
+function buildActiveTownPayload() {
+  const baseSites = cachedSites.slice();
+  const baseStreet = streetDataPeriod === activePeriod ? streetData : null;
+  if (!demoSitesTarget || demoSitesTarget <= baseSites.length) {
+    return { sites: baseSites, streetData: baseStreet, demoCount: 0 };
+  }
+  const extraCount = demoSitesTarget - baseSites.length;
+  const synthSites = [];
+  const synthSummaries = [];
+  const hourlyLabels = (baseStreet && baseStreet.hourly_labels) || Array.from({ length: 24 }, (_, h) => `${String(h).padStart(2, '0')}:00`);
+
+  for (let i = 0; i < extraCount; i++) {
+    const seed = DEMO_SITE_SEEDS[i % DEMO_SITE_SEEDS.length];
+    const suffix = i >= DEMO_SITE_SEEDS.length ? ` ${Math.floor(i / DEMO_SITE_SEEDS.length) + 1}` : '';
+    const siteId = `demo_${String(i + 1).padStart(3, '0')}`;
+    const name = seed[0] + suffix;
+    const dom = i >= DEMO_SITE_SEEDS.length ? seed[1].replace('.', `${Math.floor(i / DEMO_SITE_SEEDS.length) + 1}.`) : seed[1];
+    const uv = Math.max(4, Math.round(145 * Math.pow(0.94, i) + ((i * 19) % 28)));
+    const pv = Math.round(uv * (1.45 + ((i % 5) * 0.18)));
+    const bots = (i % 3 === 0) ? (3 + (i % 14)) : 0;
+    const fric = (i % 7 === 2) ? (2 + (i % 6)) : 0;
+    const goals = (i % 4 === 0) ? (1 + Math.floor(uv / 18)) : 0;
+    const hs = Math.round((pv / Math.max(1, pv + bots)) * 1000) / 10;
+    const lv = window.PVTownCore ? window.PVTownCore.computeSiteLevel(uv) : { level: uv >= 30 ? 2 : 1 };
+    const arch = window.PVTownCore ? window.PVTownCore.inferBuildingArchetype({ site_id: siteId, name, domains: [dom], level: lv.level }) : 'tool';
+    const grade = fric > 0 ? 'C' : (hs >= 92 ? 'A' : 'B');
+    const gScore = fric > 0 ? 68 : (hs >= 92 ? 87 : 78);
+
+    synthSites.push({
+      site_id: siteId, name, allowed_domains: JSON.stringify([dom]), timezone: 'Asia/Shanghai',
+      created_at: Date.now() - (i + 1) * 86400000, _synthetic: true,
+    });
+    synthSummaries.push({
+      site_id: siteId, visitors: uv, uv, uv_clean: uv, pageviews: pv, pv, sessions: Math.max(1, Math.round(uv * 1.15)),
+      clean_count: pv, suspect_count: 0, bot_count: bots, crawler_count: 0,
+      human_share: hs, blocked_bots: bots, goals_count: goals, revenue_total: 0, rpv: 0,
+      friction_count: fric, friction_breakdown: { rage: fric ? 1 : 0, dead: fric > 2 ? 1 : 0, errors: fric > 3 ? 1 : 0, quick_backs: 0, hits_404: 0 },
+      top_source: i % 3 === 0 ? 'google.com' : (i % 3 === 1 ? 'chatgpt.com' : '(direct)'),
+      top_source_visitors: Math.max(1, Math.round(uv * 0.45)),
+      source_mix: { search: Math.round(uv * 0.4), ai: Math.round(uv * 0.25), direct: Math.round(uv * 0.25), other: Math.round(uv * 0.1) },
+      hourly_visitors: hourlyLabels.map((lbl, h) => ({ slot: h, hour: h, label: lbl, visitors: Math.round((uv / 24) * (0.5 + Math.sin((h - 6) * Math.PI / 12) * 0.5)), pageviews: 0, conversions: 0, bots: h === 15 ? bots : 0 })),
+      business_grade: grade, grade_score: gScore, has_data: true,
+      sub_scores: { human_quality: Math.round(hs), ux_health: fric ? 64 : 96, speed_vitals: 88, engagement: 82 },
+      level: lv.level, level_info: lv, archetype_default: arch,
+    });
+  }
+
+  const mergedStreet = baseStreet ? {
+    ...baseStreet,
+    sites: [...(baseStreet.sites || []), ...synthSummaries],
+  } : {
+    period: { token: activePeriod, start: '', end: '', sub_day: false },
+    uv_approx: false,
+    hourly_labels: hourlyLabels,
+    hourly24h: hourlyLabels.map((lbl, h) => ({ hour: h, label: lbl, visitors: 20 + Math.round(Math.max(0, Math.sin((h - 6) * Math.PI / 12)) * 180), conversions: h >= 10 && h <= 20 ? 4 : 1, bots: 6 })),
+    totals: { visitors: 0, pageviews: 0, blocked_bots: 0, human_share: 94, goals_count: 0, revenue_total: 0, friction_count: 0, business_grade: 'A', grade_score: 85 },
+    sites: synthSummaries,
+  };
+  return { sites: [...baseSites, ...synthSites], streetData: mergedStreet, demoCount: extraCount };
+}
+
 function renderStreetView() {
   const host = document.getElementById('streetRoot');
   if (!host || !window.PVStreet) return;
-  const list = filteredSortedSites();
+  const payload = buildActiveTownPayload();
   window.PVStreet.render(host, {
-    sites: list,
-    hasAnySites: cachedSites.length > 0,
-    streetData: streetDataPeriod === activePeriod ? streetData : null,
+    sites: payload.sites,
+    hasAnySites: cachedSites.length > 0 || payload.sites.length > 0,
+    streetData: payload.streetData,
+    demoCount: payload.demoCount,
     period: activePeriod,
     onAction: handleSiteCardAction,
   });
+  const q = (document.getElementById('searchSites').value || '').trim();
+  if (q) window.PVStreet.setSearchQuery(q);
 }
 
 function renderSites() {

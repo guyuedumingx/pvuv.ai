@@ -1,14 +1,71 @@
 /**
- * Concept C (3D Tactile Clay Isometric "Site Street / 经营街区") shared domain logic:
+ * Site Town 2.0 ("站群微缩小镇 2.0") shared domain logic:
  *   - Site traffic levels (Lv.1 – Lv.5) + milestone progress
- *   - Smart building archetype inference (starter / tool / game / content / flagship)
+ *   - 12-archetype zero-cloning building classifier & greedy neighbor anti-cloning pass
+ *   - Semantic district affinity (Core / Games / Creative / Content & Finance / Tools)
  *   - Transparent Business Grade (S / A+ / A / B / C / D) & 4 sub-scores
  *
  * Pure, dependency-free TypeScript shared by workers/api, workers/console, and tests.
  */
 
-export type BuildingArchetype = 'starter' | 'tool' | 'game' | 'content' | 'flagship';
+export type BuildingArchetype =
+  | 'flagship'
+  | 'arcade'
+  | 'racing'
+  | 'puzzle'
+  | 'chalet'
+  | 'cinema'
+  | 'music'
+  | 'tool'
+  | 'gallery'
+  | 'bank'
+  | 'content'
+  | 'starter';
+
+export type DistrictId = 'core' | 'games' | 'creative' | 'content' | 'tools';
+
 export type BusinessGradeLetter = 'S' | 'A+' | 'A' | 'B' | 'C' | 'D' | '–';
+
+export interface BuildingStyleMeta {
+  id: BuildingArchetype;
+  asset: string;
+  label_zh: string;
+  label_en: string;
+  icon: string;
+  district: DistrictId;
+  /** Natural image height / width ratio (all sprites are 512px wide) */
+  aspect: number;
+}
+
+export const BUILDING_STYLES: ReadonlyArray<BuildingArchetype> = [
+  'flagship',
+  'arcade',
+  'racing',
+  'puzzle',
+  'chalet',
+  'cinema',
+  'music',
+  'gallery',
+  'bank',
+  'content',
+  'tool',
+  'starter',
+];
+
+export const BUILDING_STYLE_META: Readonly<Record<BuildingArchetype, BuildingStyleMeta>> = {
+  flagship: { id: 'flagship', asset: 'building-flagship.webp', label_zh: '旗舰地标', label_en: 'Flagship Tower', icon: '🏛️', district: 'core',     aspect: 731 / 512 },
+  arcade:   { id: 'arcade',   asset: 'building-game.webp',     label_zh: '游艺电玩', label_en: 'Arcade Hall',    icon: '🕹️', district: 'games',    aspect: 548 / 512 },
+  racing:   { id: 'racing',   asset: 'building-racing.webp',   label_zh: '赛车工坊', label_en: 'Racing Garage',  icon: '🏎️', district: 'games',    aspect: 450 / 512 },
+  puzzle:   { id: 'puzzle',   asset: 'building-puzzle.webp',   label_zh: '解谜咖啡', label_en: 'Puzzle Café',    icon: '🧩', district: 'games',    aspect: 602 / 512 },
+  chalet:   { id: 'chalet',   asset: 'building-chalet.webp',   label_zh: '雪山木屋', label_en: 'Alpine Chalet',  icon: '🏔️', district: 'content',  aspect: 563 / 512 },
+  cinema:   { id: 'cinema',   asset: 'building-cinema.webp',   label_zh: '影像工坊', label_en: 'AI Cinema',      icon: '🎬', district: 'creative', aspect: 500 / 512 },
+  music:    { id: 'music',    asset: 'building-music.webp',    label_zh: '音乐录音', label_en: 'Music Studio',   icon: '🎵', district: 'creative', aspect: 506 / 512 },
+  gallery:  { id: 'gallery',  asset: 'building-gallery.webp',  label_zh: '像素画廊', label_en: 'Art Gallery',    icon: '🎨', district: 'creative', aspect: 569 / 512 },
+  bank:     { id: 'bank',     asset: 'building-bank.webp',     label_zh: '经典银行', label_en: 'Mini Bank',      icon: '🏦', district: 'content',  aspect: 492 / 512 },
+  content:  { id: 'content',  asset: 'building-content.webp',  label_zh: '内容书屋', label_en: 'Story Atelier',  icon: '📚', district: 'content',  aspect: 650 / 512 },
+  tool:     { id: 'tool',     asset: 'building-tool.webp',     label_zh: '工具工坊', label_en: 'Tool Studio',    icon: '🔧', district: 'tools',    aspect: 627 / 512 },
+  starter:  { id: 'starter',  asset: 'building-starter.webp',  label_zh: '轻巧小铺', label_en: 'Starter Kiosk',  icon: '🏪', district: 'tools',    aspect: 535 / 512 },
+};
 
 export interface LevelInfo {
   level: 1 | 2 | 3 | 4 | 5;
@@ -67,9 +124,15 @@ const LEVEL_TIERS: ReadonlyArray<{
   { level: 5, min: 2500, next: null, title_en: 'Flagship Tower',  title_zh: '地标旗舰' },
 ];
 
-export const VALID_ARCHETYPES: ReadonlySet<BuildingArchetype> = new Set([
-  'starter', 'tool', 'game', 'content', 'flagship',
-]);
+export const VALID_ARCHETYPES: ReadonlySet<BuildingArchetype> = new Set(BUILDING_STYLES);
+
+/** Normalize raw/legacy archetype string (e.g. v1 'game' -> 'arcade'). */
+export function normalizeArchetype(raw?: string | null): BuildingArchetype | null {
+  if (!raw) return null;
+  const k = String(raw).trim().toLowerCase();
+  if (k === 'game') return 'arcade';
+  return VALID_ARCHETYPES.has(k as BuildingArchetype) ? (k as BuildingArchetype) : null;
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -109,7 +172,17 @@ export function computeSiteLevel(visitors: number): LevelInfo {
   };
 }
 
-function stableHash(s: string): number {
+/** Subtle architectural scale factor per level (Lv.1 0.94x -> Lv.5 1.16x; Core #1 Flagship 1.18x). */
+export function levelScaleFor(level: number, isFlagshipCore = false): number {
+  if (isFlagshipCore) return 1.18;
+  if (level >= 5) return 1.16;
+  if (level === 4) return 1.10;
+  if (level === 3) return 1.04;
+  if (level === 2) return 0.99;
+  return 0.94;
+}
+
+export function stableHash(s: string): number {
   let h = 2166136261;
   for (let i = 0; i < s.length; i++) {
     h ^= s.charCodeAt(i);
@@ -118,29 +191,149 @@ function stableHash(s: string): number {
   return h >>> 0;
 }
 
-const GAME_RE = /\b(game|play|arcade|wrapped|squad|music|quiz|party|fun|club|social|chat|arena|chess|puzzle|sim|trivia|quiz|stream|live|meme)\b|wrapped|arcade|squad|game|play/i;
-const CONTENT_RE = /\b(blog|news|docs|wiki|book|read|write|note|notes|journal|craft|story|guide|post|press|mag|media|motif|smith|atelier|gallery|art|design|font|icon|template|directory|list|curated)\b|motif|blog|docs|wiki|book|craft/i;
-const TOOL_RE = /\b(tool|studio|compress|compressor|convert|converter|img|image|photo|camera|pdf|calc|edit|editor|maker|gen|ai|dev|api|app|util|redo|file|clip|cut|crop|scan|json|code|analytics|pvuv|dash|metric|check|test|minify|resize|upscale)\b|imgredo|compress|convert|tool|studio|analytics|pvuv/i;
+// Ordered semantic matchers (never collapsed by Lv.1!)
+const RACING_RE  = /dragbike|racing|\brace\b|\bcar\b|\bmoto\b|drift|speed/i;
+const CHALET_RE  = /selten|alpine|chalet|cabin|vintage|travel|\bhouse\b/i;
+const MUSIC_RE   = /\brap\b|rapvideo|music|audio|\bbeat\b|\bsong\b|podcast|sound/i;
+const CINEMA_RE  = /video|animate|scene|movie|cinema|\bfilm\b|removebg|removebackground/i;
+const PUZZLE_RE  = /word|\bdle\b|dlearena|puzzle|crossword|trivia|quiz|farflung/i;
+const GALLERY_RE = /motif|\bart\b|pixel|gallery|design|\bicon\b|\bdraw\b|\bsvg\b|craft/i;
+const BANK_RE    = /retire|\bbank\b|finance|money|\bcalc\b|invest|\btax\b|wealth|growth/i;
+const CONTENT_RE = /eulogy|\bblog\b|\bnews\b|\bbook\b|story|write|\bdoc\b|docs|wiki|guide/i;
+const STARTER_RE = /compress|\bfile\b|\bzip\b|\btiny\b|\bmini\b|starter/i;
+const TOOL_RE    = /\bimg\b|imgredo|photo|redo|\bedit\b|\bpdf\b|convert|\btool\b|\bdev\b|\bapi\b|analytics|pvuv/i;
+const ARCADE_RE  = /game|\bplay\b|squad|blitz|classroom|arcade|krillion/i;
+
+const NON_FLAGSHIP_STYLES: ReadonlyArray<BuildingArchetype> = [
+  'arcade', 'racing', 'puzzle', 'cinema', 'music', 'gallery',
+  'bank', 'content', 'chalet', 'tool', 'starter',
+];
 
 /**
- * Smart building theme inference from level + name/domain semantics.
- * Users can override per site in localStorage via the card `⋯` menu.
+ * Semantic 12-archetype classifier based on domain & site name (NOT collapsed by Lv.1).
+ * Only #1 top flagship (or Lv.5) promotes to `flagship`.
  */
 export function inferBuildingArchetype(input: {
   site_id: string;
   name?: string;
   domains?: string[];
   level: number;
+  isTopFlagship?: boolean;
 }): BuildingArchetype {
-  if (input.level >= 5) return 'flagship';
+  if (input.isTopFlagship || input.level >= 5) return 'flagship';
+  return inferSemanticArchetype(input);
+}
+
+/** Pure domain/name semantic archetype without flagship promotion (useful for district routing). */
+export function inferSemanticArchetype(input: {
+  site_id: string;
+  name?: string;
+  domains?: string[];
+}): BuildingArchetype {
   const hay = `${input.name || ''} ${(input.domains || []).join(' ')}`.toLowerCase();
-  if (input.level <= 1) return 'starter';
-  if (GAME_RE.test(hay)) return 'game';
+  if (RACING_RE.test(hay)) return 'racing';
+  if (CHALET_RE.test(hay)) return 'chalet';
+  if (MUSIC_RE.test(hay)) return 'music';
+  if (CINEMA_RE.test(hay)) return 'cinema';
+  if (PUZZLE_RE.test(hay)) return 'puzzle';
+  if (GALLERY_RE.test(hay)) return 'gallery';
+  if (BANK_RE.test(hay)) return 'bank';
   if (CONTENT_RE.test(hay)) return 'content';
+  if (STARTER_RE.test(hay)) return 'starter';
   if (TOOL_RE.test(hay)) return 'tool';
-  // Deterministic visual diversity across sites without explicit keyword matches
-  const palette: BuildingArchetype[] = ['tool', 'game', 'content', 'starter'];
-  return palette[stableHash(input.site_id || input.name || 'site') % palette.length];
+  if (ARCADE_RE.test(hay)) return 'arcade';
+  // Deterministic visual variety across all 11 non-flagship styles
+  return NON_FLAGSHIP_STYLES[stableHash(input.site_id || input.name || 'site') % NON_FLAGSHIP_STYLES.length];
+}
+
+/** Infer preferred Inner District for a site based on its semantic archetype. */
+export function inferDistrictId(input: {
+  site_id: string;
+  name?: string;
+  domains?: string[];
+  archetype?: BuildingArchetype | null;
+}): DistrictId {
+  const arch = (input.archetype && input.archetype !== 'flagship')
+    ? input.archetype
+    : inferSemanticArchetype(input);
+  const meta = BUILDING_STYLE_META[arch];
+  return meta && meta.district !== 'core' ? meta.district : 'tools';
+}
+
+const DISTRICT_FALLBACK_ORDER: Record<DistrictId, ReadonlyArray<BuildingArchetype>> = {
+  core:     ['flagship', 'bank', 'gallery', 'cinema', 'content', 'arcade', 'tool', 'chalet', 'puzzle', 'music', 'racing', 'starter'],
+  games:    ['arcade', 'racing', 'puzzle', 'music', 'cinema', 'gallery', 'chalet', 'tool', 'starter', 'content', 'bank'],
+  creative: ['cinema', 'music', 'gallery', 'puzzle', 'chalet', 'content', 'tool', 'arcade', 'racing', 'bank', 'starter'],
+  content:  ['bank', 'content', 'chalet', 'gallery', 'puzzle', 'music', 'tool', 'cinema', 'starter', 'arcade', 'racing'],
+  tools:    ['tool', 'starter', 'bank', 'gallery', 'cinema', 'content', 'chalet', 'puzzle', 'music', 'racing', 'arcade'],
+};
+
+export interface AntiCloneLotInput {
+  lotId: string;
+  siteId: string;
+  blockId: string;
+  districtId: DistrictId;
+  neighborLotIds: ReadonlyArray<string>;
+  priority: number;
+  preferredStyle: BuildingArchetype;
+  manualOverride?: BuildingArchetype | null;
+}
+
+/**
+ * Greedy Neighbor Anti-Cloning Pass:
+ *   - Higher-priority sites (higher traffic) lock their preferred style first.
+ *   - Manual user overrides (`localStorage`) are always respected verbatim.
+ *   - If an unlocked site's preferred style collides with any already-assigned neighbor
+ *     on the same block, deterministically pick the next visually distinct style
+ *     (preferring same-district architectural variety first).
+ */
+export function resolveTownBuildingStyles(
+  lots: ReadonlyArray<AntiCloneLotInput>,
+): Map<string, BuildingArchetype> {
+  const assigned = new Map<string, BuildingArchetype>();
+  const byLotId = new Map<string, AntiCloneLotInput>();
+  for (const lot of lots) byLotId.set(lot.lotId, lot);
+
+  // 1. Lock manual overrides first so auto-placed neighbors avoid cloning them too
+  for (const lot of lots) {
+    if (lot.manualOverride && VALID_ARCHETYPES.has(lot.manualOverride)) {
+      assigned.set(lot.lotId, lot.manualOverride);
+    }
+  }
+
+  // 2. Assign unlocked lots in descending priority order (highest traffic wins preferred style)
+  const unlocked = lots
+    .filter((l) => !assigned.has(l.lotId))
+    .sort((a, b) => (b.priority - a.priority) || a.siteId.localeCompare(b.siteId));
+
+  for (const lot of unlocked) {
+    const usedByNeighbors = new Set<BuildingArchetype>();
+    for (const nId of lot.neighborLotIds) {
+      const nb = byLotId.get(nId);
+      if (!nb || nb.blockId !== lot.blockId) continue;
+      const st = assigned.get(nId);
+      if (st) usedByNeighbors.add(st);
+    }
+
+    if (!usedByNeighbors.has(lot.preferredStyle)) {
+      assigned.set(lot.lotId, lot.preferredStyle);
+      continue;
+    }
+
+    // Rotate candidate list slightly per site_id so tie-breakers look varied across blocks
+    const baseOrder = DISTRICT_FALLBACK_ORDER[lot.districtId] || NON_FLAGSHIP_STYLES;
+    const h = stableHash(lot.siteId);
+    // Keep the top 3 same-district styles first, then rotate the rest deterministically
+    const head = baseOrder.slice(0, 3);
+    const tail = baseOrder.slice(3);
+    const rot = tail.length ? h % tail.length : 0;
+    const candidates = [...head, ...tail.slice(rot), ...tail.slice(0, rot)];
+
+    const pick = candidates.find((c) => !usedByNeighbors.has(c)) || lot.preferredStyle;
+    assigned.set(lot.lotId, pick);
+  }
+
+  return assigned;
 }
 
 /** Score Core Web Vitals on a 0–100 scale using Google's CWV thresholds. */
@@ -260,12 +453,10 @@ export function computeBusinessGrade(input: BusinessGradeInput): BusinessGradeRe
   let engagement: number | null = null;
   if (uv > 0 || humanPv > 0) {
     const ppv = humanPv / Math.max(uv, 1);
-    // 1.0 pv/uv -> 66, 1.8 -> 80, 3.0+ -> 94
     const depthScore = clamp(54 + Math.min(ppv, 3.5) * 12, 50, 96);
     const pieces: number[] = [depthScore];
 
     if (input.bounce_rate != null && Number.isFinite(input.bounce_rate)) {
-      // 30% bounce -> 88, 60% bounce -> 70, 90% bounce -> 52
       const bScore = clamp(106 - input.bounce_rate * 60, 42, 98);
       pieces.push(bScore);
     }
@@ -320,7 +511,6 @@ export function computeStreetGrade(
   let weightSum = 0;
   let scoreSum = 0;
   for (const s of active) {
-    // Log-dampened traffic weighting so one mega-site doesn't completely drown smaller storefronts
     const w = 1 + Math.log10(Math.max(1, s.visitors || s.pageviews || 1));
     weightSum += w;
     scoreSum += s.grade_score * w;

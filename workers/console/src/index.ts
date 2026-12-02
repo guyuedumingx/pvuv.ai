@@ -731,8 +731,8 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     return json(await sitesSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
   }
 
-  // Concept C: batched street-view summary in ONE fast call (visitors, bots, friction, hourly time-lapse, grade, level)
-  if (path === '/api/sites/street-summary' && request.method === 'GET') {
+  // Concept C / Site Town 2.0: batched street/town summary in ONE fast call (visitors, bots, friction, hourly24h, grade, level)
+  if ((path === '/api/sites/street-summary' || path === '/api/sites/street') && request.method === 'GET') {
     const rows = await env.DB.prepare(
       "SELECT site_id, name, allowed_domains, timezone FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest' ORDER BY created_at DESC",
     ).bind(user).all<{ site_id: string; name: string; allowed_domains: string | null; timezone: string | null }>();

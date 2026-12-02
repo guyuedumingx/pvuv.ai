@@ -166,8 +166,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     return json(await sitesSummary(env.DB, rows.results, url.searchParams.get('period')));
   }
 
-  // Concept C: batched street-view summary
-  if (url.pathname === '/v1/sites/street-summary') {
+  // Concept C / Site Town 2.0: batched street/town summary
+  if (url.pathname === '/v1/sites/street-summary' || url.pathname === '/v1/sites/street') {
     const caller = await authenticateRequest(request, env);
     assertScope(caller, 'read');
     const f = callerSiteSqlFilter(caller);
