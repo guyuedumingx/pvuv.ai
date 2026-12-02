@@ -32,7 +32,23 @@ export interface HourlyBucket {
   label: string;     // "00:00" .. "23:00"
   visitors: number;
   pageviews: number;
+  conversions: number;
   bots: number;
+}
+
+export interface Hourly24hAggregate {
+  hour: number;      // local clock hour 0..23
+  label: string;     // "00:00" .. "23:00"
+  visitors: number;
+  conversions: number;
+  bots: number;
+}
+
+export interface SiteSourceMix {
+  search: number;
+  ai: number;
+  direct: number;
+  other: number;
 }
 
 export interface StreetSiteSummary {
@@ -62,6 +78,7 @@ export interface StreetSiteSummary {
   };
   top_source: string | null;
   top_source_visitors: number;
+  source_mix: SiteSourceMix;
   hourly_visitors: HourlyBucket[];
   business_grade: BusinessGradeLetter;
   grade_score: number;
@@ -76,6 +93,7 @@ export interface StreetSummaryResponse {
   period: { token: string; start: string; end: string; sub_day: boolean };
   uv_approx: boolean;
   hourly_labels: string[];
+  hourly24h: Hourly24hAggregate[];
   totals: {
     visitors: number;
     pageviews: number;
@@ -162,7 +180,7 @@ interface SiteAcc {
   cls_sum: number; cls_n: number;
   inp_sum: number; inp_n: number;
   sources: Map<string, number>;
-  hourlyByClock: Array<{ visitors: number; pageviews: number; bots: number }>;
+  hourlyByClock: Array<{ visitors: number; pageviews: number; conversions: number; bots: number }>;
   hourOrder: Array<{ hour: number; label: string }>;
 }
 
@@ -176,9 +194,28 @@ function emptyAcc(meta: StreetSiteMeta, hourOrder: Array<{ hour: number; label: 
     bounce_num: 0, bounce_den: 0, dur_num: 0, dur_den: 0,
     lcp_sum: 0, lcp_n: 0, cls_sum: 0, cls_n: 0, inp_sum: 0, inp_n: 0,
     sources: new Map(),
-    hourlyByClock: Array.from({ length: 24 }, () => ({ visitors: 0, pageviews: 0, bots: 0 })),
+    hourlyByClock: Array.from({ length: 24 }, () => ({ visitors: 0, pageviews: 0, conversions: 0, bots: 0 })),
     hourOrder,
   };
+}
+
+const SEARCH_SRC_RE = /google|bing|duckduckgo|yahoo|baidu|yandex|ecosia|brave|startpage|qwant|sogou|so\.com|naver/i;
+const AI_SRC_RE = /chatgpt|openai|perplexity|claude|anthropic|gemini|copilot|deepseek|poe|phind|you\.com|kagi|grok|kimi|doubao|mistral/i;
+
+function classifySourceMix(sources: Map<string, number>): SiteSourceMix {
+  let search = 0;
+  let ai = 0;
+  let direct = 0;
+  let other = 0;
+  for (const [src, cnt] of sources.entries()) {
+    const n = Math.max(0, Number(cnt) || 0);
+    if (!n) continue;
+    if (src === '(direct)' || src === 'Direct') direct += n;
+    else if (AI_SRC_RE.test(src)) ai += n;
+    else if (SEARCH_SRC_RE.test(src)) search += n;
+    else other += n;
+  }
+  return { search, ai, direct, other };
 }
 
 /**
@@ -200,6 +237,7 @@ export async function sitesStreetSummary(
       period: { token, start: defaultPeriod.start, end: defaultPeriod.end, sub_day: !!defaultPeriod.subDay },
       uv_approx: false,
       hourly_labels: defaultHourOrder.map((x) => x.label),
+      hourly24h: defaultHourOrder.map((x) => ({ hour: x.hour, label: x.label, visitors: 0, conversions: 0, bots: 0 })),
       totals: {
         visitors: 0, pageviews: 0, blocked_bots: 0, human_share: null,
         goals_count: 0, revenue_total: 0, friction_count: 0,
@@ -383,14 +421,15 @@ export async function sitesStreetSummary(
             db.prepare(`
               SELECT site_id,
                 (CAST(((ts + ?) / 3600000) AS INTEGER) % 24) AS hour_slot,
-                COUNT(DISTINCT CASE WHEN verdict NOT IN ('bot','crawler') THEN visitor_id END) AS visitors,
-                COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS pageviews,
-                COALESCE(SUM(CASE WHEN verdict IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS bots
+                COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict NOT IN ('bot','crawler') THEN visitor_id END) AS visitors,
+                COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS pageviews,
+                COALESCE(SUM(CASE WHEN event NOT IN (${RESERVED_EVENTS_SQL}) AND verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS conversions,
+                COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS bots
               FROM ${table}
-              WHERE site_id IN (${marks}) AND ts >= ? AND ts < ? AND event = 'pageview'
+              WHERE site_id IN (${marks}) AND ts >= ? AND ts < ?
               GROUP BY site_id, hour_slot
             `).bind(offsetMs, ...ids, rawStartTs, rawEndTs).all<{
-              site_id: string; hour_slot: number; visitors: number; pageviews: number; bots: number;
+              site_id: string; hour_slot: number; visitors: number; pageviews: number; conversions: number; bots: number;
             }>(),
           ]);
 
@@ -419,6 +458,7 @@ export async function sitesStreetSummary(
             const slot = a.hourlyByClock[idx];
             slot.visitors += hr.visitors || 0;
             slot.pageviews += hr.pageviews || 0;
+            slot.conversions += hr.conversions || 0;
             slot.bots += hr.bots || 0;
           }
         })());
@@ -428,8 +468,26 @@ export async function sitesStreetSummary(
     }
   }
 
-  // Finalize per-site summaries + street totals
+  // Identify #1 top traffic site for flagship promotion in multi-site towns
+  let topSiteId: string | null = null;
+  let topSiteUv = 0;
+  for (const s of sites) {
+    const a = accMap.get(s.site_id)!;
+    if (a.uv > topSiteUv) {
+      topSiteUv = a.uv;
+      topSiteId = s.site_id;
+    }
+  }
+
+  // Finalize per-site summaries + street totals + hourly24h aggregate
   const outSites: StreetSiteSummary[] = [];
+  const hourly24h: Hourly24hAggregate[] = defaultHourOrder.map((ho) => ({
+    hour: ho.hour,
+    label: ho.label,
+    visitors: 0,
+    conversions: 0,
+    bots: 0,
+  }));
   let totVisitors = 0;
   let totPageviews = 0;
   let totHumanPv = 0;
@@ -457,6 +515,7 @@ export async function sitesStreetSummary(
       topSource = bestSrc[0];
       topSourceVisitors = bestSrc[1];
     }
+    const sourceMix = classifySourceMix(a.sources);
 
     const bounceRate = a.bounce_den > 0 ? a.bounce_num / a.bounce_den : null;
     const avgDurationMs = a.dur_den > 0 ? Math.round(a.dur_num / a.dur_den) : null;
@@ -497,16 +556,23 @@ export async function sitesStreetSummary(
       name: s.name,
       domains,
       level: levelInfo.level,
+      isTopFlagship: sites.length > 1 && topSiteId === s.site_id && topSiteUv > 0 && levelInfo.level >= 3,
     });
 
     const hourlyVisitors: HourlyBucket[] = a.hourOrder.map((ho, idx) => {
       const b = a.hourlyByClock[ho.hour];
+      if (hourly24h[idx]) {
+        hourly24h[idx].visitors += b.visitors;
+        hourly24h[idx].conversions += b.conversions;
+        hourly24h[idx].bots += b.bots;
+      }
       return {
         slot: idx,
         hour: ho.hour,
         label: ho.label,
         visitors: b.visitors,
         pageviews: b.pageviews,
+        conversions: b.conversions,
         bots: b.bots,
       };
     });
@@ -546,6 +612,7 @@ export async function sitesStreetSummary(
       },
       top_source: topSource,
       top_source_visitors: topSourceVisitors,
+      source_mix: sourceMix,
       hourly_visitors: hourlyVisitors,
       business_grade: gradeRes.grade,
       grade_score: gradeRes.score,
@@ -564,6 +631,7 @@ export async function sitesStreetSummary(
     period: { token, start: defaultPeriod.start, end: defaultPeriod.end, sub_day: !!defaultPeriod.subDay },
     uv_approx: uvApprox,
     hourly_labels: defaultHourOrder.map((x) => x.label),
+    hourly24h,
     totals: {
       visitors: totVisitors,
       pageviews: totPageviews,

@@ -14,6 +14,7 @@
   "scripts": {
     "postinstall": "node scripts/gen-config.mjs",
     "build:sdk": "npm run config:gen && node sdk/build.mjs",
+    "build:town": "node scripts/build-town-core.mjs",
     "config:gen": "node scripts/gen-config.mjs",
     "dev:ingest": "wrangler dev -c workers/ingest/wrangler.toml",
     "dev:consumer": "wrangler dev -c workers/consumer/wrangler.toml",

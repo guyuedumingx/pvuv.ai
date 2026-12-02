@@ -1592,7 +1592,9 @@ function resolveArchetype(raw: unknown, name: string, domains: string[]): SiteAr
   const s = String(raw ?? '').trim().toLowerCase();
   if (s === 'tool' || s === 'game' || s === 'content' || s === 'saas') return s;
   const inferred = inferBuildingArchetype({ site_id: 'new', name, domains, level: 3 });
-  if (inferred === 'tool' || inferred === 'game' || inferred === 'content') return inferred;
+  if (inferred === 'arcade' || inferred === 'racing' || inferred === 'puzzle') return 'game';
+  if (inferred === 'tool' || inferred === 'starter' || inferred === 'cinema' || inferred === 'music') return 'tool';
+  if (inferred === 'content' || inferred === 'gallery' || inferred === 'chalet' || inferred === 'bank') return 'content';
   return 'saas';
 }
 
