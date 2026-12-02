@@ -47,6 +47,7 @@ import { isValidTimezone } from '../../../shared/tz';
 import { zoneForDomains } from '../../../shared/cfedge';
 import { readCfToken, verifyCfToken, CF_TOKEN_KEY, CF_STATUS_KEY } from '../../cron/src/edge';
 import { runRetentionPurge, storageReport } from '../../cron/src/retention';
+import { backfillRollups } from '../../cron/src/rollup';
 import { CONFIG } from '../../../shared/config.gen';
 import { LlmError } from './llm';
 import { generateReport, type ReportLang } from './report';
@@ -611,6 +612,18 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   }
   if (request.method === 'POST' && path === '/api/storage/purge') {
     const summary = await runRetentionPurge({ DB: env.DB });
+    return json({ ok: summary.errors.length === 0, ...summary });
+  }
+  if (request.method === 'POST' && path === '/api/rollups/backfill') {
+    let body: { days?: string[]; site_id?: string; site_ids?: string[] } = {};
+    try { body = await request.json(); } catch { /* empty body defaults to local today + yesterday */ }
+    const siteIds = Array.isArray(body.site_ids)
+      ? body.site_ids.filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : (typeof body.site_id === 'string' && body.site_id ? [body.site_id] : undefined);
+    const days = Array.isArray(body.days)
+      ? body.days.filter((x): x is string => typeof x === 'string' && x.length > 0)
+      : undefined;
+    const summary = await backfillRollups(env.DB, { days, siteIds });
     return json({ ok: summary.errors.length === 0, ...summary });
   }
 

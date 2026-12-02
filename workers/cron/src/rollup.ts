@@ -18,33 +18,48 @@
  */
 
 import type { Env } from './index';
-import { localYMD, localDaySpan, addDays } from '../../../shared/tz';
+import {
+  localYMD, localDaySpan, addDays, dayStr, safeTimezone, parseDayStr, type LocalDaySpan,
+} from '../../../shared/tz';
 import { SESSION_IDLE_MS, SESSION_MAX_SPAN_MS } from '../../../shared/ids';
-
-/** Longest a session can possibly span: it is cut after 30 min idle and again
- *  at the site's midnight, so one day is an upper bound with slack. Used to
- *  bound session lookups to a window instead of a site's whole history. */
-
-/** Local hour up to which the hourly job still recomputes YESTERDAY. Ingest
- *  clamps ts to ±10 min and sessions close 30 min after their last event, so
- *  the previous day is final long before this; the margin is generous. */
-const SETTLE_HOURS = 2;
-
-/** Hour-of-day (0–23) at `ts` in an IANA timezone. */
-function localHour(ts: number, tz: string): number {
-  try {
-    // hourCycle 'h23', not hour12:false — the latter formats midnight as "24"
-    // on some ICU builds, which would skip the one run that matters most.
-    return Number(new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: '2-digit', hourCycle: 'h23' }).format(new Date(ts)));
-  } catch {
-    return new Date(ts).getUTCHours(); // unknown zone → UTC, same as localYMD's fallback
-  }
-}
 import { FLAG, FAKE_SEARCH_MASK, searchRefDomainSql } from '../../../shared/flags';
 import { monthSuffix, eventsTableName, eventsIndexDDL, ensureEventColumns, RESERVED_EVENTS_SQL } from '../../../shared/events';
 
-export async function runHourlyRollup(env: Env): Promise<void> {
-  const now = Date.now();
+/**
+ * Determine which local calendar days should be rolled up for a site at `now`.
+ *
+ * Always includes BOTH the site's local today AND local yesterday regardless of
+ * local hour or timezone (UTC-12..UTC+14), so crossing midnight in any non-UTC
+ * timezone (e.g. Asia/Shanghai at 16:00 UTC) or missing an early-morning run
+ * can never leave yesterday unrolled or stale. Also auto-heals local `today - 2`
+ * (48h lookback) when that day is missing from `rollup_site_daily` and the site
+ * already existed before that day ended.
+ */
+export function selectRollupDaysForSite(
+  now: number,
+  tz?: string | null,
+  opts?: { existingDays?: ReadonlySet<string>; createdAt?: number | null },
+): LocalDaySpan[] {
+  const zone = safeTimezone(tz);
+  const t = localYMD(now, zone);
+  const y = addDays(t.y, t.m0, t.d, -1);
+  const spans: LocalDaySpan[] = [
+    localDaySpan(zone, t.y, t.m0, t.d),
+    localDaySpan(zone, y.y, y.m0, y.d),
+  ];
+
+  if (opts?.existingDays) {
+    const d2 = addDays(t.y, t.m0, t.d, -2);
+    const d2Span = localDaySpan(zone, d2.y, d2.m0, d2.d);
+    const existedThen = opts.createdAt == null || opts.createdAt < d2Span.endTs;
+    if (existedThen && !opts.existingDays.has(d2Span.day)) {
+      spans.push(d2Span);
+    }
+  }
+  return spans;
+}
+
+export async function runHourlyRollup(env: Env, now = Date.now()): Promise<void> {
   const existing = await existingEventTables(env.DB);
   await ensurePartitionSchema(env, existing); // cheap + idempotent, every run
   await backfillHotColumnsOnce(env);          // one-time; no-op after the first run
@@ -53,31 +68,107 @@ export async function runHourlyRollup(env: Env): Promise<void> {
   const idleCutoff = now - SESSION_IDLE_MS;
 
   const sites = await env.DB
-    .prepare("SELECT site_id, COALESCE(timezone, 'UTC') AS timezone FROM sites WHERE status = 'active' AND deleted_at IS NULL")
-    .all<{ site_id: string; timezone: string }>();
+    .prepare("SELECT site_id, COALESCE(timezone, 'UTC') AS timezone, created_at FROM sites WHERE status = 'active' AND deleted_at IS NULL")
+    .all<{ site_id: string; timezone: string; created_at: number | null }>();
+
+  // One lightweight lookup of recent rollup_site_daily keys so any missing day
+  // within the 48h lookback (today - 2) is healed automatically.
+  const lookbackYmd = localYMD(now - 4 * 86_400_000, 'UTC');
+  const lookbackDay = dayStr(lookbackYmd.y, lookbackYmd.m0, lookbackYmd.d);
+  const existingDaysBySite = new Map<string, Set<string>>();
+  try {
+    const rolled = await env.DB
+      .prepare('SELECT site_id, day FROM rollup_site_daily WHERE day >= ?')
+      .bind(lookbackDay)
+      .all<{ site_id: string; day: string }>();
+    for (const r of rolled.results) {
+      let s = existingDaysBySite.get(r.site_id);
+      if (!s) {
+        s = new Set();
+        existingDaysBySite.set(r.site_id, s);
+      }
+      s.add(r.day);
+    }
+  } catch { /* non-fatal: today + yesterday still run unconditionally */ }
 
   for (const site of sites.results) {
-    const tz = site.timezone || 'UTC';
-    const t = localYMD(now, tz);
-    const days = [t];
-    // Yesterday only needs recomputing while it can still change, which is a
-    // bounded window rather than all day:
-    //   * ingest clamps an event's ts to within TS_TOLERANCE (10 min) of the
-    //     moment it arrives, so no event can join yesterday more than ~10 min
-    //     after local midnight;
-    //   * the zero-interaction pass needs yesterday's sessions to be closed,
-    //     which happens SESSION_IDLE (30 min) after its last event.
-    // Both are settled well before 02:00 local, so the runs after that were
-    // recomputing an unchangeable day — measured as roughly half of all the
-    // rollup's database work. The daily batch still rolls yesterday up for
-    // every site (a final, idempotent pass), so a missed run here cannot
-    // leave it stale either.
-    if (localHour(now, tz) <= SETTLE_HOURS) days.push(addDays(t.y, t.m0, t.d, -1));
-    for (const ymd of days) {
-      const span = localDaySpan(tz, ymd.y, ymd.m0, ymd.d);
-      await rollupSiteDay(env.DB, site.site_id, span.day, span.startTs, span.endTs, existing, idleCutoff);
+    const spans = selectRollupDaysForSite(now, site.timezone, {
+      existingDays: existingDaysBySite.get(site.site_id) ?? new Set(),
+      createdAt: site.created_at,
+    });
+    for (const span of spans) {
+      try {
+        await rollupSiteDay(env.DB, site.site_id, span.day, span.startTs, span.endTs, existing, idleCutoff);
+      } catch (err) {
+        // Isolate per-(site, day) failures so one transient error never aborts other sites.
+        console.error(`rollup: failed for ${site.site_id} ${span.day}`, err);
+      }
     }
   }
+}
+
+export interface BackfillRollupsResult {
+  sites_processed: number;
+  days_processed: number;
+  errors: string[];
+}
+
+/**
+ * Idempotent rollup backfill for one or more local calendar days across active
+ * sites (or a specific subset of site_ids), using each site's `sites.timezone`.
+ */
+export async function backfillRollups(
+  db: D1Database,
+  opts?: { days?: string[]; siteIds?: string[]; now?: number },
+): Promise<BackfillRollupsResult> {
+  const now = opts?.now ?? Date.now();
+  const idleCutoff = now - SESSION_IDLE_MS;
+  const existing = await existingEventTables(db);
+
+  const validDays: Array<{ y: number; m0: number; d: number }> = [];
+  if (opts?.days && opts.days.length > 0) {
+    const seen = new Set<string>();
+    for (const raw of opts.days.slice(0, 31)) {
+      const parsed = parseDayStr(raw.trim());
+      if (!parsed) continue;
+      const key = dayStr(parsed.y, parsed.m0, parsed.d);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      validDays.push(parsed);
+    }
+  }
+
+  let sql = "SELECT site_id, COALESCE(timezone, 'UTC') AS timezone FROM sites WHERE status = 'active' AND deleted_at IS NULL";
+  const binds: unknown[] = [];
+  if (opts?.siteIds && opts.siteIds.length > 0) {
+    const uniqueIds = [...new Set(opts.siteIds)];
+    sql += ` AND site_id IN (${uniqueIds.map(() => '?').join(',')})`;
+    binds.push(...uniqueIds);
+  }
+  const sites = await db.prepare(sql).bind(...binds).all<{ site_id: string; timezone: string }>();
+
+  let daysProcessed = 0;
+  const errors: string[] = [];
+  for (const site of sites.results) {
+    const zone = safeTimezone(site.timezone);
+    const spans = validDays.length > 0
+      ? validDays.map((ymd) => localDaySpan(zone, ymd.y, ymd.m0, ymd.d))
+      : selectRollupDaysForSite(now, zone);
+    for (const span of spans) {
+      try {
+        await rollupSiteDay(db, site.site_id, span.day, span.startTs, span.endTs, existing, idleCutoff);
+        daysProcessed++;
+      } catch (err) {
+        errors.push(`${site.site_id} ${span.day}: ${String(err)}`);
+      }
+    }
+  }
+
+  return {
+    sites_processed: sites.results.length,
+    days_processed: daysProcessed,
+    errors,
+  };
 }
 
 /**
@@ -293,6 +384,15 @@ export async function rollupSiteDay(
     `).bind(siteId, startTs, endTs, siteId, startTs - SESSION_MAX_SPAN_MS, endTs, idleCutoff));
   }
 
+  // Atomically clear prior rollup rows for this (site, day) inside the same
+  // D1 batch transaction before re-inserting, so timezone updates or days whose
+  // page/source set shrunk never leave zombie rows behind.
+  stmts.push(
+    db.prepare('DELETE FROM rollup_page_daily WHERE site_id = ? AND day = ?').bind(siteId, day),
+    db.prepare('DELETE FROM rollup_source_daily WHERE site_id = ? AND day = ?').bind(siteId, day),
+    db.prepare('DELETE FROM rollup_site_daily WHERE site_id = ? AND day = ?').bind(siteId, day),
+  );
+
   // --- rollup_page_daily ---------------------------------------------------
   const pageEv = eventSpan(tables, 'site_id, event, visitor_id, session_id, verdict, hostname, path, duration_ms', siteId, startTs, endTs);
   stmts.push(db.prepare(`
@@ -437,19 +537,22 @@ export async function rollupSiteDay(
 
   // --- visitor_daily (migration 0023): clean daily visitor activity for fast retention ---
   try {
-    await db.prepare(`
-      INSERT OR REPLACE INTO visitor_daily
-        (site_id, day, visitor_id, channel, entry_page, sessions, pageviews, conversions)
-      SELECT site_id, ?, visitor_id,
-        MIN(channel),
-        MIN(entry_page),
-        COUNT(*),
-        COALESCE(SUM(pageviews), 0),
-        0
-      FROM sessions
-      WHERE site_id = ? AND started_at >= ? AND started_at < ?
-        AND verdict NOT IN ('bot','crawler')
-      GROUP BY site_id, visitor_id
-    `).bind(day, siteId, startTs, endTs).run();
+    await db.batch([
+      db.prepare('DELETE FROM visitor_daily WHERE site_id = ? AND day = ?').bind(siteId, day),
+      db.prepare(`
+        INSERT OR REPLACE INTO visitor_daily
+          (site_id, day, visitor_id, channel, entry_page, sessions, pageviews, conversions)
+        SELECT site_id, ?, visitor_id,
+          MIN(channel),
+          MIN(entry_page),
+          COUNT(*),
+          COALESCE(SUM(pageviews), 0),
+          0
+        FROM sessions
+        WHERE site_id = ? AND started_at >= ? AND started_at < ?
+          AND verdict NOT IN ('bot','crawler')
+        GROUP BY site_id, visitor_id
+      `).bind(day, siteId, startTs, endTs),
+    ]);
   } catch { /* table optional prior to migration 0023 */ }
 }
