@@ -409,6 +409,75 @@ export const TOOLS = [
     description: 'Opt-in anonymous form abandonment funnel and per-field drop-off breakdown.',
     inputSchema: { type: 'object', properties: { ...siteArg, ...periodArg }, required: ['site_id'] },
   },
+  {
+    name: 'list_site_memos',
+    description: 'List per-site changelog memos, AI release records, and owner manual notes (pinned first, newest first).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg,
+        category: { type: 'string', enum: ['release', 'seo', 'content', 'ops', 'incident', 'note'] },
+        author_type: { type: 'string', enum: ['ai', 'human'] },
+        q: { type: 'string' },
+        limit: { type: 'number' },
+        offset: { type: 'number' },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'create_site_memo',
+    description: 'Record a structured site change/release memo after modifying or deploying a site (requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg,
+        title: { type: 'string' },
+        body: { type: 'string' },
+        category: { type: 'string', enum: ['release', 'seo', 'content', 'ops', 'incident', 'note'] },
+        author_type: { type: 'string', enum: ['ai', 'human'] },
+        author_name: { type: 'string' },
+        version: { type: 'string' },
+        url: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        occurred_at: { type: 'string' },
+        pinned: { type: 'boolean' },
+        also_annotate: { type: 'boolean' },
+      },
+      required: ['site_id', 'title'],
+    },
+  },
+  {
+    name: 'update_site_memo',
+    description: 'Update an existing site memo by memo_id (requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg,
+        memo_id: { type: 'string' },
+        title: { type: 'string' },
+        body: { type: 'string' },
+        category: { type: 'string', enum: ['release', 'seo', 'content', 'ops', 'incident', 'note'] },
+        author_type: { type: 'string', enum: ['ai', 'human'] },
+        author_name: { type: 'string' },
+        version: { type: 'string' },
+        url: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        occurred_at: { type: 'string' },
+        pinned: { type: 'boolean' },
+      },
+      required: ['site_id', 'memo_id'],
+    },
+  },
+  {
+    name: 'delete_site_memo',
+    description: 'Delete a site memo by memo_id (requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: { ...siteArg, memo_id: { type: 'string' } },
+      required: ['site_id', 'memo_id'],
+    },
+  },
 ];
 
 const P = (a) => a.period || '7d';
@@ -550,6 +619,38 @@ export async function callTool(name, a = {}) {
       return fmt(await api(`/v1/sites/${sid(a)}/auto_events`, { period: P(a), limit: a.limit }));
     case 'get_form_abandonment':
       return fmt(await api(`/v1/sites/${sid(a)}/forms`, { period: P(a) }));
+    case 'list_site_memos':
+      return fmt(await api(`/v1/sites/${sid(a)}/memos`, {
+        category: a.category, author_type: a.author_type, q: a.q, limit: a.limit ?? 30, offset: a.offset,
+      }));
+    case 'create_site_memo':
+      return fmt(await api(`/v1/sites/${sid(a)}/memos`, {}, {
+        method: 'POST',
+        body: {
+          title: a.title,
+          body: a.body,
+          category: a.category ?? 'release',
+          author_type: a.author_type ?? 'ai',
+          author_name: a.author_name ?? 'AI Agent',
+          version: a.version,
+          url: a.url,
+          tags: a.tags,
+          occurred_at: a.occurred_at,
+          pinned: a.pinned,
+          also_annotate: a.also_annotate ?? true,
+        },
+      }));
+    case 'update_site_memo': {
+      if (!a.memo_id) throw new Error('memo_id is required');
+      const payload = { ...a };
+      delete payload.site_id;
+      delete payload.memo_id;
+      return fmt(await api(`/v1/sites/${sid(a)}/memos/${encodeURIComponent(a.memo_id)}`, {}, { method: 'PATCH', body: payload }));
+    }
+    case 'delete_site_memo': {
+      if (!a.memo_id) throw new Error('memo_id is required');
+      return fmt(await api(`/v1/sites/${sid(a)}/memos/${encodeURIComponent(a.memo_id)}`, {}, { method: 'DELETE' }));
+    }
     default:
       throw new Error(`unknown tool: ${name}`);
   }

@@ -751,6 +751,7 @@ function renderSites() {
         <div class="menu-wrap">
           <button type="button" class="scard-more-btn" data-menu="${esc(s.site_id)}" aria-label="${te('Site actions')}" title="${te('Site actions')}">⋯</button>
           <div class="menu-pop" id="cmenu-${esc(s.site_id)}" hidden>
+            <a class="menu-item" href="/site.html?id=${encodeURIComponent(s.site_id)}#memos">📝 <span>${te('Memos')}</span></a>
             <button type="button" class="menu-item" data-act="embed" data-id="${esc(s.site_id)}">&lt;/&gt; <span>${te('Embed code')}</span></button>
             <button type="button" class="menu-item" data-act="share" data-id="${esc(s.site_id)}">🔗 <span>${te('Share link')}</span></button>
             <button type="button" class="menu-item" data-act="settings" data-id="${esc(s.site_id)}">⚙ <span>${te('Settings')}</span></button>

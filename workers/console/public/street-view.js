@@ -1982,6 +1982,7 @@
       +   '</div>'
       +   (!isSynthetic
             ? '<div class="drawer-quick-acts">'
+              + '<a href="/site.html?id=' + encodeURIComponent(siteId) + '#memos">📝 ' + te('Memos') + '</a>'
               + '<button type="button" data-dr-act="embed">&lt;/&gt; ' + te('Embed code') + '</button>'
               + '<button type="button" data-dr-act="share">' + te('Share link') + '</button>'
               + '<button type="button" data-dr-act="settings">' + te('Settings') + '</button>'

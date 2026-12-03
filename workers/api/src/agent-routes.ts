@@ -30,6 +30,12 @@ import {
   type OptimizationItemRow,
   type AlertRuleRow,
 } from './agent-collab';
+import {
+  listSiteMemos,
+  createSiteMemo,
+  updateSiteMemo,
+  deleteSiteMemo,
+} from './site-memos';
 import { ApiError } from './queries';
 
 export interface AgentRouteEnv extends AuthEnv {
@@ -499,6 +505,73 @@ export async function handleAgentRoutes(
       const updated = await verifyOptimizationItem(db, item, now, fetch, false);
       await recordAgentAudit(db, caller, 'api:verify_optimization', siteId, `${optId} → ${updated.status} (${updated.delta_pct ?? 0}%)`, 'ok', now);
       return json(updated);
+    }
+
+    return json({ error: 'method not allowed' }, 405);
+  }
+
+  // 6e. Site Memos (per-site changelog, AI release logs & owner manual notes)
+  const memoMatch = sub.match(/^\/sites\/([A-Za-z0-9_-]{3,24})\/memos(?:\/([A-Za-z0-9_-]{4,48}))?$/);
+  if (memoMatch) {
+    const [, siteId, memoId] = memoMatch;
+    const caller = await authenticateRequest(request, env, now);
+
+    if (request.method === 'GET' && !memoId) {
+      await authorizeSiteCaller(db, caller, siteId, 'read');
+      const limitRaw = url.searchParams.get('limit');
+      const offsetRaw = url.searchParams.get('offset');
+      return json(await listSiteMemos(db, siteId, {
+        category: url.searchParams.get('category'),
+        author_type: url.searchParams.get('author_type'),
+        q: url.searchParams.get('q'),
+        limit: limitRaw !== null ? parseInt(limitRaw, 10) : 50,
+        offset: offsetRaw !== null ? parseInt(offsetRaw, 10) : 0,
+      }));
+    }
+
+    if (request.method === 'POST' && !memoId) {
+      await authorizeSiteCaller(db, caller, siteId, 'annotate');
+      const body = await readJsonBody(request);
+      const isHumanCaller = caller.kind === 'session';
+      const created = await createSiteMemo(db, siteId, body, {
+        category: 'note',
+        author_type: isHumanCaller ? 'human' : 'ai',
+        author_name: isHumanCaller ? '' : caller.keyName,
+        also_annotate: false,
+      }, now);
+      await recordAgentAudit(
+        db,
+        caller,
+        'api:create_site_memo',
+        siteId,
+        `${created.id} [${created.category}/${created.author_type}] ${created.title}`,
+        'ok',
+        now,
+      );
+      return json(created, 201);
+    }
+
+    if ((request.method === 'PATCH' || request.method === 'PUT') && memoId) {
+      await authorizeSiteCaller(db, caller, siteId, 'annotate');
+      const body = await readJsonBody(request);
+      const updated = await updateSiteMemo(db, siteId, memoId, body, now);
+      await recordAgentAudit(
+        db,
+        caller,
+        'api:update_site_memo',
+        siteId,
+        `${memoId} [${updated.category}] ${updated.title}`,
+        'ok',
+        now,
+      );
+      return json(updated);
+    }
+
+    if (request.method === 'DELETE' && memoId) {
+      await authorizeSiteCaller(db, caller, siteId, 'annotate');
+      const deleted = await deleteSiteMemo(db, siteId, memoId);
+      await recordAgentAudit(db, caller, 'api:delete_site_memo', siteId, `deleted ${memoId}`, 'ok', now);
+      return json(deleted);
     }
 
     return json({ error: 'method not allowed' }, 405);

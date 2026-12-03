@@ -496,3 +496,26 @@ CREATE TABLE backup_snapshots (
   created_at   INTEGER NOT NULL
 );
 CREATE INDEX idx_backup_site_day ON backup_snapshots(site_id, snapshot_day);
+
+-- site memos (migration 0026)
+CREATE TABLE site_memos (
+  id            TEXT PRIMARY KEY,
+  site_id       TEXT NOT NULL,
+  title         TEXT NOT NULL,
+  body          TEXT NOT NULL DEFAULT '',
+  category      TEXT NOT NULL DEFAULT 'note',
+  author_type   TEXT NOT NULL DEFAULT 'human',
+  author_name   TEXT NOT NULL DEFAULT '',
+  version       TEXT DEFAULT '',
+  url           TEXT DEFAULT '',
+  tags          TEXT DEFAULT '[]',
+  occurred_at   TEXT NOT NULL,
+  pinned        INTEGER NOT NULL DEFAULT 0,
+  annotation_id TEXT DEFAULT NULL,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+CREATE INDEX idx_site_memos_list
+  ON site_memos(site_id, pinned DESC, occurred_at DESC, created_at DESC);
+CREATE INDEX idx_site_memos_filter
+  ON site_memos(site_id, category, author_type, occurred_at DESC);

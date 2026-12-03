@@ -69,6 +69,7 @@ const ALLOWED_REAL_TABLES = new Set([
   'gsc_daily_metrics',
   'saved_segments',
   'backup_snapshots',
+  'site_memos',
 ]);
 
 /** Friendly aliases mapped to canonical real tables (or virtual `events`). */
@@ -633,6 +634,12 @@ export async function getSchemaCatalog(db: D1Database, siteId: string) {
         kind: 'table',
         description: 'Timeline markers (release | marketing | incident | note).',
         columns: ['id', 'event_date (YYYY-MM-DD)', 'title', 'category', 'url', 'created_at'],
+      },
+      {
+        name: 'site_memos',
+        kind: 'table',
+        description: 'Per-site changelog memos, AI release records, and owner manual notes.',
+        columns: ['id', 'title', 'body', 'category', 'author_type', 'author_name', 'version', 'url', 'tags (JSON)', 'occurred_at', 'pinned', 'annotation_id', 'created_at', 'updated_at'],
       },
       {
         name: 'funnels',

@@ -1354,8 +1354,13 @@ main.town-wide {
   flex-wrap: wrap;
 }
 
-.drawer-quick-acts button {
+.drawer-quick-acts button,
+.drawer-quick-acts a {
   flex: 1 1 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   min-height: 28px;
   padding: 4px 8px;
   border-radius: 8px;
@@ -1365,12 +1370,15 @@ main.town-wide {
   font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
+  text-decoration: none;
 }
 
-.drawer-quick-acts button:hover {
+.drawer-quick-acts button:hover,
+.drawer-quick-acts a:hover {
   background: var(--surface-2);
   border-color: var(--border-3);
   color: var(--text);
+  text-decoration: none;
 }
 
 .drawer-quick-acts button.danger {

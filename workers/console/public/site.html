@@ -190,8 +190,9 @@
 
   /* first-run */
   .onboard { margin: 0 0 18px; border-color: var(--info-border); background: var(--surface); }
-  body.onboarding main > :not(#onboard):not(.secnav) { display: none; }
-  body.onboarding .secnav { visibility: hidden; }
+  body.onboarding:not(.viewing-memos) main > :not(#onboard):not(.secnav) { display: none; }
+  body.onboarding:not(.viewing-memos) .secnav { visibility: hidden; }
+  body.onboarding.viewing-memos #onboard { display: none; }
 
   /* mobile */
   .mcards { display: none; }
@@ -424,6 +425,7 @@
     <div class="seg-pop" id="segPop" hidden></div>
   </div>
   <button type="button" class="btn sm" id="segCompareBtn" title="Compare two segments side by side" data-i18n-title="Compare two segments side by side">⚖ <span data-i18n="Compare segments">Compare segments</span></button>
+  <button type="button" class="btn sm memos-hdr-btn" id="memosNavBtn" title="Site memos & changelog (shortcut: m)" data-i18n-title="Site memos & changelog">📝 <span data-i18n="Memos">Memos</span><span class="memo-nav-cnt" id="memosNavBadge" hidden>0</span></button>
   <div class="hdr-right">
     <button type="button" class="anom-btn" id="anomBadge" hidden title="Anomalies & alerts" data-i18n-title="Anomalies & alerts">⚠ <span id="anomCount">0</span></button>
     <button type="button" class="btn sm cmp-btn" id="compareBtn" title="Compare with previous period" data-i18n-title="Compare with previous period">⇄ <span data-i18n="Compare">Compare</span></button>
@@ -823,6 +825,11 @@
     <div class="panel" id="aiReport"><p class="loading" data-i18n="loading…">loading…</p></div>
     <div id="aiOptLedger" style="margin-top:16px"></div>
   </section>
+
+  <!-- ══ 9. SITE MEMOS (standalone per-site changelog & owner notes) ═════ -->
+  <section class="sec" data-sec="memos" hidden>
+    <div id="memosRoot"><div class="panel"><p class="loading" data-i18n="loading…">loading…</p></div></div>
+  </section>
 </main>
 
 <div class="modal" id="modal" hidden>
@@ -838,6 +845,7 @@
 <script src="/site-briefing.js"></script>
 <script src="/agent-collab.js"></script>
 <script src="/site-pro.js"></script>
+<script src="/site-memos.js"></script>
 <script>
 const site = new URLSearchParams(location.search).get('id');
 if (!site) location.href = '/sites.html';
@@ -1389,6 +1397,7 @@ function openShortcutsModal() {
   closePopovers();
   const rows = [
     ['1 – 9', 'Switch dashboard tabs'],
+    ['m', 'Open Site Memos'],
     ['/', 'Open site switcher & search'],
     ['f', 'Open Filter builder'],
     ['c', 'Toggle period comparison'],
@@ -1413,6 +1422,7 @@ document.addEventListener('keydown', (e) => {
     const pop = document.getElementById('filterPop');
     pop.hidden = false; populateFilterSuggestions(); document.getElementById('fbVal').focus();
   } else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); load(); pollRealtime(); }
+  else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); showSection('memos'); }
   else if (/^[1-9]$/.test(e.key)) {
     const idx = Number(e.key) - 1;
     if (SECTION_ORDER[idx]) { e.preventDefault(); showSection(SECTION_ORDER[idx]); }
@@ -2283,11 +2293,11 @@ document.getElementById('dlCsvBtn').addEventListener('click', async () => {
   saveBlob(lines.join('\n'), 'text/csv;charset=utf-8', `pvuv-${site}-${activePeriod}-${stamp}.csv`);
 });
 
-// ── 9-tab navigation (with backward-compatible hash aliases) ───────────────
-const SECTION_ORDER = ['overview', 'behavior', 'growth', 'funnel', 'experiments', 'suspicious', 'adguard', 'vitals', 'ai'];
+// ── 10-tab navigation (9 analytics tabs + standalone Site Memos) ───────────
+const SECTION_ORDER = ['overview', 'behavior', 'growth', 'funnel', 'experiments', 'suspicious', 'adguard', 'vitals', 'ai', 'memos'];
 const SEC_LABEL = {
   overview: 'Overview', behavior: 'Behavior', growth: 'Growth', funnel: 'Funnel', experiments: 'Experiments',
-  suspicious: 'Suspicious', adguard: 'Ad protection', vitals: 'Web Vitals', ai: 'AI report',
+  suspicious: 'Suspicious', adguard: 'Ad protection', vitals: 'Web Vitals', ai: 'AI report', memos: 'Memos',
 };
 const LEGACY_HASH_ANCHOR = {
   sources: 'ov-sources-pages', audience: 'ov-geo-devices',
@@ -2326,6 +2336,9 @@ const SECTION_LOADERS = {
     await loadAiReport();
     if (window.PVAgent) window.PVAgent.renderOptimizationLedger(document.getElementById('aiOptLedger'), site, false);
   },
+  memos: async () => {
+    if (window.PVMemos) await window.PVMemos.load();
+  },
 };
 
 let activeSec = 'overview';
@@ -2335,13 +2348,21 @@ const secLoadedAt = new Map();
 function renderSecNav() {
   const ul = document.getElementById('secnav');
   ul.innerHTML = SECTION_ORDER
-    .map((sec) => `<li><a href="#${sec}" data-target="${sec}"${sec === activeSec ? ' class="active"' : ''}>${te(SEC_LABEL[sec] || sec)}</a></li>`)
+    .map((sec) => {
+      if (sec === 'memos') {
+        return `<li class="secnav-sep"><a href="#memos" data-target="memos" class="secnav-memos${sec === activeSec ? ' active' : ''}">📝 ${te(SEC_LABEL[sec] || sec)}<span class="memo-nav-cnt" hidden>0</span></a></li>`;
+      }
+      return `<li><a href="#${sec}" data-target="${sec}"${sec === activeSec ? ' class="active"' : ''}>${te(SEC_LABEL[sec] || sec)}</a></li>`;
+    })
     .join('');
   ul.querySelectorAll('a').forEach((a) => a.addEventListener('click', (e) => {
     e.preventDefault();
     showSection(a.dataset.target);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }));
+  const mBtn = document.getElementById('memosNavBtn');
+  if (mBtn) mBtn.classList.toggle('active', activeSec === 'memos');
+  if (window.PVMemos) window.PVMemos.refreshBadge();
 }
 
 async function showSection(sec, { push = true } = {}) {
@@ -2353,8 +2374,11 @@ async function showSection(sec, { push = true } = {}) {
   if (BEHAVIOR_SUB_HASH[sec]) { behaviorSub = BEHAVIOR_SUB_HASH[sec]; sec = 'behavior'; }
   if (!SECTION_LOADERS[sec]) sec = 'overview';
   activeSec = sec;
+  document.body.classList.toggle('viewing-memos', sec === 'memos');
   document.querySelectorAll('section.sec').forEach((el) => { el.hidden = el.dataset.sec !== sec; });
   document.querySelectorAll('#secnav a').forEach((a) => a.classList.toggle('active', a.dataset.target === sec));
+  const mBtn = document.getElementById('memosNavBtn');
+  if (mBtn) mBtn.classList.toggle('active', sec === 'memos');
   if (push) history.replaceState(null, '', '#' + (growthSeo ? 'seo' : sec));
   if (growthSeo && window.PVPro) {
     secLoadedAt.set('growth', dataGen);
@@ -2514,7 +2538,14 @@ function renderSwitchList(filter) {
     : `<div class="none">${te('No sites found')}</div>`;
   ul.querySelectorAll('li').forEach((li) => li.addEventListener('click', () => gotoSite(li.dataset.id)));
 }
-function gotoSite(id) { if (id && id !== site) location.href = '/site.html?id=' + encodeURIComponent(id); else closeSwitch(); }
+function gotoSite(id) {
+  if (id && id !== site) {
+    const hash = activeSec && activeSec !== 'overview' ? '#' + encodeURIComponent(activeSec) : '';
+    location.href = '/site.html?id=' + encodeURIComponent(id) + hash;
+  } else {
+    closeSwitch();
+  }
+}
 function openSwitch() {
   const pop = document.getElementById('switchPop');
   pop.hidden = false;
@@ -2602,6 +2633,12 @@ document.addEventListener('pvuv:theme', () => {
   if (window.PVModules && window.PVModules.rerenderTheme) window.PVModules.rerenderTheme();
 });
 
+document.getElementById('memosNavBtn').addEventListener('click', () => {
+  closePopovers();
+  showSection('memos');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+});
+
 restorePrefs();
 loadFilters();
 renderFilters();
@@ -2610,6 +2647,7 @@ window.PVModules.init(window.PVSiteCtx);
 window.PVDeep.init(window.PVSiteCtx);
 if (window.PVBriefing) window.PVBriefing.init(window.PVSiteCtx);
 if (window.PVPro) window.PVPro.init(window.PVSiteCtx);
+if (window.PVMemos) window.PVMemos.init(window.PVSiteCtx);
 
 loadBrand();
 window.PVI18N.mountSelect(document.getElementById('lang'));
@@ -2618,6 +2656,7 @@ window.PVI18N.applyStatic();
 document.addEventListener('pvuv:lang', () => {
   buildTabs(); populateControls(); renderFilters(); setTitle();
   if (window.PVBriefing) window.PVBriefing.rerender();
+  if (window.PVMemos) window.PVMemos.rerender();
   load(); pollRealtime(); loadAnomalies();
 });
 

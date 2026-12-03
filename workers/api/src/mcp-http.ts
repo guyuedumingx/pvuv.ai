@@ -39,6 +39,10 @@ import {
   gscKeywordFusion, importGscData, listSegments, upsertSegment, compareSegments,
   autoEventsAnalytics, formAbandonmentAnalytics,
 } from './pro-queries';
+import {
+  MEMO_CATEGORIES, MEMO_AUTHOR_TYPES,
+  listSiteMemos, createSiteMemo, updateSiteMemo, deleteSiteMemo,
+} from './site-memos';
 import type { AgentScope } from '../../../shared/agent-keys';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -560,6 +564,85 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
     requiredScope: 'read',
     inputSchema: { type: 'object', properties: { ...SITE_PROP, ...PERIOD_PROP }, required: ['site_id'] },
   },
+  {
+    name: 'list_site_memos',
+    description: 'List per-site changelog memos, AI release records, and owner manual notes (pinned first, newest first). Call before editing a site to review past changes and owner notes.',
+    requiredScope: 'read',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        category: { type: 'string', enum: [...MEMO_CATEGORIES], description: 'Filter by category (release | seo | content | ops | incident | note)' },
+        author_type: { type: 'string', enum: [...MEMO_AUTHOR_TYPES], description: 'Filter by author type (ai | human)' },
+        q: { type: 'string', description: 'Optional keyword search across title, body, version, tags, and author_name' },
+        limit: { type: 'number', description: 'Max memos to return (default 30, max 200)' },
+        offset: { type: 'number', description: 'Pagination offset (default 0)' },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'create_site_memo',
+    description: 'Record a structured site change/release memo after modifying or deploying a site (requires `annotate` scope). Optionally syncs a short marker to chart annotations (default true).',
+    requiredScope: 'annotate',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        title: { type: 'string', description: 'Concise summary of the change or memo (required, max 200 chars)' },
+        body: { type: 'string', description: 'Detailed multiline description: what changed, why, scope/impact, and what to monitor' },
+        category: { type: 'string', enum: [...MEMO_CATEGORIES], description: 'Memo category (default "release")' },
+        author_type: { type: 'string', enum: [...MEMO_AUTHOR_TYPES], description: 'Author source type: "ai" or "human" (default "ai")' },
+        author_name: { type: 'string', description: 'Display name of author/agent (default "AI Agent", e.g. 云端管家, Antigravity, Codex)' },
+        version: { type: 'string', description: 'Optional release version / tag / short git commit hash' },
+        url: { type: 'string', description: 'Optional live page URL, PR link, or commit URL (http:// or https://)' },
+        tags: { type: 'array', items: { type: 'string' }, description: 'Optional string tags for categorization' },
+        occurred_at: { type: 'string', description: 'Optional ISO-8601 timestamp (defaults to current UTC time)' },
+        pinned: { type: 'boolean', description: 'Pin memo to top of the site timeline (default false)' },
+        also_annotate: { type: 'boolean', description: 'Also add a short marker to the PV/UV trend chart annotations table (best-effort, default true)' },
+      },
+      required: ['site_id', 'title'],
+    },
+  },
+  {
+    name: 'update_site_memo',
+    description: 'Update an existing site memo (title, body, category, author_type, author_name, version, url, tags, occurred_at, pinned). Requires `annotate` scope.',
+    requiredScope: 'annotate',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        memo_id: { type: 'string', description: 'Memo ID (memo_...) to update' },
+        title: { type: 'string', description: 'Updated memo title' },
+        body: { type: 'string', description: 'Updated multiline memo body' },
+        category: { type: 'string', enum: [...MEMO_CATEGORIES] },
+        author_type: { type: 'string', enum: [...MEMO_AUTHOR_TYPES] },
+        author_name: { type: 'string' },
+        version: { type: 'string' },
+        url: { type: 'string' },
+        tags: { type: 'array', items: { type: 'string' } },
+        occurred_at: { type: 'string', description: 'ISO-8601 timestamp' },
+        pinned: { type: 'boolean' },
+      },
+      required: ['site_id', 'memo_id'],
+    },
+  },
+  {
+    name: 'delete_site_memo',
+    description: 'Delete a site memo by memo_id (requires `annotate` scope).',
+    requiredScope: 'annotate',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        memo_id: { type: 'string', description: 'Memo ID (memo_...) to delete' },
+      },
+      required: ['site_id', 'memo_id'],
+    },
+  },
 ];
 
 const TOOL_MAP = new Map(REMOTE_MCP_TOOLS.map((t) => [t.name, t]));
@@ -1006,6 +1089,45 @@ export async function executeMcpTool(
       case 'get_form_abandonment': {
         const { siteId, period } = await authSite();
         result = await formAbandonmentAnalytics(db, siteId, period, []);
+        break;
+      }
+
+      case 'list_site_memos': {
+        const { siteId } = await authSite();
+        result = await listSiteMemos(db, siteId, {
+          category: typeof args.category === 'string' ? args.category : null,
+          author_type: typeof args.author_type === 'string' ? args.author_type : null,
+          q: typeof args.q === 'string' ? args.q : null,
+          limit: typeof args.limit === 'number' ? args.limit : 30,
+          offset: typeof args.offset === 'number' ? args.offset : 0,
+        });
+        break;
+      }
+
+      case 'create_site_memo': {
+        const { siteId } = await authSite();
+        result = await createSiteMemo(db, siteId, args, {
+          category: 'release',
+          author_type: 'ai',
+          author_name: 'AI Agent',
+          also_annotate: true,
+        }, now);
+        break;
+      }
+
+      case 'update_site_memo': {
+        const { siteId } = await authSite();
+        const memoId = String(args.memo_id ?? '').trim();
+        if (!memoId) throw new ApiError(400, 'memo_id is required');
+        result = await updateSiteMemo(db, siteId, memoId, args, now);
+        break;
+      }
+
+      case 'delete_site_memo': {
+        const { siteId } = await authSite();
+        const memoId = String(args.memo_id ?? '').trim();
+        if (!memoId) throw new ApiError(400, 'memo_id is required');
+        result = await deleteSiteMemo(db, siteId, memoId);
         break;
       }
 
