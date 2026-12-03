@@ -638,8 +638,8 @@ export async function getSchemaCatalog(db: D1Database, siteId: string) {
       {
         name: 'site_memos',
         kind: 'table',
-        description: 'Per-site changelog memos, AI release records, and owner manual notes.',
-        columns: ['id', 'title', 'body', 'category', 'author_type', 'author_name', 'version', 'url', 'tags (JSON)', 'occurred_at', 'pinned', 'annotation_id', 'created_at', 'updated_at'],
+        description: 'Per-site change logs (entry_type="log") and reusable site knowledge cards (entry_type="knowledge").',
+        columns: ['id', 'entry_type', 'title', 'body', 'category', 'author_type', 'author_name', 'version', 'url', 'tags (JSON)', 'occurred_at', 'pinned', 'annotation_id', 'created_at', 'updated_at'],
       },
       {
         name: 'funnels',

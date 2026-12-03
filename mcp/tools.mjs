@@ -411,12 +411,13 @@ export const TOOLS = [
   },
   {
     name: 'list_site_memos',
-    description: 'List per-site changelog memos, AI release records, and owner manual notes (pinned first, newest first).',
+    description: 'List per-site change logs (entry_type="log") and reusable site knowledge cards (entry_type="knowledge"), pinned first, newest first.',
     inputSchema: {
       type: 'object',
       properties: {
         ...siteArg,
-        category: { type: 'string', enum: ['release', 'seo', 'content', 'ops', 'incident', 'note'] },
+        entry_type: { type: 'string', enum: ['all', 'log', 'knowledge'] },
+        category: { type: 'string', enum: ['release', 'seo', 'content', 'ops', 'incident', 'note', 'competitor', 'seo_strategy', 'audience', 'product', 'lesson', 'reference'] },
         author_type: { type: 'string', enum: ['ai', 'human'] },
         q: { type: 'string' },
         limit: { type: 'number' },
@@ -427,14 +428,15 @@ export const TOOLS = [
   },
   {
     name: 'create_site_memo',
-    description: 'Record a structured site change/release memo after modifying or deploying a site (requires annotate scope).',
+    description: 'Record a site change log (entry_type="log") or reusable site knowledge card (entry_type="knowledge"). Requires annotate scope.',
     inputSchema: {
       type: 'object',
       properties: {
         ...siteArg,
+        entry_type: { type: 'string', enum: ['log', 'knowledge'] },
         title: { type: 'string' },
         body: { type: 'string' },
-        category: { type: 'string', enum: ['release', 'seo', 'content', 'ops', 'incident', 'note'] },
+        category: { type: 'string', enum: ['release', 'seo', 'content', 'ops', 'incident', 'note', 'competitor', 'seo_strategy', 'audience', 'product', 'lesson', 'reference'] },
         author_type: { type: 'string', enum: ['ai', 'human'] },
         author_name: { type: 'string' },
         version: { type: 'string' },
@@ -449,15 +451,17 @@ export const TOOLS = [
   },
   {
     name: 'update_site_memo',
-    description: 'Update an existing site memo by memo_id (requires annotate scope).',
+    description: 'Update an existing site memo/knowledge card or incrementally append to body via append_body (requires annotate scope).',
     inputSchema: {
       type: 'object',
       properties: {
         ...siteArg,
         memo_id: { type: 'string' },
+        entry_type: { type: 'string', enum: ['log', 'knowledge'] },
         title: { type: 'string' },
         body: { type: 'string' },
-        category: { type: 'string', enum: ['release', 'seo', 'content', 'ops', 'incident', 'note'] },
+        append_body: { type: 'string' },
+        category: { type: 'string', enum: ['release', 'seo', 'content', 'ops', 'incident', 'note', 'competitor', 'seo_strategy', 'audience', 'product', 'lesson', 'reference'] },
         author_type: { type: 'string', enum: ['ai', 'human'] },
         author_name: { type: 'string' },
         version: { type: 'string' },
@@ -621,15 +625,18 @@ export async function callTool(name, a = {}) {
       return fmt(await api(`/v1/sites/${sid(a)}/forms`, { period: P(a) }));
     case 'list_site_memos':
       return fmt(await api(`/v1/sites/${sid(a)}/memos`, {
-        category: a.category, author_type: a.author_type, q: a.q, limit: a.limit ?? 30, offset: a.offset,
+        entry_type: a.entry_type, category: a.category, author_type: a.author_type, q: a.q, limit: a.limit ?? 30, offset: a.offset,
       }));
-    case 'create_site_memo':
+    case 'create_site_memo': {
+      const isKnowledge = a.entry_type === 'knowledge'
+        || ['competitor', 'seo_strategy', 'audience', 'product', 'lesson', 'reference'].includes(a.category);
       return fmt(await api(`/v1/sites/${sid(a)}/memos`, {}, {
         method: 'POST',
         body: {
+          entry_type: a.entry_type ?? (isKnowledge ? 'knowledge' : 'log'),
           title: a.title,
           body: a.body,
-          category: a.category ?? 'release',
+          category: a.category ?? (isKnowledge ? 'reference' : 'release'),
           author_type: a.author_type ?? 'ai',
           author_name: a.author_name ?? 'AI Agent',
           version: a.version,
@@ -637,9 +644,10 @@ export async function callTool(name, a = {}) {
           tags: a.tags,
           occurred_at: a.occurred_at,
           pinned: a.pinned,
-          also_annotate: a.also_annotate ?? true,
+          also_annotate: a.also_annotate ?? (isKnowledge ? false : true),
         },
       }));
+    }
     case 'update_site_memo': {
       if (!a.memo_id) throw new Error('memo_id is required');
       const payload = { ...a };

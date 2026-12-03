@@ -40,7 +40,7 @@ import {
   autoEventsAnalytics, formAbandonmentAnalytics,
 } from './pro-queries';
 import {
-  MEMO_CATEGORIES, MEMO_AUTHOR_TYPES,
+  MEMO_ENTRY_TYPES, MEMO_CATEGORIES, MEMO_AUTHOR_TYPES,
   listSiteMemos, createSiteMemo, updateSiteMemo, deleteSiteMemo,
 } from './site-memos';
 import type { AgentScope } from '../../../shared/agent-keys';
@@ -566,16 +566,17 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'list_site_memos',
-    description: 'List per-site changelog memos, AI release records, and owner manual notes (pinned first, newest first). Call before editing a site to review past changes and owner notes.',
+    description: 'List per-site change logs (`entry_type="log"`) and reusable long-term site knowledge cards (`entry_type="knowledge"`, e.g. competitor analysis, SEO strategy, audience insights, lessons) — pinned first, newest first. Call before editing a site to review history and accumulated site knowledge.',
     requiredScope: 'read',
     inputSchema: {
       type: 'object',
       properties: {
         ...SITE_PROP,
-        category: { type: 'string', enum: [...MEMO_CATEGORIES], description: 'Filter by category (release | seo | content | ops | incident | note)' },
+        entry_type: { type: 'string', enum: ['all', ...MEMO_ENTRY_TYPES], description: 'Filter by entry type: "all" (default) | "log" (change logs/memos) | "knowledge" (reusable site knowledge base)' },
+        category: { type: 'string', enum: [...MEMO_CATEGORIES], description: 'Filter by category. Log: release | seo | content | ops | incident | note. Knowledge: competitor | seo_strategy | audience | product | lesson | reference.' },
         author_type: { type: 'string', enum: [...MEMO_AUTHOR_TYPES], description: 'Filter by author type (ai | human)' },
         q: { type: 'string', description: 'Optional keyword search across title, body, version, tags, and author_name' },
-        limit: { type: 'number', description: 'Max memos to return (default 30, max 200)' },
+        limit: { type: 'number', description: 'Max entries to return (default 30, max 200)' },
         offset: { type: 'number', description: 'Pagination offset (default 0)' },
       },
       required: ['site_id'],
@@ -583,40 +584,43 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'create_site_memo',
-    description: 'Record a structured site change/release memo after modifying or deploying a site (requires `annotate` scope). Optionally syncs a short marker to chart annotations (default true).',
+    description: 'Create a site change log (`entry_type="log"`, default) OR a reusable per-site knowledge card (`entry_type="knowledge"`, supports Markdown headings/lists/tables). Requires `annotate` scope. When `entry_type="log"`, `also_annotate` defaults to `true`; when `entry_type="knowledge"`, `also_annotate` defaults to `false` so knowledge docs do not clutter chart release markers.',
     requiredScope: 'annotate',
     audited: true,
     inputSchema: {
       type: 'object',
       properties: {
         ...SITE_PROP,
-        title: { type: 'string', description: 'Concise summary of the change or memo (required, max 200 chars)' },
-        body: { type: 'string', description: 'Detailed multiline description: what changed, why, scope/impact, and what to monitor' },
-        category: { type: 'string', enum: [...MEMO_CATEGORIES], description: 'Memo category (default "release")' },
+        entry_type: { type: 'string', enum: [...MEMO_ENTRY_TYPES], description: '"log" (default: release/change memo) or "knowledge" (long-term site knowledge card; auto-inferred if a knowledge category is chosen)' },
+        title: { type: 'string', description: 'Concise title of the change log or knowledge card (required, max 200 chars)' },
+        body: { type: 'string', description: 'Detailed multiline content (supports Markdown headings, lists, bold, code, links & tables for knowledge cards; max 60,000 chars)' },
+        category: { type: 'string', enum: [...MEMO_CATEGORIES], description: 'Log categories: release (default for log) | seo | content | ops | incident | note. Knowledge categories: competitor | seo_strategy | audience | product | lesson | reference (default for knowledge).' },
         author_type: { type: 'string', enum: [...MEMO_AUTHOR_TYPES], description: 'Author source type: "ai" or "human" (default "ai")' },
         author_name: { type: 'string', description: 'Display name of author/agent (default "AI Agent", e.g. 云端管家, Antigravity, Codex)' },
         version: { type: 'string', description: 'Optional release version / tag / short git commit hash' },
-        url: { type: 'string', description: 'Optional live page URL, PR link, or commit URL (http:// or https://)' },
+        url: { type: 'string', description: 'Optional live page URL, PR link, commit URL, or competitor reference URL (http:// or https://)' },
         tags: { type: 'array', items: { type: 'string' }, description: 'Optional string tags for categorization' },
         occurred_at: { type: 'string', description: 'Optional ISO-8601 timestamp (defaults to current UTC time)' },
-        pinned: { type: 'boolean', description: 'Pin memo to top of the site timeline (default false)' },
-        also_annotate: { type: 'boolean', description: 'Also add a short marker to the PV/UV trend chart annotations table (best-effort, default true)' },
+        pinned: { type: 'boolean', description: 'Pin entry to top of the site view (default false)' },
+        also_annotate: { type: 'boolean', description: 'Also add a short marker to the PV/UV trend chart annotations table (best-effort; defaults to true for entry_type="log", false for entry_type="knowledge")' },
       },
       required: ['site_id', 'title'],
     },
   },
   {
     name: 'update_site_memo',
-    description: 'Update an existing site memo (title, body, category, author_type, author_name, version, url, tags, occurred_at, pinned). Requires `annotate` scope.',
+    description: 'Update an existing site memo or knowledge card (`entry_type`, `title`, `body`, `category`, `pinned`, etc.), OR pass `append_body` to incrementally append new findings/notes to the end of `body` with automatic blank-line separation without overwriting existing content. Requires `annotate` scope.',
     requiredScope: 'annotate',
     audited: true,
     inputSchema: {
       type: 'object',
       properties: {
         ...SITE_PROP,
-        memo_id: { type: 'string', description: 'Memo ID (memo_...) to update' },
-        title: { type: 'string', description: 'Updated memo title' },
-        body: { type: 'string', description: 'Updated multiline memo body' },
+        memo_id: { type: 'string', description: 'Memo / knowledge card ID (memo_...) to update' },
+        entry_type: { type: 'string', enum: [...MEMO_ENTRY_TYPES], description: 'Switch entry type between "log" and "knowledge"' },
+        title: { type: 'string', description: 'Updated title' },
+        body: { type: 'string', description: 'Replace full body text' },
+        append_body: { type: 'string', description: 'Incrementally append text/Markdown to the end of existing body (auto-separated by blank line) without overwriting prior content' },
         category: { type: 'string', enum: [...MEMO_CATEGORIES] },
         author_type: { type: 'string', enum: [...MEMO_AUTHOR_TYPES] },
         author_name: { type: 'string' },
@@ -1095,6 +1099,7 @@ export async function executeMcpTool(
       case 'list_site_memos': {
         const { siteId } = await authSite();
         result = await listSiteMemos(db, siteId, {
+          entry_type: typeof args.entry_type === 'string' ? args.entry_type : null,
           category: typeof args.category === 'string' ? args.category : null,
           author_type: typeof args.author_type === 'string' ? args.author_type : null,
           q: typeof args.q === 'string' ? args.q : null,
@@ -1107,6 +1112,7 @@ export async function executeMcpTool(
       case 'create_site_memo': {
         const { siteId } = await authSite();
         result = await createSiteMemo(db, siteId, args, {
+          entry_type: 'log',
           category: 'release',
           author_type: 'ai',
           author_name: 'AI Agent',

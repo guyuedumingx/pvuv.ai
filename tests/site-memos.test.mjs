@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { build } from 'esbuild';
@@ -148,24 +149,33 @@ async function seedSitesAndAuth(db, hmacKey = 'test-hmac-secret') {
   };
 }
 
-test('1. Migration 0026_site_memos.sql is strictly additive, idempotent, and creates expected schema & indexes', () => {
-  const sql = fs.readFileSync(path.resolve('migrations/0026_site_memos.sql'), 'utf8');
-  const sqlNoComments = sql.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
-  assert.doesNotMatch(sqlNoComments, /\bDROP\s+TABLE\b/i);
-  assert.doesNotMatch(sqlNoComments, /\bDROP\s+COLUMN\b/i);
+test('1. Migrations 0026_site_memos.sql + 0027_site_memos_knowledge.sql are strictly additive and build expected schema & indexes', () => {
+  const sql26 = fs.readFileSync(path.resolve('migrations/0026_site_memos.sql'), 'utf8');
+  const sql27 = fs.readFileSync(path.resolve('migrations/0027_site_memos_knowledge.sql'), 'utf8');
+  for (const sql of [sql26, sql27]) {
+    const noComments = sql.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.doesNotMatch(noComments, /\bDROP\s+TABLE\b/i);
+    assert.doesNotMatch(noComments, /\bDROP\s+COLUMN\b/i);
+  }
 
   const sqlite = new DatabaseSync(':memory:');
-  sqlite.exec(sql);
-  // Idempotent second execution
-  sqlite.exec(sql);
+  sqlite.exec(sql26);
+  // Seed a pre-0027 row to confirm ALTER TABLE backfills entry_type = 'log'
+  sqlite.prepare(
+    `INSERT INTO site_memos (id, site_id, title, body, category, author_type, author_name, occurred_at, pinned, created_at, updated_at)
+     VALUES ('memo_legacy01', 'siteA123', 'Legacy row', '', 'release', 'ai', 'Agent', '2026-12-01T00:00:00Z', 0, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')`,
+  ).run();
+  sqlite.exec(sql27);
 
   const cols = sqlite.prepare('PRAGMA table_info(site_memos)').all().map((r) => r.name);
-  assert.deepEqual(cols, [
-    'id', 'site_id', 'title', 'body', 'category', 'author_type', 'author_name',
-    'version', 'url', 'tags', 'occurred_at', 'pinned', 'annotation_id', 'created_at', 'updated_at',
-  ]);
+  assert.ok(cols.includes('entry_type'));
+  assert.ok(cols.includes('annotation_id'));
+  const legacy = sqlite.prepare("SELECT entry_type FROM site_memos WHERE id = 'memo_legacy01'").get();
+  assert.equal(legacy.entry_type, 'log');
+
   const idxs = sqlite.prepare('PRAGMA index_list(site_memos)').all().map((r) => r.name);
   assert.ok(idxs.includes('idx_site_memos_list'));
+  assert.ok(idxs.includes('idx_site_memos_entry_type'));
 });
 
 test('2. REST API CRUD (/api & /v1): site isolation, pinned ordering, filtering, search, validation & summary counts', async () => {
@@ -274,6 +284,8 @@ test('2. REST API CRUD (/api & /v1): site isolation, pinned ordering, filtering,
   assert.equal(listData.total, 3);
   assert.deepEqual(listData.summary, {
     total: 3,
+    log_count: 3,
+    knowledge_count: 0,
     ai_count: 2,
     human_count: 1,
     pinned_count: 1,
@@ -513,4 +525,185 @@ test('5. Console frontend hygiene: site.html nav & site-switcher hash sync, XSS 
   assert.match(memosJs, /\^https\?:\\\/\\\//);
   assert.match(css, /\.memo-timeline/);
   assert.match(css, /\.memo-card\.is-pinned/);
+  assert.match(css, /\.memo-kb-list/);
+  assert.match(css, /\.memo-md-table/);
+});
+
+test('6. Site Knowledge Base (entry_type=knowledge), append_body incremental accumulation & MCP support', async () => {
+  const db = createD1();
+  const HMAC_KEY = 'test-hmac-secret';
+  const auth = await seedSitesAndAuth(db, HMAC_KEY);
+  const env = { DB: db, HMAC_KEY, API_TOKEN: 'master-token' };
+
+  const mcpCall = async (token, method, params = {}) => {
+    const resp = await mod.handleMcpHttp(new Request('https://analytics.example.com/mcp', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+    }), env);
+    assert.equal(resp.status, 200);
+    return resp.json();
+  };
+
+  // 1. Create a knowledge card via MCP -> also_annotate MUST default to false (zero chart pollution!)
+  const kRpc = await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'create_site_memo',
+    arguments: {
+      site_id: 'siteA123',
+      entry_type: 'knowledge',
+      category: 'competitor',
+      title: 'Top 3 Competitor Playbook',
+      body: '## Overview\n| Competitor | Strategy |\n| --- | --- |\n| Rival A | Long-tail programmatic pages |',
+      author_name: '云端管家',
+      tags: ['competitor', 'seo'],
+    },
+  });
+  assert.ok(!kRpc.result.isError, kRpc.result.content[0].text);
+  const kCard = JSON.parse(kRpc.result.content[0].text);
+  assert.equal(kCard.entry_type, 'knowledge');
+  assert.equal(kCard.category, 'competitor');
+  assert.equal(kCard.annotation_id, null, 'knowledge entry must default also_annotate=false');
+
+  // 2. Create a second knowledge card omitting entry_type but passing knowledge category -> auto-infers knowledge & defaults also_annotate=false
+  const kInferRpc = await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'create_site_memo',
+    arguments: {
+      site_id: 'siteA123',
+      category: 'seo_strategy',
+      title: 'Keyword Cluster Strategy',
+      body: '- Target KD < 25 comparison terms',
+    },
+  });
+  assert.ok(!kInferRpc.result.isError);
+  const kInfer = JSON.parse(kInferRpc.result.content[0].text);
+  assert.equal(kInfer.entry_type, 'knowledge');
+  assert.equal(kInfer.annotation_id, null);
+
+  // 3. Create a regular log entry via MCP -> defaults entry_type='log' and also_annotate=true
+  const logRpc = await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'create_site_memo',
+    arguments: {
+      site_id: 'siteA123',
+      title: 'Deployed hero speed fix',
+      body: 'Preloaded LCP image',
+    },
+  });
+  const logCard = JSON.parse(logRpc.result.content[0].text);
+  assert.equal(logCard.entry_type, 'log');
+  assert.equal(logCard.category, 'release');
+  assert.ok(logCard.annotation_id, 'log entry via MCP defaults also_annotate=true');
+
+  // 4. Filter by entry_type=knowledge, entry_type=log, entry_type=all & verify summary counts
+  const listKnow = JSON.parse((await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'list_site_memos',
+    arguments: { site_id: 'siteA123', entry_type: 'knowledge' },
+  })).result.content[0].text);
+  assert.equal(listKnow.memos.length, 2);
+  assert.ok(listKnow.memos.every((m) => m.entry_type === 'knowledge'));
+  assert.equal(listKnow.summary.total, 3);
+  assert.equal(listKnow.summary.log_count, 1);
+  assert.equal(listKnow.summary.knowledge_count, 2);
+  assert.equal(listKnow.summary.filtered_total, 2);
+
+  const listLog = JSON.parse((await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'list_site_memos',
+    arguments: { site_id: 'siteA123', entry_type: 'log' },
+  })).result.content[0].text);
+  assert.equal(listLog.memos.length, 1);
+  assert.equal(listLog.memos[0].id, logCard.id);
+
+  // 5. Incremental append_body via MCP update_site_memo preserves original content & separates with blank line
+  const app1 = JSON.parse((await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'update_site_memo',
+    arguments: {
+      site_id: 'siteA123',
+      memo_id: kCard.id,
+      append_body: '### 2026-12-03 Update\n- Rival A launched a free calculator tool.',
+    },
+  })).result.content[0].text);
+  assert.ok(app1.body.startsWith('## Overview\n| Competitor | Strategy |'));
+  assert.ok(app1.body.includes('\n\n### 2026-12-03 Update\n- Rival A launched a free calculator tool.'));
+
+  // Second append accumulates without clobbering prior appends
+  const app2 = JSON.parse((await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'update_site_memo',
+    arguments: {
+      site_id: 'siteA123',
+      memo_id: kCard.id,
+      append_body: '- Counter-move: ship our interactive template gallery next week.',
+    },
+  })).result.content[0].text);
+  assert.ok(app2.body.includes('Rival A launched a free calculator tool.\n\n- Counter-move: ship our interactive template gallery next week.'));
+
+  // 6. Verify switching entry_type works via PATCH
+  const switched = JSON.parse((await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'update_site_memo',
+    arguments: {
+      site_id: 'siteA123',
+      memo_id: logCard.id,
+      entry_type: 'knowledge',
+      category: 'lesson',
+    },
+  })).result.content[0].text);
+  assert.equal(switched.entry_type, 'knowledge');
+  assert.equal(switched.category, 'lesson');
+});
+
+test('7. Lightweight Markdown renderer supports headings, lists, bold, code, links & GFM tables with strict XSS escaping', () => {
+  const memosJs = fs.readFileSync(path.resolve('workers/console/public/site-memos.js'), 'utf8');
+  const sandbox = { window: {} };
+  sandbox.window = sandbox;
+  vm.runInNewContext(memosJs, sandbox);
+  const renderMd = sandbox.PVMemos.renderMarkdown;
+  assert.equal(typeof renderMd, 'function');
+
+  const md = [
+    '# Competitor Matrix',
+    '',
+    'Key **insight** with *emphasis* and `LCP < 1.2s` plus [Docs](https://example.com/guide?a=1&b=2).',
+    '',
+    '| Site | Traffic | Strength |',
+    '| --- | ---: | --- |',
+    '| Alpha | 120k | **Programmatic SEO** |',
+    '| Beta | 45k | `Fast UX` |',
+    '',
+    '- Bullet one',
+    '- Bullet two',
+    '',
+    '1. Step one',
+    '2. Step two',
+    '',
+    '> Takeaway quote',
+    '',
+    '```js',
+    'const x = 1 < 2 && 3 > 0;',
+    '```',
+  ].join('\n');
+
+  const html = renderMd(md);
+  assert.match(html, /<h3 class="memo-md-h">Competitor Matrix<\/h3>/);
+  assert.match(html, /<strong>insight<\/strong>/);
+  assert.match(html, /<em>emphasis<\/em>/);
+  assert.match(html, /<code>LCP &lt; 1\.2s<\/code>/);
+  assert.match(html, /<a href="https:\/\/example\.com\/guide\?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">Docs<\/a>/);
+  assert.match(html, /<table class="memo-md-table"><thead><tr>/);
+  assert.match(html, /<td style="text-align:right">120k<\/td>/);
+  assert.match(html, /<ul class="memo-md-list"><li>Bullet one<\/li><li>Bullet two<\/li><\/ul>/);
+  assert.match(html, /<ol class="memo-md-list"><li>Step one<\/li><li>Step two<\/li><\/ol>/);
+  assert.match(html, /<blockquote class="memo-md-quote">Takeaway quote<\/blockquote>/);
+  assert.match(html, /<pre class="memo-md-pre"><code>const x = 1 &lt; 2 &amp;&amp; 3 &gt; 0;<\/code><\/pre>/);
+
+  // Strict XSS neutralization
+  const xssHtml = renderMd([
+    '<script>alert(1)</script>',
+    '<img src=x onerror="alert(2)">',
+    '[bad link](javascript:alert(3))',
+    '[bad data](data:text/html,<script>alert(4)</script>)',
+  ].join('\n\n'));
+  assert.doesNotMatch(xssHtml, /<script>/i);
+  assert.doesNotMatch(xssHtml, /<img\s/i);
+  assert.doesNotMatch(xssHtml, /javascript:/i);
+  assert.doesNotMatch(xssHtml, /data:text\/html/i);
+  assert.match(xssHtml, /&lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.match(xssHtml, /bad link/);
 });

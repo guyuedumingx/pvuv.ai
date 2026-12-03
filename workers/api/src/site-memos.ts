@@ -1,5 +1,7 @@
 /**
- * Site Memos: per-site changelog, AI release notes & owner manual memos.
+ * Site Memos & Knowledge Base: per-site changelog, AI release notes,
+ * owner manual memos, and reusable long-term site knowledge cards
+ * (competitor analysis, SEO strategy, audience insights, product decisions, lessons).
  *
  * Shared by:
  *   - Console REST API (`/api/sites/:siteId/memos`)
@@ -14,7 +16,10 @@
 import { ApiError, siteTimezone } from './queries';
 import { createAnnotation, type AnnotationRow } from './deep-queries';
 
-export const MEMO_CATEGORIES = [
+export const MEMO_ENTRY_TYPES = ['log', 'knowledge'] as const;
+export type MemoEntryType = (typeof MEMO_ENTRY_TYPES)[number];
+
+export const LOG_CATEGORIES = [
   'release',
   'seo',
   'content',
@@ -23,18 +28,38 @@ export const MEMO_CATEGORIES = [
   'note',
 ] as const;
 
+export const KNOWLEDGE_CATEGORIES = [
+  'competitor',
+  'seo_strategy',
+  'audience',
+  'product',
+  'lesson',
+  'reference',
+] as const;
+
+export const MEMO_CATEGORIES = [
+  ...LOG_CATEGORIES,
+  ...KNOWLEDGE_CATEGORIES,
+] as const;
+
+export type LogCategory = (typeof LOG_CATEGORIES)[number];
+export type KnowledgeCategory = (typeof KNOWLEDGE_CATEGORIES)[number];
 export type MemoCategory = (typeof MEMO_CATEGORIES)[number];
 
 export const MEMO_AUTHOR_TYPES = ['ai', 'human'] as const;
-
 export type MemoAuthorType = (typeof MEMO_AUTHOR_TYPES)[number];
 
+const ENTRY_TYPE_SET = new Set<string>(MEMO_ENTRY_TYPES);
 const CATEGORY_SET = new Set<string>(MEMO_CATEGORIES);
+const KNOWLEDGE_CATEGORY_SET = new Set<string>(KNOWLEDGE_CATEGORIES);
 const AUTHOR_TYPE_SET = new Set<string>(MEMO_AUTHOR_TYPES);
+
+const MAX_BODY_CHARS = 60000;
 
 export interface SiteMemoRow {
   id: string;
   site_id: string;
+  entry_type: string | null;
   title: string;
   body: string;
   category: string;
@@ -53,6 +78,7 @@ export interface SiteMemoRow {
 export interface SiteMemo {
   id: string;
   site_id: string;
+  entry_type: MemoEntryType;
   title: string;
   body: string;
   category: MemoCategory;
@@ -70,6 +96,8 @@ export interface SiteMemo {
 
 export interface SiteMemoSummary {
   total: number;
+  log_count: number;
+  knowledge_count: number;
   ai_count: number;
   human_count: number;
   pinned_count: number;
@@ -85,6 +113,7 @@ export interface ListSiteMemosResult {
 }
 
 export interface ListSiteMemosOptions {
+  entry_type?: string | null;
   category?: string | null;
   author_type?: string | null;
   q?: string | null;
@@ -93,6 +122,7 @@ export interface ListSiteMemosOptions {
 }
 
 export interface CreateSiteMemoInput {
+  entry_type?: unknown;
   title?: unknown;
   body?: unknown;
   category?: unknown;
@@ -107,6 +137,7 @@ export interface CreateSiteMemoInput {
 }
 
 export interface CreateSiteMemoDefaults {
+  entry_type?: MemoEntryType;
   category?: MemoCategory;
   author_type?: MemoAuthorType;
   author_name?: string;
@@ -114,8 +145,10 @@ export interface CreateSiteMemoDefaults {
 }
 
 export interface UpdateSiteMemoInput {
+  entry_type?: unknown;
   title?: unknown;
   body?: unknown;
+  append_body?: unknown;
   category?: unknown;
   author_type?: unknown;
   author_name?: unknown;
@@ -140,13 +173,38 @@ export function mapMemoCategoryToAnnotation(category: MemoCategory): AnnotationR
       return 'release';
     case 'seo':
     case 'ops':
+    case 'seo_strategy':
       return 'marketing';
     case 'incident':
       return 'incident';
     case 'note':
+    case 'competitor':
+    case 'audience':
+    case 'product':
+    case 'lesson':
+    case 'reference':
     default:
       return 'note';
   }
+}
+
+function parseEntryType(raw: unknown, fallback: MemoEntryType): MemoEntryType {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const s = String(raw).trim().toLowerCase();
+  if (!ENTRY_TYPE_SET.has(s)) {
+    throw new ApiError(400, `invalid entry_type: expected 'log' or 'knowledge'`);
+  }
+  return s as MemoEntryType;
+}
+
+function parseEntryTypeFilter(raw: string | null | undefined): MemoEntryType | null {
+  if (!raw || !raw.trim()) return null;
+  const s = raw.trim().toLowerCase();
+  if (s === 'all') return null;
+  if (!ENTRY_TYPE_SET.has(s)) {
+    throw new ApiError(400, `invalid entry_type filter: expected 'all', 'log', or 'knowledge'`);
+  }
+  return s as MemoEntryType;
 }
 
 function parseCategory(raw: unknown, fallback: MemoCategory): MemoCategory {
@@ -179,7 +237,7 @@ function normalizeUrl(raw: unknown): string {
 
 function normalizeBody(raw: unknown): string {
   if (raw === undefined || raw === null) return '';
-  return String(raw).replace(/\r\n?/g, '\n').slice(0, 20000);
+  return String(raw).replace(/\r\n?/g, '\n').slice(0, MAX_BODY_CHARS);
 }
 
 function normalizeShortText(raw: unknown, maxLen: number): string {
@@ -282,9 +340,13 @@ function escapeLike(q: string): string {
 }
 
 function rowToMemo(row: SiteMemoRow): SiteMemo {
+  const entryType: MemoEntryType = row.entry_type && ENTRY_TYPE_SET.has(row.entry_type)
+    ? (row.entry_type as MemoEntryType)
+    : 'log';
   return {
     id: row.id,
     site_id: row.site_id,
+    entry_type: entryType,
     title: row.title,
     body: row.body ?? '',
     category: CATEGORY_SET.has(row.category) ? (row.category as MemoCategory) : 'note',
@@ -312,6 +374,11 @@ export async function listSiteMemos(
   const where: string[] = ['site_id = ?'];
   const binds: unknown[] = [siteId];
 
+  const entryTypeFilter = parseEntryTypeFilter(opts.entry_type);
+  if (entryTypeFilter) {
+    where.push('entry_type = ?');
+    binds.push(entryTypeFilter);
+  }
   if (opts.category && opts.category.trim()) {
     const cat = parseCategory(opts.category, 'note');
     where.push('category = ?');
@@ -336,7 +403,7 @@ export async function listSiteMemos(
     const [listRes, filteredCountRow, summaryRow] = await Promise.all([
       db
         .prepare(
-          `SELECT id, site_id, title, body, category, author_type, author_name, version, url, tags, occurred_at, pinned, annotation_id, created_at, updated_at
+          `SELECT id, site_id, entry_type, title, body, category, author_type, author_name, version, url, tags, occurred_at, pinned, annotation_id, created_at, updated_at
            FROM site_memos
            WHERE ${whereSql}
            ORDER BY pinned DESC, occurred_at DESC, created_at DESC
@@ -352,6 +419,8 @@ export async function listSiteMemos(
         .prepare(
           `SELECT
              COUNT(*) AS total,
+             COALESCE(SUM(CASE WHEN entry_type = 'log' THEN 1 ELSE 0 END), 0) AS log_count,
+             COALESCE(SUM(CASE WHEN entry_type = 'knowledge' THEN 1 ELSE 0 END), 0) AS knowledge_count,
              COALESCE(SUM(CASE WHEN author_type = 'ai' THEN 1 ELSE 0 END), 0) AS ai_count,
              COALESCE(SUM(CASE WHEN author_type = 'human' THEN 1 ELSE 0 END), 0) AS human_count,
              COALESCE(SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END), 0) AS pinned_count
@@ -359,12 +428,21 @@ export async function listSiteMemos(
            WHERE site_id = ?`,
         )
         .bind(siteId)
-        .first<{ total: number; ai_count: number; human_count: number; pinned_count: number }>(),
+        .first<{
+          total: number;
+          log_count: number;
+          knowledge_count: number;
+          ai_count: number;
+          human_count: number;
+          pinned_count: number;
+        }>(),
     ]);
 
     const filteredTotal = Number(filteredCountRow?.cnt ?? 0);
     const summary: SiteMemoSummary = {
       total: Number(summaryRow?.total ?? 0),
+      log_count: Number(summaryRow?.log_count ?? 0),
+      knowledge_count: Number(summaryRow?.knowledge_count ?? 0),
       ai_count: Number(summaryRow?.ai_count ?? 0),
       human_count: Number(summaryRow?.human_count ?? 0),
       pinned_count: Number(summaryRow?.pinned_count ?? 0),
@@ -379,7 +457,6 @@ export async function listSiteMemos(
       summary,
     };
   } catch (err) {
-    // Graceful pre-migration fallback if site_memos table has not been created yet
     const msg = err instanceof Error ? err.message : String(err);
     if (/no such table/i.test(msg)) {
       return {
@@ -387,7 +464,15 @@ export async function listSiteMemos(
         total: 0,
         limit,
         offset,
-        summary: { total: 0, ai_count: 0, human_count: 0, pinned_count: 0, filtered_total: 0 },
+        summary: {
+          total: 0,
+          log_count: 0,
+          knowledge_count: 0,
+          ai_count: 0,
+          human_count: 0,
+          pinned_count: 0,
+          filtered_total: 0,
+        },
       };
     }
     throw err;
@@ -404,8 +489,21 @@ export async function createSiteMemo(
   const title = normalizeShortText(input.title, 200);
   if (!title) throw new ApiError(400, 'title is required');
 
+  const hasExplicitEntryType = input.entry_type !== undefined && input.entry_type !== null && String(input.entry_type).trim() !== '';
+  const hasExplicitCategory = input.category !== undefined && input.category !== null && String(input.category).trim() !== '';
+
+  // Validate explicit category early if supplied so we can infer entry_type when omitted
+  const preCategory = hasExplicitCategory ? parseCategory(input.category, 'note') : null;
+  const inferredEntryType: MemoEntryType = hasExplicitEntryType
+    ? parseEntryType(input.entry_type, defaults.entry_type ?? 'log')
+    : (preCategory && KNOWLEDGE_CATEGORY_SET.has(preCategory) ? 'knowledge' : (defaults.entry_type ?? 'log'));
+
+  const defaultCatForType: MemoCategory = inferredEntryType === 'knowledge'
+    ? 'reference'
+    : (defaults.category ?? 'note');
+  const category: MemoCategory = preCategory ?? defaultCatForType;
+
   const body = normalizeBody(input.body);
-  const category = parseCategory(input.category, defaults.category ?? 'note');
   const authorType = parseAuthorType(input.author_type, defaults.author_type ?? 'human');
   const authorName = normalizeShortText(
     input.author_name !== undefined && input.author_name !== null && String(input.author_name).trim() !== ''
@@ -418,7 +516,10 @@ export async function createSiteMemo(
   const tags = normalizeTags(input.tags);
   const occurred = parseOccurredAt(input.occurred_at, nowMs);
   const pinned = parseBoolFlag(input.pinned, false) ? 1 : 0;
-  const alsoAnnotate = parseBoolFlag(input.also_annotate, defaults.also_annotate ?? false);
+
+  // Knowledge entries default also_annotate=false so they never pollute release chart pins
+  const defaultAnnotate = inferredEntryType === 'knowledge' ? false : (defaults.also_annotate ?? false);
+  const alsoAnnotate = parseBoolFlag(input.also_annotate, defaultAnnotate);
 
   const id = genMemoId();
   const nowIso = new Date(nowMs).toISOString();
@@ -426,13 +527,14 @@ export async function createSiteMemo(
   await db
     .prepare(
       `INSERT INTO site_memos (
-         id, site_id, title, body, category, author_type, author_name,
+         id, site_id, entry_type, title, body, category, author_type, author_name,
          version, url, tags, occurred_at, pinned, annotation_id, created_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(
       id,
       siteId,
+      inferredEntryType,
       title,
       body,
       category,
@@ -480,6 +582,7 @@ export async function createSiteMemo(
   return {
     id,
     site_id: siteId,
+    entry_type: inferredEntryType,
     title,
     body,
     category,
@@ -505,7 +608,7 @@ export async function updateSiteMemo(
 ): Promise<SiteMemo> {
   const existing = await db
     .prepare(
-      `SELECT id, site_id, title, body, category, author_type, author_name, version, url, tags, occurred_at, pinned, annotation_id, created_at, updated_at
+      `SELECT id, site_id, entry_type, title, body, category, author_type, author_name, version, url, tags, occurred_at, pinned, annotation_id, created_at, updated_at
        FROM site_memos WHERE id = ? AND site_id = ?`,
     )
     .bind(memoId, siteId)
@@ -514,10 +617,19 @@ export async function updateSiteMemo(
   if (!existing) throw new ApiError(404, 'memo not found');
 
   const cur = rowToMemo(existing);
+  const entryType = input.entry_type !== undefined ? parseEntryType(input.entry_type, cur.entry_type) : cur.entry_type;
   const title = input.title !== undefined ? normalizeShortText(input.title, 200) : cur.title;
   if (!title) throw new ApiError(400, 'title is required');
 
-  const body = input.body !== undefined ? normalizeBody(input.body) : cur.body;
+  let body = input.body !== undefined ? normalizeBody(input.body) : cur.body;
+  if (input.append_body !== undefined && input.append_body !== null) {
+    const chunk = normalizeBody(input.append_body).trim();
+    if (chunk) {
+      const trimmedBase = body.replace(/\s+$/, '');
+      body = (trimmedBase ? `${trimmedBase}\n\n${chunk}` : chunk).slice(0, MAX_BODY_CHARS);
+    }
+  }
+
   const category = input.category !== undefined ? parseCategory(input.category, cur.category) : cur.category;
   const authorType = input.author_type !== undefined ? parseAuthorType(input.author_type, cur.author_type) : cur.author_type;
   const authorName = input.author_name !== undefined ? normalizeShortText(input.author_name, 80) : cur.author_name;
@@ -531,11 +643,12 @@ export async function updateSiteMemo(
   await db
     .prepare(
       `UPDATE site_memos
-       SET title = ?, body = ?, category = ?, author_type = ?, author_name = ?,
+       SET entry_type = ?, title = ?, body = ?, category = ?, author_type = ?, author_name = ?,
            version = ?, url = ?, tags = ?, occurred_at = ?, pinned = ?, updated_at = ?
        WHERE id = ? AND site_id = ?`,
     )
     .bind(
+      entryType,
       title,
       body,
       category,
@@ -554,6 +667,7 @@ export async function updateSiteMemo(
 
   return {
     ...cur,
+    entry_type: entryType,
     title,
     body,
     category,

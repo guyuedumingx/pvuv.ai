@@ -521,6 +521,7 @@ export async function handleAgentRoutes(
       const limitRaw = url.searchParams.get('limit');
       const offsetRaw = url.searchParams.get('offset');
       return json(await listSiteMemos(db, siteId, {
+        entry_type: url.searchParams.get('entry_type'),
         category: url.searchParams.get('category'),
         author_type: url.searchParams.get('author_type'),
         q: url.searchParams.get('q'),
@@ -534,6 +535,7 @@ export async function handleAgentRoutes(
       const body = await readJsonBody(request);
       const isHumanCaller = caller.kind === 'session';
       const created = await createSiteMemo(db, siteId, body, {
+        entry_type: 'log',
         category: 'note',
         author_type: isHumanCaller ? 'human' : 'ai',
         author_name: isHumanCaller ? '' : caller.keyName,
@@ -544,7 +546,7 @@ export async function handleAgentRoutes(
         caller,
         'api:create_site_memo',
         siteId,
-        `${created.id} [${created.category}/${created.author_type}] ${created.title}`,
+        `${created.id} [${created.entry_type}/${created.category}/${created.author_type}] ${created.title}`,
         'ok',
         now,
       );
@@ -560,7 +562,7 @@ export async function handleAgentRoutes(
         caller,
         'api:update_site_memo',
         siteId,
-        `${memoId} [${updated.category}] ${updated.title}`,
+        `${memoId} [${updated.entry_type}/${updated.category}] ${updated.title}`,
         'ok',
         now,
       );

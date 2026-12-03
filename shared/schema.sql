@@ -497,10 +497,11 @@ CREATE TABLE backup_snapshots (
 );
 CREATE INDEX idx_backup_site_day ON backup_snapshots(site_id, snapshot_day);
 
--- site memos (migration 0026)
+-- site memos & site knowledge base (migrations 0026 + 0027)
 CREATE TABLE site_memos (
   id            TEXT PRIMARY KEY,
   site_id       TEXT NOT NULL,
+  entry_type    TEXT NOT NULL DEFAULT 'log',
   title         TEXT NOT NULL,
   body          TEXT NOT NULL DEFAULT '',
   category      TEXT NOT NULL DEFAULT 'note',
@@ -519,3 +520,5 @@ CREATE INDEX idx_site_memos_list
   ON site_memos(site_id, pinned DESC, occurred_at DESC, created_at DESC);
 CREATE INDEX idx_site_memos_filter
   ON site_memos(site_id, category, author_type, occurred_at DESC);
+CREATE INDEX idx_site_memos_entry_type
+  ON site_memos(site_id, entry_type, pinned DESC, occurred_at DESC, created_at DESC);
