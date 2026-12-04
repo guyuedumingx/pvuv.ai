@@ -30,6 +30,15 @@
   .switch-pop ul { list-style: none; margin: 0; padding: 0; max-height: 320px; overflow-y: auto; }
   .switch-pop li { padding: 7px 9px; border-radius: 6px; cursor: pointer; display: flex; flex-direction: column; gap: 1px; }
   .switch-pop li:hover, .switch-pop li.active { background: var(--surface-2); }
+  .switch-pop li.switch-group-hd {
+    cursor: default; padding: 6px 9px 4px; margin-top: 4px; border-radius: 0;
+    font-size: 11px; font-weight: 700; letter-spacing: .03em; color: var(--muted);
+    background: none !important;
+  }
+  .switch-pop li.switch-group-hd:first-child { margin-top: 0; padding-top: 3px; }
+  .switch-pop li.switch-group-hd[data-group="parked"] { border-top: 1px dashed var(--border); padding-top: 8px; margin-top: 6px; }
+  .switch-pop li.is-parked .nm { color: var(--text-2); font-weight: 500; }
+  .switch-pop li .nm-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .switch-pop li .nm { font-weight: 600; color: var(--text); }
   .switch-pop li.current .nm::after { content: ' ✓'; color: var(--link); }
   .switch-pop li .dm { color: var(--muted); font-size: 12px; }
@@ -375,6 +384,8 @@
       <ul id="switchList" role="listbox"></ul>
     </div>
   </div>
+  <span class="parked-pill" id="siteParkedBadge" hidden>💤 <span data-i18n="Parked">Parked</span></span>
+  <button type="button" class="btn sm park-toggle-btn" id="siteLifecycleBtn" hidden></button>
   <span class="rt-pill" id="realtimePill" title="Active human visitors in the last 5 minutes">
     <span class="pulse"></span><b id="rtCount">0</b> <span data-i18n="online · 5 min">online · 5 min</span>
   </span>
@@ -465,6 +476,7 @@
         <button type="button" class="menu-item" id="menuConnectAi">🤖 <span data-i18n="Connect AI">Connect AI</span></button>
         <button type="button" class="menu-item" id="embedBtn">&lt;/&gt; <span data-i18n="Embed code">Embed code</span></button>
         <button type="button" class="menu-item" id="shareBtn">🔗 <span data-i18n="Share link">Share link</span></button>
+        <button type="button" class="menu-item" id="menuToggleParked" hidden></button>
         <div class="menu-sep"></div>
         <button type="button" class="menu-item" id="dlJsonBtn">⬇ <span data-i18n="Download JSON">Download JSON</span></button>
         <button type="button" class="menu-item" id="dlCsvBtn">📄 <span data-i18n="Download CSV">Download CSV</span></button>
@@ -495,6 +507,7 @@
   </section>
 
   <div class="shadow-banner" id="shadowBanner" hidden></div>
+  <div class="parked-banner" id="parkedBanner" hidden></div>
   <div class="filters" id="filters"></div>
   <div id="alertsDrawer">
     <div class="alerts" id="alerts"></div>
@@ -838,6 +851,7 @@
     <div class="modal-body" id="modalBody"></div>
   </div>
 </div>
+<div id="pvToast" class="pv-toast" role="status" aria-live="polite" hidden></div>
 
 <script src="/chart-tooltip.js"></script>
 <script src="/site-modules.js"></script>
@@ -2460,15 +2474,127 @@ function restorePrefs() {
 
 let allSites = [];
 let siteShadowUntil = 0;
+let siteParked = false;
+let siteToastTimer = 0;
+
+function showSiteToast(message, undoFn) {
+  const el = document.getElementById('pvToast');
+  if (!el) return;
+  if (siteToastTimer) { clearTimeout(siteToastTimer); siteToastTimer = 0; }
+  el.innerHTML = `<span class="pv-toast-msg">${esc(message)}</span>`
+    + (undoFn ? `<button type="button" class="pv-toast-undo" id="pvToastUndo">${te('Undo')}</button>` : '');
+  el.hidden = false;
+  requestAnimationFrame(() => el.classList.add('show'));
+  if (undoFn) {
+    const btn = document.getElementById('pvToastUndo');
+    if (btn) btn.addEventListener('click', () => {
+      el.classList.remove('show');
+      el.hidden = true;
+      undoFn();
+    });
+  }
+  siteToastTimer = setTimeout(() => {
+    el.classList.remove('show');
+    setTimeout(() => { el.hidden = true; }, 180);
+  }, 4500);
+}
+
+function syncSiteLifecycleUI() {
+  const badge = document.getElementById('siteParkedBadge');
+  const btn = document.getElementById('siteLifecycleBtn');
+  const menuBtn = document.getElementById('menuToggleParked');
+  const banner = document.getElementById('parkedBanner');
+  const hasSite = allSites.some((x) => x.site_id === site);
+
+  if (badge) badge.hidden = !siteParked;
+  if (btn) {
+    btn.hidden = !hasSite;
+    btn.classList.toggle('is-resume', siteParked);
+    btn.classList.toggle('is-ghost', !siteParked);
+    btn.textContent = siteParked ? `▶ ${t('Resume active')}` : `💤 ${t('Park site')}`;
+    btn.title = siteParked
+      ? t('Restore to active site list')
+      : t('Mark as parked (collapsed by default in overview, still collects data)');
+  }
+  if (menuBtn) {
+    menuBtn.hidden = !hasSite;
+    menuBtn.innerHTML = siteParked
+      ? `▶ <span>${te('Resume active')}</span>`
+      : `💤 <span>${te('Park site')}</span>`;
+  }
+  if (banner) {
+    if (!siteParked) {
+      banner.hidden = true;
+      banner.innerHTML = '';
+    } else {
+      banner.hidden = false;
+      banner.innerHTML = `<span><b>💤 ${te('Parked')}</b> — ${te('This site is parked and collapsed by default in the site list — PV/UV and behavior analytics continue collecting normally.')}</span>`
+        + `<button type="button" id="parkedBannerResumeBtn" class="btn sm park-toggle-btn is-resume parked-banner-act">▶ ${te('Resume active')}</button>`;
+      const rb = document.getElementById('parkedBannerResumeBtn');
+      if (rb) rb.addEventListener('click', () => toggleCurrentSiteParked(false));
+    }
+  }
+}
+
+async function toggleCurrentSiteParked(targetParked, opts) {
+  const nextStatus = targetParked ? 'parked' : 'active';
+  const btn = document.getElementById('siteLifecycleBtn');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await guard(await fetch(`/api/sites/${encodeURIComponent(site)}/status`, {
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ status: nextStatus }),
+    }));
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      showSiteToast(d.error || t('Failed to update site status.'));
+      return;
+    }
+    siteParked = !!d.parked;
+    const me = allSites.find((x) => x.site_id === site);
+    if (me) {
+      me.parked = siteParked;
+      me.parked_at = d.parked_at ?? null;
+      me.lifecycle_status = d.lifecycle_status || nextStatus;
+    }
+    syncSiteLifecycleUI();
+    if (!document.getElementById('switchPop').hidden) {
+      renderSwitchList(document.getElementById('switchSearch').value || '');
+    }
+    if (!opts || !opts.silent) {
+      const msg = siteParked
+        ? '💤 ' + t('"{name}" marked as parked — hidden by default while still collecting data.').replace('{name}', siteName)
+        : '▶ ' + t('"{name}" restored to active.').replace('{name}', siteName);
+      showSiteToast(msg, () => toggleCurrentSiteParked(!siteParked, { silent: false }));
+    }
+  } catch {
+    showSiteToast(t('Failed to update site status.'));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+document.getElementById('siteLifecycleBtn').addEventListener('click', () => toggleCurrentSiteParked(!siteParked));
+document.getElementById('menuToggleParked').addEventListener('click', () => {
+  closePopovers();
+  toggleCurrentSiteParked(!siteParked);
+});
+
 async function loadSiteName() {
   try {
     const { sites } = await (await guard(await fetch('/api/sites'))).json();
     allSites = sites || [];
     const s = allSites.find((x) => x.site_id === site);
-    if (s) { if (s.name) siteName = s.name; siteShadowUntil = s.shadow_until || 0; }
+    if (s) {
+      if (s.name) siteName = s.name;
+      siteShadowUntil = s.shadow_until || 0;
+      siteParked = !!s.parked;
+    }
   } catch { /* ignore */ }
   document.getElementById('titleText').textContent = siteName;
   setTitle();
+  syncSiteLifecycleUI();
   const me = allSites.find((x) => x.site_id === site);
   if (me && me.has_data === 0) startOnboarding(me);
 }
@@ -2533,10 +2659,35 @@ function renderSwitchList(filter) {
   const f = (filter || '').trim().toLowerCase();
   const items = allSites.filter((s) => !f || (s.name || '').toLowerCase().includes(f) || s.site_id.toLowerCase().includes(f) || siteDomain(s).toLowerCase().includes(f));
   const ul = document.getElementById('switchList');
-  ul.innerHTML = items.length
-    ? items.map((s, i) => `<li role="option" data-id="${esc(s.site_id)}" class="${s.site_id === site ? 'current' : ''}${i === 0 ? ' active' : ''}"><span class="nm">${esc(s.name || s.site_id)}</span>${siteDomain(s) ? `<span class="dm">${esc(siteDomain(s))}</span>` : ''}</li>`).join('')
-    : `<div class="none">${te('No sites found')}</div>`;
-  ul.querySelectorAll('li').forEach((li) => li.addEventListener('click', () => gotoSite(li.dataset.id)));
+  if (!items.length) {
+    ul.innerHTML = `<div class="none">${te('No sites found')}</div>`;
+    return;
+  }
+  const activeItems = items.filter((s) => !s.parked);
+  const parkedItems = items.filter((s) => !!s.parked);
+  let firstOptionDone = false;
+  const renderRow = (s) => {
+    const isFirst = !firstOptionDone;
+    firstOptionDone = true;
+    const cls = [s.site_id === site ? 'current' : '', isFirst ? 'active' : '', s.parked ? 'is-parked' : ''].filter(Boolean).join(' ');
+    return `<li role="option" data-id="${esc(s.site_id)}" class="${cls}">
+      <span class="nm-row"><span class="nm">${esc(s.name || s.site_id)}</span>${s.parked ? `<span class="tag parked-tag">💤 ${te('Parked')}</span>` : ''}</span>
+      ${siteDomain(s) ? `<span class="dm">${esc(siteDomain(s))}</span>` : ''}
+    </li>`;
+  };
+  let html = '';
+  if (activeItems.length) {
+    if (parkedItems.length) {
+      html += `<li class="switch-group-hd" role="presentation" data-group="active">${te('Active sites')} (${activeItems.length})</li>`;
+    }
+    html += activeItems.map(renderRow).join('');
+  }
+  if (parkedItems.length) {
+    html += `<li class="switch-group-hd" role="presentation" data-group="parked">💤 ${te('Parked sites')} (${parkedItems.length})</li>`;
+    html += parkedItems.map(renderRow).join('');
+  }
+  ul.innerHTML = html;
+  ul.querySelectorAll('li[data-id]').forEach((li) => li.addEventListener('click', () => gotoSite(li.dataset.id)));
 }
 function gotoSite(id) {
   if (id && id !== site) {
@@ -2557,7 +2708,7 @@ function closeSwitch() {
   document.getElementById('titleBtn').setAttribute('aria-expanded', 'false');
 }
 function moveActive(delta) {
-  const lis = [...document.querySelectorAll('#switchList li')];
+  const lis = [...document.querySelectorAll('#switchList li[data-id]')];
   if (!lis.length) return;
   let idx = lis.findIndex((li) => li.classList.contains('active'));
   if (idx >= 0) lis[idx].classList.remove('active');
@@ -2571,7 +2722,7 @@ document.getElementById('switchSearch').addEventListener('keydown', (e) => {
   if (e.key === 'Escape') { closeSwitch(); document.getElementById('titleBtn').focus(); }
   else if (e.key === 'ArrowDown') { e.preventDefault(); moveActive(1); }
   else if (e.key === 'ArrowUp') { e.preventDefault(); moveActive(-1); }
-  else if (e.key === 'Enter') { const a = document.querySelector('#switchList li.active'); if (a) gotoSite(a.dataset.id); }
+  else if (e.key === 'Enter') { const a = document.querySelector('#switchList li[data-id].active'); if (a) gotoSite(a.dataset.id); }
 });
 
 // ── period change + custom range ───────────────────────────────────────────
@@ -2654,7 +2805,7 @@ window.PVI18N.mountSelect(document.getElementById('lang'));
 window.PVTHEME.mountSelect(document.getElementById('themeSel'));
 window.PVI18N.applyStatic();
 document.addEventListener('pvuv:lang', () => {
-  buildTabs(); populateControls(); renderFilters(); setTitle();
+  buildTabs(); populateControls(); renderFilters(); setTitle(); syncSiteLifecycleUI();
   if (window.PVBriefing) window.PVBriefing.rerender();
   if (window.PVMemos) window.PVMemos.rerender();
   load(); pollRealtime(); loadAnomalies();

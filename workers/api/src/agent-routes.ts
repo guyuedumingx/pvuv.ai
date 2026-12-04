@@ -36,6 +36,10 @@ import {
   updateSiteMemo,
   deleteSiteMemo,
 } from './site-memos';
+import {
+  parseParkedTarget,
+  setSiteLifecycleStatus,
+} from './site-lifecycle';
 import { ApiError } from './queries';
 
 export interface AgentRouteEnv extends AuthEnv {
@@ -577,6 +581,53 @@ export async function handleAgentRoutes(
     }
 
     return json({ error: 'method not allowed' }, 405);
+  }
+
+  // 6f. Site Lifecycle Status (active <-> parked; orthogonal to recycle bin)
+  const lifecycleMatch = sub.match(/^\/sites\/([A-Za-z0-9_-]{3,24})(?:\/(status|park|unpark))?$/);
+  if (lifecycleMatch) {
+    const [, siteId, action] = lifecycleMatch;
+    const isPatchRoot = !action && request.method === 'PATCH';
+    const isStatusAction = action === 'status' && (request.method === 'PATCH' || request.method === 'POST');
+    const isParkAction = action === 'park' && request.method === 'POST';
+    const isUnparkAction = action === 'unpark' && request.method === 'POST';
+
+    if (isPatchRoot || isStatusAction || isParkAction || isUnparkAction) {
+      const caller = await authenticateRequest(request, env, now);
+      try {
+        await authorizeSiteCaller(db, caller, siteId, 'write_sites');
+      } catch (err) {
+        await recordAgentAudit(
+          db,
+          caller,
+          'api:set_site_status',
+          siteId,
+          `denied: ${err instanceof Error ? err.message : 'forbidden'}`,
+          'denied',
+          now,
+        );
+        throw err;
+      }
+
+      const body = (isParkAction || isUnparkAction)
+        ? await readJsonBody(request).catch(() => ({} as Record<string, unknown>))
+        : await readJsonBody(request);
+      const targetParked = isUnparkAction
+        ? false
+        : parseParkedTarget(body, isParkAction ? true : undefined);
+
+      const updated = await setSiteLifecycleStatus(db, siteId, targetParked, now);
+      await recordAgentAudit(
+        db,
+        caller,
+        'api:set_site_status',
+        siteId,
+        `${updated.name} -> ${updated.lifecycle_status}`,
+        'ok',
+        now,
+      );
+      return json(updated);
+    }
   }
 
   return null;

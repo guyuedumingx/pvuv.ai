@@ -2581,12 +2581,14 @@ export interface RankingSite {
   internal_pv: number;   // clean pv referred by another owned site (mutual)
   external_pv: number;   // clean pv from outside — the ranking basis
   score: number;         // default ranking score = external_pv
+  parked: boolean;
+  lifecycle_status: 'active' | 'parked';
 }
 
 export async function ranking(db: D1Database, period: Period, limit = 100, ownerId?: string) {
   const siteRows = await db.prepare(
-    "SELECT site_id, name, allowed_domains, owner_id FROM sites WHERE status = 'active' AND name != '__pvuv_selftest'",
-  ).all<{ site_id: string; name: string; allowed_domains: string; owner_id: string }>();
+    "SELECT site_id, name, allowed_domains, owner_id, parked FROM sites WHERE status = 'active' AND deleted_at IS NULL AND name != '__pvuv_selftest'",
+  ).all<{ site_id: string; name: string; allowed_domains: string; owner_id: string; parked: number | null }>();
 
   // Owned-domain set across the WHOLE deployment — internal-referral detection
   // is global (a visit from owner A's site to owner B's is still an internal
@@ -2644,6 +2646,8 @@ export async function ranking(db: D1Database, period: Period, limit = 100, owner
       quality_score: Math.round(human_share * 100),
       internal_pv: sp.internal, external_pv: sp.external,
       score: sp.external,
+      parked: Boolean(s.parked),
+      lifecycle_status: s.parked ? 'parked' : 'active',
     });
   }
   out.sort((a, b) => b.score - a.score || b.clean_pv - a.clean_pv);

@@ -43,6 +43,9 @@ import {
   MEMO_ENTRY_TYPES, MEMO_CATEGORIES, MEMO_AUTHOR_TYPES,
   listSiteMemos, createSiteMemo, updateSiteMemo, deleteSiteMemo,
 } from './site-memos';
+import {
+  normalizeSiteLifecycle, parseIncludeParked, parseParkedTarget, setSiteLifecycleStatus,
+} from './site-lifecycle';
 import type { AgentScope } from '../../../shared/agent-keys';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -86,15 +89,50 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'list_sites',
-    description: 'List active sites accessible to this key (site_id, name, domains, timezone).',
+    description: 'List sites accessible to this key (site_id, name, domains, timezone, parked, parked_at, lifecycle_status). Includes parked sites by default; pass include_parked=false for active sites only.',
     requiredScope: 'read',
-    inputSchema: { type: 'object', properties: {} },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        include_parked: {
+          type: 'boolean',
+          description: 'Include parked/idle sites (default true; pass false to return active sites only)',
+        },
+      },
+    },
+  },
+  {
+    name: 'set_site_status',
+    description: 'Mark a site as "parked" (idle/low-priority: collapsed & hidden by default in the console while 100% continuing event ingestion & rollups) or restore it to "active". Orthogonal to the recycle bin. Requires `write_sites` scope.',
+    requiredScope: 'write_sites',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        status: {
+          type: 'string',
+          enum: ['active', 'parked'],
+          description: 'Target lifecycle status: "parked" (collapsed/hidden by default in console; still collects data) or "active" (normal active site)',
+        },
+      },
+      required: ['site_id', 'status'],
+    },
   },
   {
     name: 'get_street_summary',
-    description: 'Portfolio-wide summary across all accessible sites in one call: visitors, pageviews, human share, blocked bots, friction, revenue, Business Grade (S–D), and Tycoon Level (Lv.1–Lv.5).',
+    description: 'Portfolio-wide summary across all accessible sites in one call: visitors, pageviews, human share, blocked bots, friction, revenue, Business Grade (S–D), Tycoon Level (Lv.1–Lv.5), and parked/lifecycle_status.',
     requiredScope: 'read',
-    inputSchema: { type: 'object', properties: { ...PERIOD_PROP } },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...PERIOD_PROP,
+        include_parked: {
+          type: 'boolean',
+          description: 'Include parked/idle sites (default true; pass false for active sites only)',
+        },
+      },
+    },
   },
   {
     name: 'get_site_briefing',
@@ -704,29 +742,59 @@ export async function executeMcpTool(
   try {
     switch (name) {
       case 'list_sites': {
+        const includeParked = parseIncludeParked(args.include_parked, true);
         const f = callerSiteSqlFilter(caller);
         const where = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
+        if (!includeParked) where.push('COALESCE(parked, 0) = 0');
         const rows = await db
-          .prepare(`SELECT site_id, name, allowed_domains, timezone, created_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
+          .prepare(`SELECT site_id, name, allowed_domains, timezone, created_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
           .bind(...f.binds)
-          .all<{ site_id: string; name: string; allowed_domains: string; timezone: string; created_at: number }>();
+          .all<{
+            site_id: string; name: string; allowed_domains: string; timezone: string; created_at: number;
+            parked: number | null; parked_at: number | null;
+          }>();
         result = {
           sites: rows.results.map((r) => {
             let domains: string[] = [];
             try { domains = JSON.parse(r.allowed_domains); } catch { /* ignore */ }
-            return { site_id: r.site_id, name: r.name, domains, timezone: r.timezone, created_at: r.created_at };
+            return {
+              site_id: r.site_id,
+              name: r.name,
+              domains,
+              timezone: r.timezone,
+              created_at: r.created_at,
+              ...normalizeSiteLifecycle(r),
+            };
           }),
         };
         break;
       }
 
+      case 'set_site_status': {
+        const siteId = reqSiteId(args);
+        try {
+          await authorizeSiteCaller(db, caller, siteId, 'write_sites');
+        } catch (err) {
+          await recordAgentAudit(db, caller, `mcp:${name}`, siteId, `denied: ${err instanceof Error ? err.message : 'forbidden'}`, 'denied', now);
+          throw err;
+        }
+        const targetParked = parseParkedTarget(args);
+        result = await setSiteLifecycleStatus(db, siteId, targetParked, now);
+        break;
+      }
+
       case 'get_street_summary': {
+        const includeParked = parseIncludeParked(args.include_parked, true);
         const f = callerSiteSqlFilter(caller);
         const where = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
+        if (!includeParked) where.push('COALESCE(parked, 0) = 0');
         const rows = await db
-          .prepare(`SELECT site_id, name, allowed_domains, timezone FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
+          .prepare(`SELECT site_id, name, allowed_domains, timezone, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
           .bind(...f.binds)
-          .all<{ site_id: string; name: string; allowed_domains: string | null; timezone: string | null }>();
+          .all<{
+            site_id: string; name: string; allowed_domains: string | null; timezone: string | null;
+            parked: number | null; parked_at: number | null;
+          }>();
         result = await sitesStreetSummary(db, rows.results, typeof args.period === 'string' ? args.period : 'today', now);
         break;
       }

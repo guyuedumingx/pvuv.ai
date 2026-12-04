@@ -63,8 +63,11 @@ CREATE TABLE sites (
   public_token    TEXT,                      -- non-NULL = read-only public dashboard enabled (added by 0016)
   deleted_at      INTEGER,                   -- non-NULL = soft-deleted into recycle bin (added by 0022)
   webhook_secret  TEXT,                      -- per-site signing secret for revenue webhooks (added by 0023)
-  public_config   TEXT                       -- JSON privacy toggles for public share dashboard (added by 0025)
+  public_config   TEXT,                      -- JSON privacy toggles for public share dashboard (added by 0025)
+  parked          INTEGER NOT NULL DEFAULT 0,-- 1 = parked/idle site (still ingests; collapsed in console by default) (added by 0028)
+  parked_at       INTEGER                    -- epoch ms when parked; NULL = active (added by 0028)
 );
+CREATE INDEX idx_sites_owner_parked ON sites(owner_id, parked, deleted_at);
 
 -- raw events (monthly-partitioned; initial month 202607)
 CREATE TABLE events_202607 (

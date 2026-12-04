@@ -19,12 +19,15 @@ import {
 } from '../../../shared/tycoon';
 import { parsePeriod, eventTables, buildLocalDayCaseSql, overview, vitals, breakdown, timeseries, type Period } from './queries';
 import { frictionDiagnostics } from './deep-queries';
+import { normalizeSiteLifecycle, type SiteLifecycleStatus } from './site-lifecycle';
 
 export interface StreetSiteMeta {
   site_id: string;
   name?: string;
   allowed_domains?: string | null;
   timezone?: string | null;
+  parked?: number | boolean | null;
+  parked_at?: number | null;
 }
 
 export interface HourlyBucket {
@@ -88,6 +91,9 @@ export interface StreetSiteSummary {
   level: 1 | 2 | 3 | 4 | 5;
   level_info: LevelInfo;
   archetype_default: BuildingArchetype;
+  parked: boolean;
+  parked_at: number | null;
+  lifecycle_status: SiteLifecycleStatus;
 }
 
 export interface StreetSummaryResponse {
@@ -689,6 +695,7 @@ export async function sitesStreetSummary(
       level: levelInfo.level,
       level_info: levelInfo,
       archetype_default: archetypeDefault,
+      ...normalizeSiteLifecycle(s),
     });
   }
 

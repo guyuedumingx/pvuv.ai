@@ -1941,6 +1941,7 @@
     });
 
     var isSynthetic = !!site._synthetic;
+    var isParked = !!site.parked;
 
     drawer.innerHTML = ''
       + '<div class="drawer-head">'
@@ -1952,6 +1953,7 @@
       +     '<div class="drawer-name" title="' + esc(site.name) + '">' + esc(site.name) + '</div>'
       +     '<div class="drawer-dom" title="' + esc(doms.join(', ')) + '">' + esc(primaryDom) + '</div>'
       +     '<div class="drawer-badges">'
+      +       (isParked ? '<span class="dr-parked-pill">💤 ' + te('Parked') + '</span>' : '')
       +       '<span class="dr-lv-pill">Lv.' + lv + '</span>'
       +       '<span class="dr-grade-pill ' + gradeCssClass(grade) + '">' + te('Grade') + ' ' + esc(grade) + '</span>'
       +       (lot && lot.isFlagshipCore ? '<span class="dr-lv-pill" style="background:var(--warn-bg);color:var(--warn-text);border-color:var(--warn-border)">★ #1</span>' : '')
@@ -1982,6 +1984,9 @@
       +   '</div>'
       +   (!isSynthetic
             ? '<div class="drawer-quick-acts">'
+              + (isParked
+                  ? '<button type="button" data-dr-act="unpark">▶ ' + te('Resume active') + '</button>'
+                  : '<button type="button" data-dr-act="park">💤 ' + te('Park site') + '</button>')
               + '<a href="/site.html?id=' + encodeURIComponent(siteId) + '#memos">📝 ' + te('Memos') + '</a>'
               + '<button type="button" data-dr-act="embed">&lt;/&gt; ' + te('Embed code') + '</button>'
               + '<button type="button" data-dr-act="share">' + te('Share link') + '</button>'
@@ -2172,16 +2177,18 @@
 
     // 1. Minimal Floating Pills above every building
     state.layout.lots.forEach(function (lot) {
+      var siteObj = state.siteById.get(lot.siteId);
+      var isParked = !!(siteObj && siteObj.parked);
       var st = state.streetMap.get(lot.siteId);
       var alert = siteIsAlerting(lot.siteId);
       var uvTxt = st ? fmtCompact(st.visitors) : '…';
 
       var btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'bldg-pill' + (lot.isFlagshipCore ? ' flagship' : '');
+      btn.className = 'bldg-pill' + (lot.isFlagshipCore ? ' flagship' : '') + (isParked ? ' is-parked' : '');
       btn.dataset.siteId = lot.siteId;
-      btn.title = lot.siteName + (st ? ' · ' + fmt(st.visitors) + ' ' + t('Visitors') : '');
-      btn.innerHTML = '<span class="bldg-pill-name">' + esc(lot.siteName) + '</span>'
+      btn.title = lot.siteName + (isParked ? ' (' + t('Parked') + ')' : '') + (st ? ' · ' + fmt(st.visitors) + ' ' + t('Visitors') : '');
+      btn.innerHTML = '<span class="bldg-pill-name">' + (isParked ? '💤 ' : '') + esc(lot.siteName) + '</span>'
         + '<span class="bldg-pill-sep">·</span>'
         + '<span class="bldg-pill-uv">' + esc(uvTxt) + '</span>'
         + (alert ? '<span class="bldg-pill-alert">⚠ ' + te('Friction') + '</span>' : '');
@@ -2463,7 +2470,21 @@
     }
     state.demoCount = (opts && opts.demoCount) || 0;
 
+    var parkedCount = Number((opts && opts.parkedCount) || 0);
+    var showParked = !!(opts && opts.showParked);
+
     if (!state.sites.length) {
+      if (parkedCount > 0 && !showParked) {
+        host.innerHTML = '<div class="town-all-parked">'
+          + '<p>💤 ' + te('All sites are currently parked.') + '</p>'
+          + '<button type="button" class="btn sm" id="townShowParkedEmpty">💤 ' + te('Show parked in town') + ' (' + parkedCount + ')</button>'
+          + '</div>';
+        var showBtn = host.querySelector('#townShowParkedEmpty');
+        if (showBtn && opts && opts.onToggleParked) {
+          showBtn.addEventListener('click', function () { opts.onToggleParked(true); });
+        }
+        return;
+      }
       host.innerHTML = (opts && opts.hasAnySites)
         ? '<p class="empty">' + te('No matching sites.') + '</p>'
         : '<p class="empty">' + te('No sites yet — use the “＋ New site” button to add one.') + '<br>'
@@ -2584,6 +2605,9 @@
       +         '<button type="button" class="spot-btn' + (state.spotlight === 'all' ? ' active' : '') + '" data-spot="all">' + te('All') + '<span class="spot-badge">' + state.sites.length + '</span></button>'
       +         '<button type="button" class="spot-btn' + (state.spotlight === 'active' ? ' active' : '') + '" data-spot="active">' + te('Active') + '<span class="spot-badge">' + activeCount + '</span></button>'
       +         '<button type="button" class="spot-btn' + (state.spotlight === 'alert' ? ' active' : '') + '" data-spot="alert">' + te('Alerts') + '<span class="spot-badge">' + alertCount + '</span></button>'
+      +         (parkedCount > 0
+                  ? '<button type="button" class="spot-btn parked-toggle' + (showParked ? ' active' : '') + '" id="townParkedToggle" aria-pressed="' + (showParked ? 'true' : 'false') + '" title="' + te('Show parked in town') + '">💤 ' + te('Parked') + '<span class="spot-badge">' + parkedCount + '</span></button>'
+                  : '')
       +       '</div>'
       +     '</div>'
       +   '</div>'
@@ -2658,6 +2682,12 @@
     state.stageEl.querySelectorAll('[data-spot]').forEach(function (btn) {
       btn.addEventListener('click', function () { setSpotlight(btn.dataset.spot); });
     });
+    var parkedToggleBtn = state.stageEl.querySelector('#townParkedToggle');
+    if (parkedToggleBtn && opts && opts.onToggleParked) {
+      parkedToggleBtn.addEventListener('click', function () {
+        opts.onToggleParked(!showParked);
+      });
+    }
 
     // Bind Zoom & Reset & Mini-Map controls
     state.stageEl.querySelector('#townZoomIn').addEventListener('click', function () {

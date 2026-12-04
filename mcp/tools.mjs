@@ -80,13 +80,36 @@ export const TOOLS = [
   },
   {
     name: 'list_sites',
-    description: 'List sites accessible to this key (ids, domains, timezone). Call this first.',
-    inputSchema: { type: 'object', properties: {} },
+    description: 'List sites accessible to this key (ids, domains, timezone, parked, lifecycle_status). Includes parked sites by default; pass include_parked=false for active sites only.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        include_parked: { type: 'boolean', description: 'Include parked/idle sites (default true; pass false for active sites only)' },
+      },
+    },
+  },
+  {
+    name: 'set_site_status',
+    description: 'Mark a site as "parked" (collapsed/hidden by default in console while still ingesting) or restore it to "active". Requires write_sites scope.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg,
+        status: { type: 'string', enum: ['active', 'parked'], description: 'Target lifecycle status: "parked" or "active"' },
+      },
+      required: ['site_id', 'status'],
+    },
   },
   {
     name: 'get_street_summary',
-    description: 'Portfolio-wide batched summary across all sites (visitors, pageviews, human share, blocked bots, friction, revenue, Business Grade, Tycoon Level).',
-    inputSchema: { type: 'object', properties: { ...periodArg } },
+    description: 'Portfolio-wide batched summary across all sites (visitors, pageviews, human share, blocked bots, friction, revenue, Business Grade, Tycoon Level, parked/lifecycle_status).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...periodArg,
+        include_parked: { type: 'boolean', description: 'Include parked/idle sites (default true; pass false for active sites only)' },
+      },
+    },
   },
   {
     name: 'get_site_briefing',
@@ -491,13 +514,20 @@ export async function callTool(name, a = {}) {
     case 'get_site_diagnosis_bundle':
       return fmt(await api(`/v1/sites/${sid(a)}/diagnosis-bundle`, { period: P(a) }));
     case 'list_sites': {
-      const d = await api('/v1/sites');
+      const d = await api('/v1/sites', { include_parked: a.include_parked === false ? 'false' : undefined });
       if (!d.sites?.length) return 'No sites found for this key.';
       return d.sites.map((s) =>
-        `${s.site_id}  ${s.name}  [${(s.domains || []).join(', ')}]  tz=${s.timezone}`).join('\n');
+        `${s.site_id}  ${s.name}  [${(s.domains || []).join(', ')}]  tz=${s.timezone}${s.parked ? '  [parked]' : ''}`).join('\n');
+    }
+    case 'set_site_status': {
+      if (!a.status) throw new Error('status ("active" | "parked") is required');
+      return fmt(await api(`/v1/sites/${sid(a)}/status`, {}, { method: 'PATCH', body: { status: a.status } }));
     }
     case 'get_street_summary':
-      return fmt(await api('/v1/sites/street-summary', { period: a.period || 'today' }));
+      return fmt(await api('/v1/sites/street-summary', {
+        period: a.period || 'today',
+        include_parked: a.include_parked === false ? 'false' : undefined,
+      }));
     case 'get_site_briefing':
       return fmt(await api(`/v1/sites/${sid(a)}/briefing`, { period: P(a) }));
     case 'get_overview':
