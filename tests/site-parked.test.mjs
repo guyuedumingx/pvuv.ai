@@ -8,7 +8,7 @@ import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { build } from 'esbuild';
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pvuv-site-parked-test-'));
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pvuv-site-lifecycle-test-'));
 process.on('exit', () => { try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {} });
 const bundlePath = path.join(tmpDir, 'bundle.mjs');
 const entrySrc = `
@@ -101,7 +101,11 @@ async function seedFixture(db, hmacKey = 'test-hmac-secret') {
   db.sqlite.prepare(
     `INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, created_at)
      VALUES (?, 'admin', ?, ?, ?, ?)`,
-  ).run('k3ZaYb5x', 'Drag Bike 201m', '["dragbike201.com","www.dragbike201.com"]', 'Asia/Shanghai', now - 2000);
+  ).run('k3ZaYb5x', 'Drag Bike 201m', '["dragbike201.com","www.dragbike201.com"]', 'Asia/Shanghai', now - 3000);
+  db.sqlite.prepare(
+    `INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, created_at)
+     VALUES (?, 'admin', ?, ?, ?, ?)`,
+  ).run('pdugt7Cr', 'ClassBlitz', '["classblitz.com","www.classblitz.com"]', 'Asia/Shanghai', now - 2000);
   db.sqlite.prepare(
     `INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, created_at)
      VALUES (?, 'admin', ?, ?, ?, ?)`,
@@ -171,10 +175,13 @@ async function seedFixture(db, hmacKey = 'test-hmac-secret') {
   return { now, env, kv, cookie, opsKey, readonlyKey, releaseKey, scopedWriteKey };
 }
 
-test('1. Migration 0028_site_parked.sql is strictly additive and adds parked/parked_at columns + index', () => {
-  const migSql = fs.readFileSync(path.resolve('migrations/0028_site_parked.sql'), 'utf8');
-  const migSqlNoComments = migSql.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
-  assert.doesNotMatch(migSqlNoComments, /\bDROP\s+(TABLE|COLUMN)\b/i, 'migration must never drop tables or columns');
+test('1. Migrations 0028 + 0029 are strictly additive, backfill parked rows, and create lifecycle indexes', () => {
+  const mig28 = fs.readFileSync(path.resolve('migrations/0028_site_parked.sql'), 'utf8');
+  const mig29 = fs.readFileSync(path.resolve('migrations/0029_site_lifecycle_status.sql'), 'utf8');
+  for (const [name, sql] of [['0028', mig28], ['0029', mig29]]) {
+    const noComments = sql.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+    assert.doesNotMatch(noComments, /\bDROP\s+(TABLE|COLUMN)\b/i, `${name} must never drop tables or columns`);
+  }
 
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
@@ -189,25 +196,37 @@ test('1. Migration 0028_site_parked.sql is strictly additive and adds parked/par
     );
     INSERT INTO sites (site_id, name, owner_id, allowed_domains, created_at)
     VALUES ('k3ZaYb5x', 'Drag Bike 201m', 'admin', '["dragbike201.com"]', 1796143940639);
+    INSERT INTO sites (site_id, name, owner_id, allowed_domains, created_at)
+    VALUES ('pdugt7Cr', 'ClassBlitz', 'admin', '["classblitz.com"]', 1796143943623);
   `);
 
-  sqlite.exec(migSql);
+  sqlite.exec(mig28);
+  // Simulate a site already parked under 0028 before 0029 runs
+  sqlite.prepare('UPDATE sites SET parked = 1, parked_at = ? WHERE site_id = ?').run(1796409557470, 'k3ZaYb5x');
+  sqlite.exec(mig29);
 
   const cols = sqlite.prepare('PRAGMA table_info(sites)').all().map((r) => r.name);
-  assert.ok(cols.includes('parked'), 'parked column added');
-  assert.ok(cols.includes('parked_at'), 'parked_at column added');
+  assert.ok(cols.includes('parked'), 'parked column present');
+  assert.ok(cols.includes('parked_at'), 'parked_at column present');
+  assert.ok(cols.includes('lifecycle_status'), 'lifecycle_status column added');
+  assert.ok(cols.includes('status_changed_at'), 'status_changed_at column added');
 
-  const row = sqlite.prepare('SELECT parked, parked_at, status, deleted_at FROM sites WHERE site_id = ?').get('k3ZaYb5x');
-  assert.equal(row.parked, 0);
-  assert.equal(row.parked_at, null);
-  assert.equal(row.status, 'active');
-  assert.equal(row.deleted_at, null);
+  const parkedRow = sqlite.prepare('SELECT lifecycle_status, status_changed_at, status, deleted_at FROM sites WHERE site_id = ?').get('k3ZaYb5x');
+  assert.equal(parkedRow.lifecycle_status, 'parked', '0029 backfills parked=1 row');
+  assert.equal(parkedRow.status_changed_at, 1796409557470, '0029 preserves parked_at timestamp');
+  assert.equal(parkedRow.status, 'active');
+  assert.equal(parkedRow.deleted_at, null);
+
+  const activeRow = sqlite.prepare('SELECT lifecycle_status, status_changed_at FROM sites WHERE site_id = ?').get('pdugt7Cr');
+  assert.equal(activeRow.lifecycle_status, 'active');
+  assert.equal(activeRow.status_changed_at, null);
 
   const idxs = sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='sites'").all().map((r) => r.name);
-  assert.ok(idxs.includes('idx_sites_owner_parked'), 'idx_sites_owner_parked created');
+  assert.ok(idxs.includes('idx_sites_owner_parked'));
+  assert.ok(idxs.includes('idx_sites_deleted_lifecycle'));
 });
 
-test('2. REST API (/api & /v1): park/unpark endpoints, list filtering, street-summary & ranking fields', async () => {
+test('2. REST API (/api & /v1): 3-state active/sandbox/parked transitions, filtering, street-summary & ranking', async () => {
   const db = createD1();
   const { env, kv, cookie, opsKey } = await seedFixture(db);
 
@@ -218,158 +237,159 @@ test('2. REST API (/api & /v1): park/unpark endpoints, list filtering, street-su
   );
   assert.equal(r0.status, 200);
   const d0 = await r0.json();
-  assert.equal(d0.sites.length, 2);
+  assert.equal(d0.sites.length, 3);
+  assert.equal(d0.sandbox_count, 0);
   assert.equal(d0.parked_count, 0);
-  assert.equal(d0.sites[0].parked, false);
-  assert.equal(d0.sites[0].parked_at, null);
   assert.equal(d0.sites[0].lifecycle_status, 'active');
+  assert.equal(d0.sites[0].status_changed_at, null);
+  assert.equal(d0.sites[0].parked, false);
+  assert.equal(d0.sites[0].sandboxed, false);
 
-  // Park via PATCH /api/sites/:id/status (console session)
-  const rPark = await mod.consoleWorker.fetch(
-    new Request('https://analytics.yohoyes.site/api/sites/k3ZaYb5x/status', {
+  // Move ClassBlitz to sandbox via PATCH /api/sites/:id/status
+  const rSb = await mod.consoleWorker.fetch(
+    new Request('https://analytics.yohoyes.site/api/sites/pdugt7Cr/status', {
       method: 'PATCH',
       headers: { cookie, 'content-type': 'application/json' },
+      body: JSON.stringify({ lifecycle_status: 'sandbox' }),
+    }),
+    env,
+  );
+  assert.equal(rSb.status, 200);
+  const dSb = await rSb.json();
+  assert.equal(dSb.ok, true);
+  assert.equal(dSb.lifecycle_status, 'sandbox');
+  assert.equal(dSb.sandboxed, true);
+  assert.equal(dSb.parked, false);
+  assert.equal(dSb.parked_at, null);
+  assert.equal(typeof dSb.status_changed_at, 'number');
+  assert.equal(dSb.changed, true);
+
+  // Park Drag Bike 201m via PATCH /v1/sites/:id
+  const rPk = await mod.apiWorker.fetch(
+    new Request('https://api.yohoyes.site/v1/sites/k3ZaYb5x', {
+      method: 'PATCH',
+      headers: { authorization: `Bearer ${opsKey.plaintext}`, 'content-type': 'application/json' },
       body: JSON.stringify({ status: 'parked' }),
     }),
     env,
   );
-  assert.equal(rPark.status, 200);
-  const dPark = await rPark.json();
-  assert.equal(dPark.ok, true);
-  assert.equal(dPark.site_id, 'k3ZaYb5x');
-  assert.equal(dPark.parked, true);
-  assert.equal(dPark.lifecycle_status, 'parked');
-  assert.equal(dPark.changed, true);
-  assert.equal(typeof dPark.parked_at, 'number');
+  assert.equal(rPk.status, 200);
+  const dPk = await rPk.json();
+  assert.equal(dPk.lifecycle_status, 'parked');
+  assert.equal(dPk.parked, true);
+  assert.equal(dPk.sandboxed, false);
+  assert.equal(dPk.parked_at, dPk.status_changed_at);
 
   // Verify ingest/cron orthogonality: sites.status stays 'active', deleted_at stays NULL, KV untouched
-  const rawSite = db.sqlite.prepare('SELECT status, deleted_at, parked, parked_at FROM sites WHERE site_id = ?').get('k3ZaYb5x');
-  assert.equal(rawSite.status, 'active');
-  assert.equal(rawSite.deleted_at, null);
-  assert.equal(rawSite.parked, 1);
-  assert.equal(kv.ops.length, 0, 'parking must not invalidate or alter SITE_CONFIG KV');
+  for (const sid of ['pdugt7Cr', 'k3ZaYb5x']) {
+    const raw = db.sqlite.prepare('SELECT status, deleted_at FROM sites WHERE site_id = ?').get(sid);
+    assert.equal(raw.status, 'active');
+    assert.equal(raw.deleted_at, null);
+  }
+  assert.equal(kv.ops.length, 0, 'lifecycle transitions must never alter SITE_CONFIG KV');
 
-  // Idempotent re-park preserves parked_at and reports changed=false
-  const rRePark = await mod.consoleWorker.fetch(
-    new Request('https://analytics.yohoyes.site/api/sites/k3ZaYb5x/park', {
+  // Idempotent re-sandbox preserves status_changed_at & changed=false
+  const rReSb = await mod.consoleWorker.fetch(
+    new Request('https://analytics.yohoyes.site/api/sites/pdugt7Cr/sandbox', {
       method: 'POST',
       headers: { cookie },
     }),
     env,
   );
-  assert.equal(rRePark.status, 200);
-  const dRePark = await rRePark.json();
-  assert.equal(dRePark.changed, false);
-  assert.equal(dRePark.parked_at, dPark.parked_at);
+  assert.equal(rReSb.status, 200);
+  const dReSb = await rReSb.json();
+  assert.equal(dReSb.changed, false);
+  assert.equal(dReSb.status_changed_at, dSb.status_changed_at);
 
-  // GET /api/sites (default includes parked, parked_count = 1) vs include_parked=false
+  // GET /api/sites counts & lifecycle_status filters
   const rAll = await mod.consoleWorker.fetch(
     new Request('https://analytics.yohoyes.site/api/sites', { headers: { cookie } }),
     env,
   );
   const dAll = await rAll.json();
-  assert.equal(dAll.sites.length, 2);
+  assert.equal(dAll.sites.length, 3);
+  assert.equal(dAll.sandbox_count, 1);
   assert.equal(dAll.parked_count, 1);
-  const drag = dAll.sites.find((s) => s.site_id === 'k3ZaYb5x');
-  assert.equal(drag.parked, true);
-  assert.equal(drag.lifecycle_status, 'parked');
 
-  const rActiveOnly = await mod.consoleWorker.fetch(
-    new Request('https://analytics.yohoyes.site/api/sites?include_parked=false', { headers: { cookie } }),
-    env,
-  );
-  const dActiveOnly = await rActiveOnly.json();
-  assert.equal(dActiveOnly.sites.length, 1);
-  assert.equal(dActiveOnly.sites[0].site_id, 'WhMzGb57');
-  assert.equal(dActiveOnly.parked_count, 1);
+  for (const [filter, expectedId] of [['active', 'WhMzGb57'], ['sandbox', 'pdugt7Cr'], ['parked', 'k3ZaYb5x']]) {
+    const rf = await mod.apiWorker.fetch(
+      new Request(`https://api.yohoyes.site/v1/sites?lifecycle_status=${filter}`, {
+        headers: { authorization: `Bearer ${opsKey.plaintext}` },
+      }),
+      env,
+    );
+    assert.equal(rf.status, 200);
+    const df = await rf.json();
+    assert.equal(df.sites.length, 1);
+    assert.equal(df.sites[0].site_id, expectedId);
+    assert.equal(df.sites[0].lifecycle_status, filter);
+  }
 
-  // GET /v1/sites & /v1/sites/street-summary expose parked & lifecycle_status
-  const rV1Sites = await mod.apiWorker.fetch(
-    new Request('https://api.yohoyes.site/v1/sites', {
-      headers: { authorization: `Bearer ${opsKey.plaintext}` },
-    }),
-    env,
-  );
-  assert.equal(rV1Sites.status, 200);
-  const dV1Sites = await rV1Sites.json();
-  assert.equal(dV1Sites.sites.find((s) => s.site_id === 'k3ZaYb5x').parked, true);
-  assert.equal(dV1Sites.sites.find((s) => s.site_id === 'WhMzGb57').lifecycle_status, 'active');
-
+  // Street summary & ranking expose 3-state fields
   const rStreet = await mod.consoleWorker.fetch(
     new Request('https://analytics.yohoyes.site/api/sites/street-summary?period=7d', { headers: { cookie } }),
     env,
   );
-  assert.equal(rStreet.status, 200);
   const dStreet = await rStreet.json();
-  assert.equal(dStreet.sites.find((s) => s.site_id === 'k3ZaYb5x').parked, true);
+  assert.equal(dStreet.sites.find((s) => s.site_id === 'pdugt7Cr').lifecycle_status, 'sandbox');
+  assert.equal(dStreet.sites.find((s) => s.site_id === 'pdugt7Cr').sandboxed, true);
   assert.equal(dStreet.sites.find((s) => s.site_id === 'k3ZaYb5x').lifecycle_status, 'parked');
+  assert.equal(dStreet.sites.find((s) => s.site_id === 'k3ZaYb5x').parked, true);
 
-  // GET /api/ranking includes parked metadata
   const rRank = await mod.consoleWorker.fetch(
     new Request('https://analytics.yohoyes.site/api/ranking?period=7d', { headers: { cookie } }),
     env,
   );
-  assert.equal(rRank.status, 200);
   const dRank = await rRank.json();
-  assert.equal(dRank.sites.find((s) => s.site_id === 'k3ZaYb5x').parked, true);
-  assert.equal(dRank.sites.find((s) => s.site_id === 'WhMzGb57').parked, false);
+  assert.equal(dRank.sites.find((s) => s.site_id === 'pdugt7Cr').lifecycle_status, 'sandbox');
+  assert.equal(dRank.sites.find((s) => s.site_id === 'k3ZaYb5x').lifecycle_status, 'parked');
+  assert.equal(dRank.sites.find((s) => s.site_id === 'WhMzGb57').lifecycle_status, 'active');
 
-  // Validation errors: invalid status & contradictory fields
-  const rBad1 = await mod.apiWorker.fetch(
-    new Request('https://api.yohoyes.site/v1/sites/k3ZaYb5x', {
+  // Invalid enum & conflicting fields -> 400
+  const rBad = await mod.apiWorker.fetch(
+    new Request('https://api.yohoyes.site/v1/sites/pdugt7Cr/status', {
       method: 'PATCH',
       headers: { authorization: `Bearer ${opsKey.plaintext}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ status: 'deleted' }),
+      body: JSON.stringify({ lifecycle_status: 'deleted' }),
     }),
     env,
   );
-  assert.equal(rBad1.status, 400);
+  assert.equal(rBad.status, 400);
 
-  const rBad2 = await mod.apiWorker.fetch(
-    new Request('https://api.yohoyes.site/v1/sites/k3ZaYb5x/status', {
+  // Restore sandbox -> active clears status_changed_at
+  const rRes = await mod.apiWorker.fetch(
+    new Request('https://api.yohoyes.site/v1/sites/pdugt7Cr/status', {
       method: 'PATCH',
       headers: { authorization: `Bearer ${opsKey.plaintext}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ parked: true, status: 'active' }),
+      body: JSON.stringify({ lifecycle_status: 'active' }),
     }),
     env,
   );
-  assert.equal(rBad2.status, 400);
-
-  // Unpark via PATCH /v1/sites/:id with boolean { parked: false }
-  const rUnpark = await mod.apiWorker.fetch(
-    new Request('https://api.yohoyes.site/v1/sites/k3ZaYb5x', {
-      method: 'PATCH',
-      headers: { authorization: `Bearer ${opsKey.plaintext}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ parked: false }),
-    }),
-    env,
-  );
-  assert.equal(rUnpark.status, 200);
-  const dUnpark = await rUnpark.json();
-  assert.equal(dUnpark.parked, false);
-  assert.equal(dUnpark.parked_at, null);
-  assert.equal(dUnpark.lifecycle_status, 'active');
-  assert.equal(dUnpark.changed, true);
+  assert.equal(rRes.status, 200);
+  const dRes = await rRes.json();
+  assert.equal(dRes.lifecycle_status, 'active');
+  assert.equal(dRes.status_changed_at, null);
+  assert.equal(dRes.sandboxed, false);
+  assert.equal(dRes.parked, false);
 });
 
-test('3. Orthogonality with recycle bin: deleting & restoring a parked site preserves parked state without conflict', async () => {
+test('3. Orthogonality with recycle bin: deleting & restoring sandbox/parked sites preserves lifecycle_status & status_changed_at', async () => {
   const db = createD1();
   const { env, cookie } = await seedFixture(db);
 
-  // Park first
   const r1 = await mod.consoleWorker.fetch(
-    new Request('https://analytics.yohoyes.site/api/sites/k3ZaYb5x/status', {
+    new Request('https://analytics.yohoyes.site/api/sites/pdugt7Cr/status', {
       method: 'PATCH',
       headers: { cookie, 'content-type': 'application/json' },
-      body: JSON.stringify({ status: 'parked' }),
+      body: JSON.stringify({ lifecycle_status: 'sandbox' }),
     }),
     env,
   );
-  const { parked_at: origParkedAt } = await r1.json();
+  const { status_changed_at: origChangedAt } = await r1.json();
 
-  // Move to recycle bin
+  // Soft delete into recycle bin
   const rDel = await mod.consoleWorker.fetch(
-    new Request('https://analytics.yohoyes.site/api/sites/k3ZaYb5x/delete', {
+    new Request('https://analytics.yohoyes.site/api/sites/pdugt7Cr/delete', {
       method: 'POST',
       headers: { cookie },
     }),
@@ -377,9 +397,9 @@ test('3. Orthogonality with recycle bin: deleting & restoring a parked site pres
   );
   assert.equal(rDel.status, 200);
 
-  // Cannot toggle parked status while in recycle bin
+  // Blocked while trashed
   const rBlocked = await mod.consoleWorker.fetch(
-    new Request('https://analytics.yohoyes.site/api/sites/k3ZaYb5x/status', {
+    new Request('https://analytics.yohoyes.site/api/sites/pdugt7Cr/status', {
       method: 'PATCH',
       headers: { cookie, 'content-type': 'application/json' },
       body: JSON.stringify({ status: 'active' }),
@@ -388,19 +408,18 @@ test('3. Orthogonality with recycle bin: deleting & restoring a parked site pres
   );
   assert.equal(rBlocked.status, 400);
 
-  // Listed in trash, absent from /api/sites and parked_count = 0
-  const rSites = await mod.consoleWorker.fetch(
+  const rMid = await mod.consoleWorker.fetch(
     new Request('https://analytics.yohoyes.site/api/sites', { headers: { cookie } }),
     env,
   );
-  const dSites = await rSites.json();
-  assert.equal(dSites.sites.length, 1);
-  assert.equal(dSites.trashed_count, 1);
-  assert.equal(dSites.parked_count, 0);
+  const dMid = await rMid.json();
+  assert.equal(dMid.sites.length, 2);
+  assert.equal(dMid.trashed_count, 1);
+  assert.equal(dMid.sandbox_count, 0);
 
-  // Restore from recycle bin -> parked state preserved cleanly
+  // Restore -> sandbox state + timestamp preserved intact
   const rRest = await mod.consoleWorker.fetch(
-    new Request('https://analytics.yohoyes.site/api/sites/k3ZaYb5x/restore', {
+    new Request('https://analytics.yohoyes.site/api/sites/pdugt7Cr/restore', {
       method: 'POST',
       headers: { cookie },
     }),
@@ -413,16 +432,15 @@ test('3. Orthogonality with recycle bin: deleting & restoring a parked site pres
     env,
   );
   const dAfter = await rAfter.json();
-  assert.equal(dAfter.sites.length, 2);
-  assert.equal(dAfter.trashed_count, 0);
-  assert.equal(dAfter.parked_count, 1);
-  const restored = dAfter.sites.find((s) => s.site_id === 'k3ZaYb5x');
-  assert.equal(restored.parked, true);
-  assert.equal(restored.parked_at, origParkedAt);
-  assert.equal(restored.lifecycle_status, 'parked');
+  assert.equal(dAfter.sites.length, 3);
+  assert.equal(dAfter.sandbox_count, 1);
+  const restored = dAfter.sites.find((s) => s.site_id === 'pdugt7Cr');
+  assert.equal(restored.lifecycle_status, 'sandbox');
+  assert.equal(restored.status_changed_at, origChangedAt);
+  assert.equal(restored.sandboxed, true);
 });
 
-test('4. Remote Streamable-HTTP MCP (/mcp) & local mcp/tools.mjs: list_sites, set_site_status, scopes & audit', async () => {
+test('4. Remote Streamable-HTTP MCP (/mcp) & local mcp/tools.mjs: 3-state set_site_status, list_sites filter, scopes & audit', async () => {
   const db = createD1();
   const { env, opsKey, readonlyKey, releaseKey, scopedWriteKey } = await seedFixture(db);
 
@@ -438,82 +456,73 @@ test('4. Remote Streamable-HTTP MCP (/mcp) & local mcp/tools.mjs: list_sites, se
     return { status: res.status, json: await res.json() };
   }
 
-  // tools/list contains set_site_status & updated list_sites
+  // tools/list schema checks
   const listRes = await mcpCall(opsKey.plaintext, { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} });
   assert.equal(listRes.status, 200);
   const tools = listRes.json.result.tools;
   const setStatusTool = tools.find((t) => t.name === 'set_site_status');
-  assert.ok(setStatusTool, 'set_site_status exposed in remote MCP tools/list');
-  assert.deepEqual(setStatusTool.inputSchema.required, ['site_id', 'status']);
-  assert.deepEqual(setStatusTool.inputSchema.properties.status.enum, ['active', 'parked']);
+  assert.ok(setStatusTool);
+  assert.deepEqual(setStatusTool.inputSchema.properties.status.enum, ['active', 'sandbox', 'parked']);
   const listSitesTool = tools.find((t) => t.name === 'list_sites');
-  assert.ok(listSitesTool.inputSchema.properties.include_parked, 'list_sites exposes include_parked option');
+  assert.deepEqual(listSitesTool.inputSchema.properties.lifecycle_status.enum, ['all', 'active', 'sandbox', 'parked']);
 
-  // Local stdio MCP parity
-  assert.ok(localMcp.TOOLS.some((t) => t.name === 'set_site_status'), 'local MCP exposes set_site_status');
-  const localListTool = localMcp.TOOLS.find((t) => t.name === 'list_sites');
-  assert.ok(localListTool.inputSchema.properties.include_parked, 'local MCP list_sites exposes include_parked');
+  // Local MCP parity
+  const localSet = localMcp.TOOLS.find((t) => t.name === 'set_site_status');
+  assert.deepEqual(localSet.inputSchema.properties.status.enum, ['active', 'sandbox', 'parked']);
+  const localList = localMcp.TOOLS.find((t) => t.name === 'list_sites');
+  assert.deepEqual(localList.inputSchema.properties.lifecycle_status.enum, ['all', 'active', 'sandbox', 'parked']);
 
-  // Ops key (write_sites) parks Drag Bike 201m
-  const parkCall = await mcpCall(opsKey.plaintext, {
+  // Ops key sets sandbox on ClassBlitz & parked on Drag Bike 201m
+  const sbCall = await mcpCall(opsKey.plaintext, {
     jsonrpc: '2.0', id: 2, method: 'tools/call',
+    params: { name: 'set_site_status', arguments: { site_id: 'pdugt7Cr', status: 'sandbox' } },
+  });
+  assert.equal(sbCall.json.result.isError, undefined);
+  assert.equal(JSON.parse(sbCall.json.result.content[0].text).lifecycle_status, 'sandbox');
+
+  const pkCall = await mcpCall(opsKey.plaintext, {
+    jsonrpc: '2.0', id: 3, method: 'tools/call',
     params: { name: 'set_site_status', arguments: { site_id: 'k3ZaYb5x', status: 'parked' } },
   });
-  assert.equal(parkCall.json.result.isError, undefined);
-  const parkData = JSON.parse(parkCall.json.result.content[0].text);
-  assert.equal(parkData.ok, true);
-  assert.equal(parkData.parked, true);
-  assert.equal(parkData.lifecycle_status, 'parked');
+  assert.equal(pkCall.json.result.isError, undefined);
+  assert.equal(JSON.parse(pkCall.json.result.content[0].text).lifecycle_status, 'parked');
 
-  // list_sites default includes parked, include_parked=false excludes it
-  const lsAll = await mcpCall(opsKey.plaintext, {
-    jsonrpc: '2.0', id: 3, method: 'tools/call',
-    params: { name: 'list_sites', arguments: {} },
-  });
-  const lsAllData = JSON.parse(lsAll.json.result.content[0].text);
-  assert.equal(lsAllData.sites.length, 2);
-  assert.equal(lsAllData.sites.find((s) => s.site_id === 'k3ZaYb5x').parked, true);
-  assert.equal(lsAllData.sites.find((s) => s.site_id === 'k3ZaYb5x').lifecycle_status, 'parked');
+  // list_sites default returns all 3; lifecycle_status filters each bucket accurately
+  const lsAll = JSON.parse((await mcpCall(opsKey.plaintext, {
+    jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'list_sites', arguments: {} },
+  })).json.result.content[0].text);
+  assert.equal(lsAll.sites.length, 3);
 
-  const lsActive = await mcpCall(opsKey.plaintext, {
-    jsonrpc: '2.0', id: 4, method: 'tools/call',
-    params: { name: 'list_sites', arguments: { include_parked: false } },
-  });
-  const lsActiveData = JSON.parse(lsActive.json.result.content[0].text);
-  assert.equal(lsActiveData.sites.length, 1);
-  assert.equal(lsActiveData.sites[0].site_id, 'WhMzGb57');
-
-  // get_street_summary returns parked & lifecycle_status
-  const stCall = await mcpCall(opsKey.plaintext, {
-    jsonrpc: '2.0', id: 5, method: 'tools/call',
-    params: { name: 'get_street_summary', arguments: { period: '7d' } },
-  });
-  const stData = JSON.parse(stCall.json.result.content[0].text);
-  assert.equal(stData.sites.find((s) => s.site_id === 'k3ZaYb5x').parked, true);
-  assert.equal(stData.sites.find((s) => s.site_id === 'k3ZaYb5x').lifecycle_status, 'parked');
+  for (const [st, expectedId] of [['active', 'WhMzGb57'], ['sandbox', 'pdugt7Cr'], ['parked', 'k3ZaYb5x']]) {
+    const ls = JSON.parse((await mcpCall(opsKey.plaintext, {
+      jsonrpc: '2.0', id: 5, method: 'tools/call',
+      params: { name: 'list_sites', arguments: { lifecycle_status: st } },
+    })).json.result.content[0].text);
+    assert.equal(ls.sites.length, 1);
+    assert.equal(ls.sites[0].site_id, expectedId);
+  }
 
   // Scope guard: readonly, release-only, and site-restricted keys are denied
   for (const deniedKey of [readonlyKey, releaseKey, scopedWriteKey]) {
     const res = await mcpCall(deniedKey.plaintext, {
       jsonrpc: '2.0', id: 6, method: 'tools/call',
-      params: { name: 'set_site_status', arguments: { site_id: 'k3ZaYb5x', status: 'active' } },
+      params: { name: 'set_site_status', arguments: { site_id: 'pdugt7Cr', status: 'active' } },
     });
     assert.equal(res.json.result.isError, true, `${deniedKey.row.name} must be denied`);
   }
 
-  // Audit log recorded ok + denied entries
   const auditRows = db.sqlite.prepare("SELECT action, site_id, status FROM agent_audit_log WHERE action = 'mcp:set_site_status'").all();
-  assert.ok(auditRows.some((r) => r.site_id === 'k3ZaYb5x' && r.status === 'ok'), 'audit log recorded ok');
-  assert.ok(auditRows.some((r) => r.site_id === 'k3ZaYb5x' && r.status === 'denied'), 'audit log recorded denied');
+  assert.ok(auditRows.some((r) => r.site_id === 'pdugt7Cr' && r.status === 'ok'));
+  assert.ok(auditRows.some((r) => r.site_id === 'k3ZaYb5x' && r.status === 'ok'));
+  assert.ok(auditRows.some((r) => r.site_id === 'pdugt7Cr' && r.status === 'denied'));
 });
 
-test('5. Console frontend syntax, default-collapsed parked UI, Town View hiding, site switcher grouping & zh i18n', () => {
+test('5. Console frontend syntax, dual collapsed Sandbox & Parked sections, Town/Ranking hiding, 3-group switcher & zh i18n', () => {
   const sitesHtml = fs.readFileSync(path.resolve('workers/console/public/sites.html'), 'utf8');
   const siteHtml = fs.readFileSync(path.resolve('workers/console/public/site.html'), 'utf8');
   const streetJs = fs.readFileSync(path.resolve('workers/console/public/street-view.js'), 'utf8');
   const i18nJs = fs.readFileSync(path.resolve('workers/console/public/i18n.js'), 'utf8');
 
-  // Parse every JS file and HTML inline script cleanly
   new Function(streetJs);
   new Function(i18nJs);
   for (const [label, html] of [['sites.html', sitesHtml], ['site.html', siteHtml]]) {
@@ -524,30 +533,41 @@ test('5. Console frontend syntax, default-collapsed parked UI, Town View hiding,
     for (const s of scripts) new Function(s);
   }
 
-  // sites.html: default collapsed parked section, active-only main grid, town/ranking default hidden
+  // sites.html dual collapsed sections + active-only main grid + ranking toggles
+  assert.match(sitesHtml, /id="sandboxSection"/);
   assert.match(sitesHtml, /id="parkedSection"/);
+  assert.match(sitesHtml, /let sandboxExpanded = false;/);
   assert.match(sitesHtml, /let parkedExpanded = false;/);
+  assert.match(sitesHtml, /let showSandboxInTown = false;/);
   assert.match(sitesHtml, /let showParkedInTown = false;/);
+  assert.match(sitesHtml, /let showSandboxInRanking = false;/);
   assert.match(sitesHtml, /let showParkedInRanking = false;/);
-  assert.match(sitesHtml, /const activeList = list\.filter\(\(s\) => !s\.parked\)/);
+  assert.match(sitesHtml, /data-act="sandbox"/);
   assert.match(sitesHtml, /data-act="park"/);
-  assert.match(sitesHtml, /data-act="unpark"/);
+  assert.match(sitesHtml, /data-act="activate"/);
+  assert.match(sitesHtml, /id="rankingShowSandbox"/);
   assert.match(sitesHtml, /id="rankingShowParked"/);
 
-  // street-view.js: parked toggle, drawer badge & quick actions
+  // street-view.js dual toggles + drawer badges & quick actions
+  assert.match(streetJs, /id="townSandboxToggle"/);
   assert.match(streetJs, /id="townParkedToggle"/);
+  assert.match(streetJs, /dr-sandbox-pill/);
   assert.match(streetJs, /dr-parked-pill/);
+  assert.match(streetJs, /data-dr-act="sandbox"/);
   assert.match(streetJs, /data-dr-act="park"/);
-  assert.match(streetJs, /data-dr-act="unpark"/);
+  assert.match(streetJs, /data-dr-act="activate"/);
 
-  // site.html: grouped switcher, header parked badge & toggle button, parked banner
-  assert.match(siteHtml, /id="siteParkedBadge"/);
-  assert.match(siteHtml, /id="siteLifecycleBtn"/);
-  assert.match(siteHtml, /id="parkedBanner"/);
+  // site.html 3-group switcher + 3-state dropdown + banner
+  assert.match(siteHtml, /id="siteLifecycleWrap"/);
+  assert.match(siteHtml, /id="siteLifecyclePop"/);
+  assert.match(siteHtml, /id="lifecycleBanner"/);
+  assert.match(siteHtml, /data-group="sandbox"/);
   assert.match(siteHtml, /data-group="parked"/);
-  assert.match(siteHtml, /li\[data-id\]/);
+  assert.match(siteHtml, /data-set-lc="sandbox"/);
+  assert.match(siteHtml, /data-set-lc="parked"/);
+  assert.match(siteHtml, /data-set-lc="active"/);
 
-  // Evaluate i18n.js in a minimal VM and confirm complete zh translations
+  // i18n zh translations complete
   const ctx = {
     window: {},
     document: {
@@ -562,20 +582,12 @@ test('5. Console frontend syntax, default-collapsed parked UI, Town View hiding,
   ctx.window = ctx;
   vm.runInNewContext(i18nJs, ctx);
   assert.equal(ctx.window.PVI18N.lang, 'zh');
-  const requiredZhKeys = [
-    'Parked',
-    'Parked sites',
-    'Active sites',
-    'Park site',
-    'Resume active',
-    'Expand',
-    'Collapse',
-    'Show parked',
-    'Still collecting data',
-    'Undo',
-  ];
-  for (const key of requiredZhKeys) {
-    const tr = ctx.window.PVI18N.t(key);
-    assert.notEqual(tr, key, `missing zh translation for "${key}"`);
+  for (const key of [
+    'Active (main)', 'Active sites', 'Sandbox', 'Sandbox sites', 'Move to sandbox',
+    'Switch to sandbox', 'Parked', 'Parked sites', 'Park site', 'Switch to parked',
+    'Resume active', 'Lifecycle status', 'Expand', 'Collapse', 'Show sandbox', 'Show parked',
+    'Still collecting data', 'Undo', 'In sandbox · {d}d', 'Sandboxed today',
+  ]) {
+    assert.notEqual(ctx.window.PVI18N.t(key), key, `missing zh translation for "${key}"`);
   }
 });

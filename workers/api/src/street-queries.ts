@@ -26,6 +26,8 @@ export interface StreetSiteMeta {
   name?: string;
   allowed_domains?: string | null;
   timezone?: string | null;
+  lifecycle_status?: string | null;
+  status_changed_at?: number | null;
   parked?: number | boolean | null;
   parked_at?: number | null;
 }
@@ -91,9 +93,11 @@ export interface StreetSiteSummary {
   level: 1 | 2 | 3 | 4 | 5;
   level_info: LevelInfo;
   archetype_default: BuildingArchetype;
+  lifecycle_status: SiteLifecycleStatus;
+  status_changed_at: number | null;
   parked: boolean;
   parked_at: number | null;
-  lifecycle_status: SiteLifecycleStatus;
+  sandboxed: boolean;
 }
 
 export interface StreetSummaryResponse {

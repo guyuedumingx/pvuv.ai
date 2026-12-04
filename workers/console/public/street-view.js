@@ -1941,7 +1941,9 @@
     });
 
     var isSynthetic = !!site._synthetic;
-    var isParked = !!site.parked;
+    var lc = site.lifecycle_status || (site.parked ? 'parked' : 'active');
+    var isSandbox = lc === 'sandbox';
+    var isParked = lc === 'parked';
 
     drawer.innerHTML = ''
       + '<div class="drawer-head">'
@@ -1953,6 +1955,7 @@
       +     '<div class="drawer-name" title="' + esc(site.name) + '">' + esc(site.name) + '</div>'
       +     '<div class="drawer-dom" title="' + esc(doms.join(', ')) + '">' + esc(primaryDom) + '</div>'
       +     '<div class="drawer-badges">'
+      +       (isSandbox ? '<span class="dr-sandbox-pill">🧪 ' + te('Sandbox') + '</span>' : '')
       +       (isParked ? '<span class="dr-parked-pill">💤 ' + te('Parked') + '</span>' : '')
       +       '<span class="dr-lv-pill">Lv.' + lv + '</span>'
       +       '<span class="dr-grade-pill ' + gradeCssClass(grade) + '">' + te('Grade') + ' ' + esc(grade) + '</span>'
@@ -1984,9 +1987,9 @@
       +   '</div>'
       +   (!isSynthetic
             ? '<div class="drawer-quick-acts">'
-              + (isParked
-                  ? '<button type="button" data-dr-act="unpark">▶ ' + te('Resume active') + '</button>'
-                  : '<button type="button" data-dr-act="park">💤 ' + te('Park site') + '</button>')
+              + (lc !== 'active' ? '<button type="button" data-dr-act="activate">▶ ' + te('Resume active') + '</button>' : '')
+              + (lc !== 'sandbox' ? '<button type="button" data-dr-act="sandbox">🧪 ' + te(lc === 'active' ? 'Move to sandbox' : 'Switch to sandbox') + '</button>' : '')
+              + (lc !== 'parked' ? '<button type="button" data-dr-act="park">💤 ' + te(lc === 'active' ? 'Park site' : 'Switch to parked') + '</button>' : '')
               + '<a href="/site.html?id=' + encodeURIComponent(siteId) + '#memos">📝 ' + te('Memos') + '</a>'
               + '<button type="button" data-dr-act="embed">&lt;/&gt; ' + te('Embed code') + '</button>'
               + '<button type="button" data-dr-act="share">' + te('Share link') + '</button>'
@@ -2178,17 +2181,20 @@
     // 1. Minimal Floating Pills above every building
     state.layout.lots.forEach(function (lot) {
       var siteObj = state.siteById.get(lot.siteId);
-      var isParked = !!(siteObj && siteObj.parked);
+      var lc = (siteObj && (siteObj.lifecycle_status || (siteObj.parked ? 'parked' : 'active'))) || 'active';
+      var isSandbox = lc === 'sandbox';
+      var isParked = lc === 'parked';
       var st = state.streetMap.get(lot.siteId);
       var alert = siteIsAlerting(lot.siteId);
       var uvTxt = st ? fmtCompact(st.visitors) : '…';
 
       var btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'bldg-pill' + (lot.isFlagshipCore ? ' flagship' : '') + (isParked ? ' is-parked' : '');
+      btn.className = 'bldg-pill' + (lot.isFlagshipCore ? ' flagship' : '') + (isSandbox ? ' is-sandbox' : '') + (isParked ? ' is-parked' : '');
       btn.dataset.siteId = lot.siteId;
-      btn.title = lot.siteName + (isParked ? ' (' + t('Parked') + ')' : '') + (st ? ' · ' + fmt(st.visitors) + ' ' + t('Visitors') : '');
-      btn.innerHTML = '<span class="bldg-pill-name">' + (isParked ? '💤 ' : '') + esc(lot.siteName) + '</span>'
+      var statusNote = isSandbox ? (' (' + t('Sandbox') + ')') : (isParked ? (' (' + t('Parked') + ')') : '');
+      btn.title = lot.siteName + statusNote + (st ? ' · ' + fmt(st.visitors) + ' ' + t('Visitors') : '');
+      btn.innerHTML = '<span class="bldg-pill-name">' + (isSandbox ? '🧪 ' : (isParked ? '💤 ' : '')) + esc(lot.siteName) + '</span>'
         + '<span class="bldg-pill-sep">·</span>'
         + '<span class="bldg-pill-uv">' + esc(uvTxt) + '</span>'
         + (alert ? '<span class="bldg-pill-alert">⚠ ' + te('Friction') + '</span>' : '');
@@ -2470,18 +2476,26 @@
     }
     state.demoCount = (opts && opts.demoCount) || 0;
 
+    var sandboxCount = Number((opts && opts.sandboxCount) || 0);
     var parkedCount = Number((opts && opts.parkedCount) || 0);
+    var showSandbox = !!(opts && opts.showSandbox);
     var showParked = !!(opts && opts.showParked);
 
     if (!state.sites.length) {
-      if (parkedCount > 0 && !showParked) {
-        host.innerHTML = '<div class="town-all-parked">'
-          + '<p>💤 ' + te('All sites are currently parked.') + '</p>'
-          + '<button type="button" class="btn sm" id="townShowParkedEmpty">💤 ' + te('Show parked in town') + ' (' + parkedCount + ')</button>'
-          + '</div>';
-        var showBtn = host.querySelector('#townShowParkedEmpty');
-        if (showBtn && opts && opts.onToggleParked) {
-          showBtn.addEventListener('click', function () { opts.onToggleParked(true); });
+      if ((sandboxCount > 0 && !showSandbox) || (parkedCount > 0 && !showParked)) {
+        host.innerHTML = '<div class="town-all-hidden">'
+          + '<p>🧪 ' + te('All sites are currently hidden in Sandbox or Parked.') + '</p>'
+          + '<div class="town-all-hidden-acts">'
+          + (sandboxCount > 0 && !showSandbox ? '<button type="button" class="btn sm" id="townShowSandboxEmpty">🧪 ' + te('Show sandbox in town') + ' (' + sandboxCount + ')</button>' : '')
+          + (parkedCount > 0 && !showParked ? '<button type="button" class="btn sm" id="townShowParkedEmpty">💤 ' + te('Show parked in town') + ' (' + parkedCount + ')</button>' : '')
+          + '</div></div>';
+        var sBtn = host.querySelector('#townShowSandboxEmpty');
+        if (sBtn && opts && opts.onToggleSandbox) {
+          sBtn.addEventListener('click', function () { opts.onToggleSandbox(true); });
+        }
+        var pBtn = host.querySelector('#townShowParkedEmpty');
+        if (pBtn && opts && opts.onToggleParked) {
+          pBtn.addEventListener('click', function () { opts.onToggleParked(true); });
         }
         return;
       }
@@ -2605,8 +2619,11 @@
       +         '<button type="button" class="spot-btn' + (state.spotlight === 'all' ? ' active' : '') + '" data-spot="all">' + te('All') + '<span class="spot-badge">' + state.sites.length + '</span></button>'
       +         '<button type="button" class="spot-btn' + (state.spotlight === 'active' ? ' active' : '') + '" data-spot="active">' + te('Active') + '<span class="spot-badge">' + activeCount + '</span></button>'
       +         '<button type="button" class="spot-btn' + (state.spotlight === 'alert' ? ' active' : '') + '" data-spot="alert">' + te('Alerts') + '<span class="spot-badge">' + alertCount + '</span></button>'
+      +         (sandboxCount > 0
+                  ? '<button type="button" class="spot-btn lifecycle-toggle is-sandbox' + (showSandbox ? ' active' : '') + '" id="townSandboxToggle" aria-pressed="' + (showSandbox ? 'true' : 'false') + '" title="' + te('Show sandbox in town') + '">🧪 ' + te('Sandbox') + '<span class="spot-badge">' + sandboxCount + '</span></button>'
+                  : '')
       +         (parkedCount > 0
-                  ? '<button type="button" class="spot-btn parked-toggle' + (showParked ? ' active' : '') + '" id="townParkedToggle" aria-pressed="' + (showParked ? 'true' : 'false') + '" title="' + te('Show parked in town') + '">💤 ' + te('Parked') + '<span class="spot-badge">' + parkedCount + '</span></button>'
+                  ? '<button type="button" class="spot-btn lifecycle-toggle is-parked' + (showParked ? ' active' : '') + '" id="townParkedToggle" aria-pressed="' + (showParked ? 'true' : 'false') + '" title="' + te('Show parked in town') + '">💤 ' + te('Parked') + '<span class="spot-badge">' + parkedCount + '</span></button>'
                   : '')
       +       '</div>'
       +     '</div>'
@@ -2682,6 +2699,12 @@
     state.stageEl.querySelectorAll('[data-spot]').forEach(function (btn) {
       btn.addEventListener('click', function () { setSpotlight(btn.dataset.spot); });
     });
+    var sandboxToggleBtn = state.stageEl.querySelector('#townSandboxToggle');
+    if (sandboxToggleBtn && opts && opts.onToggleSandbox) {
+      sandboxToggleBtn.addEventListener('click', function () {
+        opts.onToggleSandbox(!showSandbox);
+      });
+    }
     var parkedToggleBtn = state.stageEl.querySelector('#townParkedToggle');
     if (parkedToggleBtn && opts && opts.onToggleParked) {
       parkedToggleBtn.addEventListener('click', function () {

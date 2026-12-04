@@ -6,7 +6,7 @@
 <title>Sites — pvuv.ai</title>
 <script src="/theme.js"></script>
 <link rel="stylesheet" href="/console.css">
-<link rel="stylesheet" href="/street-view.css?v=2.2">
+<link rel="stylesheet" href="/street-view.css?v=2.3">
 <style>
   .brand img.logo { height: 26px; display: block; }
   .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
@@ -158,12 +158,17 @@
 
   <div id="sites"><p class="loading" data-i18n="loading…">loading…</p></div>
   <div id="streetRoot" hidden></div>
-  <section id="parkedSection" class="parked-section" hidden></section>
+  <section id="sandboxSection" class="lifecycle-section is-sandbox" hidden></section>
+  <section id="parkedSection" class="lifecycle-section is-parked" hidden></section>
 
   <section id="rankingSection" hidden style="margin-top:26px">
     <div class="head" style="margin-bottom:10px">
       <h2 data-i18n="Site ranking · clean traffic">Site ranking · clean traffic</h2>
       <div class="ranking-head-right">
+        <label class="ranking-toggle is-sandbox" id="rankingSandboxWrap" hidden>
+          <input type="checkbox" id="rankingShowSandbox">
+          <span>🧪 <span data-i18n="Show sandbox">Show sandbox</span> <span id="rankingSandboxCount"></span></span>
+        </label>
         <label class="ranking-toggle" id="rankingParkedWrap" hidden>
           <input type="checkbox" id="rankingShowParked">
           <span>💤 <span data-i18n="Show parked">Show parked</span> <span id="rankingParkedCount"></span></span>
@@ -313,7 +318,7 @@
 <div id="pvToast" class="pv-toast" role="status" aria-live="polite" hidden></div>
 
 <script src="/town-core.js?v=2.1"></script>
-<script src="/street-view.js?v=2.2"></script>
+<script src="/street-view.js?v=2.3"></script>
 <script src="/agent-collab.js"></script>
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -331,11 +336,34 @@ let streetDataPeriod = null;
 let streetReqSeq = 0;
 let lastBranding = null;
 let openCardMenuId = null;
+let sandboxExpanded = false;
 let parkedExpanded = false;
+let showSandboxInTown = false;
 let showParkedInTown = false;
+let showSandboxInRanking = false;
 let showParkedInRanking = false;
 let lastRankingSites = [];
 let toastTimer = 0;
+
+function siteLifecycle(s) {
+  if (!s) return 'active';
+  if (s.lifecycle_status === 'sandbox' || s.lifecycle_status === 'parked' || s.lifecycle_status === 'active') {
+    return s.lifecycle_status;
+  }
+  return s.parked ? 'parked' : 'active';
+}
+
+function lifecycleDurationLabel(status, changedAt) {
+  if (!changedAt || !Number.isFinite(Number(changedAt))) return '';
+  const days = Math.max(0, Math.floor((Date.now() - Number(changedAt)) / 86400000));
+  if (status === 'sandbox') {
+    return days === 0 ? t('Sandboxed today') : t('In sandbox · {d}d').replace('{d}', String(days));
+  }
+  if (status === 'parked') {
+    return days === 0 ? t('Parked today') : t('Parked · {d}d').replace('{d}', String(days));
+  }
+  return '';
+}
 
 function showToast(message, undoFn) {
   const el = document.getElementById('pvToast');
@@ -642,49 +670,62 @@ function handleSiteCardAction(act, siteId) {
   if (act === 'embed') openEmbedModal(s);
   else if (act === 'share') openShareModal(s);
   else if (act === 'settings') openSiteSettingsModal(s);
-  else if (act === 'park') setSiteParked(s, true);
-  else if (act === 'unpark') setSiteParked(s, false);
+  else if (act === 'activate' || act === 'unpark') setSiteLifecycle(s, 'active');
+  else if (act === 'sandbox') setSiteLifecycle(s, 'sandbox');
+  else if (act === 'park') setSiteLifecycle(s, 'parked');
   else if (act === 'trash') moveToTrash(s);
 }
 
-async function setSiteParked(s, targetParked, opts) {
-  const nextStatus = targetParked ? 'parked' : 'active';
+async function setSiteLifecycle(s, targetStatus, opts) {
+  const prevStatus = siteLifecycle(s);
   try {
     const r = await guard(await fetch(`/api/sites/${encodeURIComponent(s.site_id)}/status`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ status: nextStatus }),
+      body: JSON.stringify({ lifecycle_status: targetStatus }),
     }));
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
       showToast(d.error || t('Failed to update site status.'));
       return;
     }
-    s.parked = !!d.parked;
+    const nextStatus = d.lifecycle_status || targetStatus;
+    s.lifecycle_status = nextStatus;
+    s.status_changed_at = d.status_changed_at ?? null;
+    s.parked = nextStatus === 'parked';
     s.parked_at = d.parked_at ?? null;
-    s.lifecycle_status = d.lifecycle_status || nextStatus;
+    s.sandboxed = nextStatus === 'sandbox';
     if (streetData && Array.isArray(streetData.sites)) {
       const st = streetData.sites.find((x) => x.site_id === s.site_id);
       if (st) {
+        st.lifecycle_status = s.lifecycle_status;
+        st.status_changed_at = s.status_changed_at;
         st.parked = s.parked;
         st.parked_at = s.parked_at;
-        st.lifecycle_status = s.lifecycle_status;
+        st.sandboxed = s.sandboxed;
       }
     }
     if (Array.isArray(lastRankingSites)) {
       const rk = lastRankingSites.find((x) => x.site_id === s.site_id);
       if (rk) {
-        rk.parked = s.parked;
         rk.lifecycle_status = s.lifecycle_status;
+        rk.status_changed_at = s.status_changed_at;
+        rk.parked = s.parked;
+        rk.sandboxed = s.sandboxed;
       }
     }
     renderSites();
     renderRanking();
     if (!opts || !opts.silent) {
-      const msg = targetParked
-        ? '💤 ' + t('"{name}" marked as parked — hidden by default while still collecting data.').replace('{name}', s.name)
-        : '▶ ' + t('"{name}" restored to active.').replace('{name}', s.name);
-      showToast(msg, () => setSiteParked(s, !targetParked, { silent: false }));
+      let msg;
+      if (nextStatus === 'sandbox') {
+        msg = '🧪 ' + t('"{name}" moved to Sandbox — collapsed by default while still collecting data.').replace('{name}', s.name);
+      } else if (nextStatus === 'parked') {
+        msg = '💤 ' + t('"{name}" marked as parked — hidden by default while still collecting data.').replace('{name}', s.name);
+      } else {
+        msg = '▶ ' + t('"{name}" restored to active.').replace('{name}', s.name);
+      }
+      showToast(msg, prevStatus !== nextStatus ? () => setSiteLifecycle(s, prevStatus, { silent: false }) : null);
     }
   } catch {
     showToast(t('Failed to update site status.'));
@@ -705,12 +746,21 @@ const DEMO_SITE_SEEDS = [
 ];
 
 function buildActiveTownPayload() {
-  const activeOnly = cachedSites.filter((s) => !s.parked);
-  const parkedCount = cachedSites.length - activeOnly.length;
-  const baseSites = showParkedInTown ? cachedSites.slice() : activeOnly.slice();
+  const activeOnly = cachedSites.filter((s) => siteLifecycle(s) === 'active');
+  const sandboxSites = cachedSites.filter((s) => siteLifecycle(s) === 'sandbox');
+  const parkedSites = cachedSites.filter((s) => siteLifecycle(s) === 'parked');
+  const baseSites = activeOnly.slice();
+  if (showSandboxInTown) baseSites.push(...sandboxSites);
+  if (showParkedInTown) baseSites.push(...parkedSites);
   const baseStreet = streetDataPeriod === activePeriod ? streetData : null;
   if (!demoSitesTarget || demoSitesTarget <= baseSites.length) {
-    return { sites: baseSites, streetData: baseStreet, demoCount: 0, parkedCount };
+    return {
+      sites: baseSites,
+      streetData: baseStreet,
+      demoCount: 0,
+      sandboxCount: sandboxSites.length,
+      parkedCount: parkedSites.length,
+    };
   }
   const extraCount = demoSitesTarget - baseSites.length;
   const synthSites = [];
@@ -764,7 +814,13 @@ function buildActiveTownPayload() {
     totals: { visitors: 0, pageviews: 0, blocked_bots: 0, human_share: 94, goals_count: 0, revenue_total: 0, friction_count: 0, business_grade: 'A', grade_score: 85 },
     sites: synthSummaries,
   };
-  return { sites: [...baseSites, ...synthSites], streetData: mergedStreet, demoCount: extraCount, parkedCount };
+  return {
+    sites: [...baseSites, ...synthSites],
+    streetData: mergedStreet,
+    demoCount: extraCount,
+    sandboxCount: sandboxSites.length,
+    parkedCount: parkedSites.length,
+  };
 }
 
 function renderStreetView() {
@@ -774,8 +830,14 @@ function renderStreetView() {
   window.PVStreet.render(host, {
     sites: payload.sites,
     hasAnySites: cachedSites.length > 0 || payload.sites.length > 0,
+    sandboxCount: payload.sandboxCount || 0,
     parkedCount: payload.parkedCount || 0,
+    showSandbox: showSandboxInTown,
     showParked: showParkedInTown,
+    onToggleSandbox: (next) => {
+      showSandboxInTown = !!next;
+      renderStreetView();
+    },
     onToggleParked: (next) => {
       showParkedInTown = !!next;
       renderStreetView();
@@ -787,7 +849,7 @@ function renderStreetView() {
   });
   const q = (document.getElementById('searchSites').value || '').trim();
   if (q) window.PVStreet.setSearchQuery(q);
-  renderParkedSection();
+  renderLifecycleSections();
 }
 
 function modeLabel(m) {
@@ -809,14 +871,21 @@ function siteCardHtml(s, now) {
   const uvText = o ? ((summaryUvApprox ? '≈' : '') + fmt(o.uv)) : '…';
   const pvText = o ? fmt(o.pv) : '…';
   const isShadow = s.shadow_until && now < s.shadow_until;
-  const isParked = !!s.parked;
+  const lc = siteLifecycle(s);
+  const isSandbox = lc === 'sandbox';
+  const isParked = lc === 'parked';
+  const cardCls = isSandbox ? ' is-sandbox' : (isParked ? ' is-parked' : '');
+  const badgeHtml = isSandbox
+    ? `<span class="tag sandbox-tag">🧪 ${te('Sandbox')}</span>`
+    : (isParked ? `<span class="tag parked-tag">💤 ${te('Parked')}</span>` : '');
+  const durLabel = (isSandbox || isParked) ? lifecycleDurationLabel(lc, s.status_changed_at || s.parked_at) : '';
 
-  return `<div class="scard${isParked ? ' is-parked' : ''}" data-id="${esc(s.site_id)}" tabindex="0" role="link" aria-label="${esc(s.name)}">
+  return `<div class="scard${cardCls}" data-id="${esc(s.site_id)}" tabindex="0" role="link" aria-label="${esc(s.name)}">
     <div class="scard-top">
       <div class="scard-title">
         <div class="scard-name-row">
           <div class="name">${esc(s.name)}</div>
-          ${isParked ? `<span class="tag parked-tag">💤 ${te('Parked')}</span>` : ''}
+          ${badgeHtml}
         </div>
         <div class="dom" title="${esc(doms.join(', '))}">
           <span class="dom-main">${esc(primaryDom)}</span>
@@ -826,13 +895,17 @@ function siteCardHtml(s, now) {
       <div class="menu-wrap">
         <button type="button" class="scard-more-btn" data-menu="${esc(s.site_id)}" aria-label="${te('Site actions')}" title="${te('Site actions')}">⋯</button>
         <div class="menu-pop" id="cmenu-${esc(s.site_id)}" hidden>
-          ${isParked ? `<button type="button" class="menu-item" data-act="unpark" data-id="${esc(s.site_id)}">▶ <span>${te('Resume active')}</span></button><div class="menu-sep"></div>` : ''}
+          ${lc !== 'active' ? `<button type="button" class="menu-item" data-act="activate" data-id="${esc(s.site_id)}">▶ <span>${te('Resume active')}</span></button>` : ''}
+          ${lc === 'sandbox' ? `<button type="button" class="menu-item" data-act="park" data-id="${esc(s.site_id)}">💤 <span>${te('Switch to parked')}</span></button>` : ''}
+          ${lc === 'parked' ? `<button type="button" class="menu-item" data-act="sandbox" data-id="${esc(s.site_id)}">🧪 <span>${te('Switch to sandbox')}</span></button>` : ''}
+          ${lc !== 'active' ? '<div class="menu-sep"></div>' : ''}
           <a class="menu-item" href="/site.html?id=${encodeURIComponent(s.site_id)}#memos">📝 <span>${te('Memos')}</span></a>
           <button type="button" class="menu-item" data-act="embed" data-id="${esc(s.site_id)}">&lt;/&gt; <span>${te('Embed code')}</span></button>
           <button type="button" class="menu-item" data-act="share" data-id="${esc(s.site_id)}">🔗 <span>${te('Share link')}</span></button>
           <button type="button" class="menu-item" data-act="settings" data-id="${esc(s.site_id)}">⚙ <span>${te('Settings')}</span></button>
           <div class="menu-sep"></div>
-          ${!isParked ? `<button type="button" class="menu-item" data-act="park" data-id="${esc(s.site_id)}">💤 <span>${te('Park site')}</span></button>` : ''}
+          ${lc === 'active' ? `<button type="button" class="menu-item" data-act="sandbox" data-id="${esc(s.site_id)}">🧪 <span>${te('Move to sandbox')}</span></button>` : ''}
+          ${lc === 'active' ? `<button type="button" class="menu-item" data-act="park" data-id="${esc(s.site_id)}">💤 <span>${te('Park site')}</span></button>` : ''}
           <button type="button" class="menu-item danger" data-act="trash" data-id="${esc(s.site_id)}">🗑 <span>${te('Move to recycle bin')}</span></button>
         </div>
       </div>
@@ -845,8 +918,9 @@ function siteCardHtml(s, now) {
     <div class="foot">
       <span class="tag" title="${te('Timezone')}">🕒 ${esc(s.timezone || 'UTC')}</span>
       <span class="tag" title="${te('Ad protection mode')}">🛡 ${esc(modeLabel(s.adguard_mode))}</span>
+      ${durLabel ? `<span class="tag${isSandbox ? ' warn' : ''}">⏳ ${esc(durLabel)}</span>` : ''}
       ${isShadow ? `<span class="tag info" title="${te('Shadow mode')}">${te('Shadow mode')}</span>` : ''}
-      ${isParked ? `<button type="button" class="scard-resume-btn" data-quick-unpark="${esc(s.site_id)}">▶ ${te('Resume active')}</button>` : ''}
+      ${lc !== 'active' ? `<button type="button" class="scard-resume-btn" data-quick-activate="${esc(s.site_id)}">▶ ${te('Resume active')}</button>` : ''}
     </div>
   </div>`;
 }
@@ -855,7 +929,7 @@ function bindSiteCardInteractions(root) {
   root.querySelectorAll('.scard').forEach((card) => {
     const id = card.dataset.id;
     card.addEventListener('click', (e) => {
-      if (e.target.closest('.menu-wrap') || e.target.closest('[data-quick-unpark]')) return;
+      if (e.target.closest('.menu-wrap') || e.target.closest('[data-quick-activate]')) return;
       location.href = '/site.html?id=' + encodeURIComponent(id);
     });
     card.addEventListener('keydown', (e) => {
@@ -863,11 +937,11 @@ function bindSiteCardInteractions(root) {
     });
   });
 
-  root.querySelectorAll('[data-quick-unpark]').forEach((btn) => {
+  root.querySelectorAll('[data-quick-activate]').forEach((btn) => {
     btn.addEventListener('click', (e) => {
       e.stopPropagation();
-      const s = cachedSites.find((x) => x.site_id === btn.dataset.quickUnpark);
-      if (s) setSiteParked(s, false);
+      const s = cachedSites.find((x) => x.site_id === btn.dataset.quickActivate);
+      if (s) setSiteLifecycle(s, 'active');
     });
   });
 
@@ -891,20 +965,20 @@ function bindSiteCardInteractions(root) {
   });
 }
 
-function renderParkedSection() {
-  const sec = document.getElementById('parkedSection');
+function renderCollapsedLifecycleGroup(opts) {
+  const sec = document.getElementById(opts.sectionId);
   if (!sec) return;
-  const allParked = cachedSites.filter((s) => !!s.parked);
-  if (!allParked.length) {
+  const allGroup = cachedSites.filter((s) => siteLifecycle(s) === opts.status);
+  if (!allGroup.length) {
     sec.hidden = true;
     sec.innerHTML = '';
     return;
   }
 
   const now = Date.now();
-  const visibleParked = activeView === 'reports'
-    ? filteredSortedSites().filter((s) => !!s.parked)
-    : allParked.slice().sort((a, b) => {
+  const visibleGroup = activeView === 'reports'
+    ? filteredSortedSites().filter((s) => siteLifecycle(s) === opts.status)
+    : allGroup.slice().sort((a, b) => {
         const sa = summaryMap.get(a.site_id) || { uv: 0, pv: 0 };
         const sb = summaryMap.get(b.site_id) || { uv: 0, pv: 0 };
         return (sb.uv - sa.uv) || (sb.pv - sa.pv) || (a.name || '').localeCompare(b.name || '');
@@ -913,7 +987,7 @@ function renderParkedSection() {
   let sumUv = 0;
   let sumPv = 0;
   let hasStats = false;
-  for (const s of allParked) {
+  for (const s of allGroup) {
     const o = summaryMap.get(s.site_id);
     if (o) {
       hasStats = true;
@@ -921,36 +995,60 @@ function renderParkedSection() {
       sumPv += Number(o.pv || 0);
     }
   }
-  const countLabel = activeView === 'reports' && visibleParked.length !== allParked.length
-    ? `${visibleParked.length}/${allParked.length}`
-    : String(allParked.length);
+  const countLabel = activeView === 'reports' && visibleGroup.length !== allGroup.length
+    ? `${visibleGroup.length}/${allGroup.length}`
+    : String(allGroup.length);
+  const expanded = opts.getExpanded();
 
   sec.hidden = false;
   sec.innerHTML = `
-    <button type="button" class="parked-bar" id="parkedBarToggle" aria-expanded="${parkedExpanded ? 'true' : 'false'}" aria-controls="parkedBody">
-      <div class="parked-bar-left">
-        <span class="parked-bar-title">💤 ${te('Parked sites')} (${esc(countLabel)})</span>
-        ${hasStats ? `<span class="parked-bar-stats"><span>${summaryUvApprox ? '≈' : ''}${fmt(sumUv)} ${te('Visitors')}</span><span>·</span><span>${fmt(sumPv)} ${te('Pageviews')}</span></span>` : ''}
-        <span class="parked-bar-note">${te('Still collecting data')}</span>
+    <button type="button" class="lifecycle-bar" id="${esc(opts.toggleId)}" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="${esc(opts.bodyId)}">
+      <div class="lifecycle-bar-left">
+        <span class="lifecycle-bar-title">${opts.icon} ${te(opts.titleKey)} (${esc(countLabel)})</span>
+        ${hasStats ? `<span class="lifecycle-bar-stats"><span>${summaryUvApprox ? '≈' : ''}${fmt(sumUv)} ${te('Visitors')}</span><span>·</span><span>${fmt(sumPv)} ${te('Pageviews')}</span></span>` : ''}
+        <span class="lifecycle-bar-note">${te('Still collecting data')}</span>
       </div>
-      <span class="parked-bar-btn">${parkedExpanded ? `${te('Collapse')} ▴` : `${te('Expand')} ▾`}</span>
+      <span class="lifecycle-bar-btn">${expanded ? `${te('Collapse')} ▴` : `${te('Expand')} ▾`}</span>
     </button>
-    <div class="parked-body" id="parkedBody"${parkedExpanded ? '' : ' hidden'}>
-      ${visibleParked.length
-        ? `<div class="scards">${visibleParked.map((s) => siteCardHtml(s, now)).join('')}</div>`
+    <div class="lifecycle-body" id="${esc(opts.bodyId)}"${expanded ? '' : ' hidden'}>
+      ${visibleGroup.length
+        ? `<div class="scards">${visibleGroup.map((s) => siteCardHtml(s, now)).join('')}</div>`
         : `<p class="empty" style="margin:0">${te('No matching sites.')}</p>`}
     </div>`;
 
-  const toggleBtn = document.getElementById('parkedBarToggle');
+  const toggleBtn = document.getElementById(opts.toggleId);
   if (toggleBtn) {
     toggleBtn.addEventListener('click', () => {
-      parkedExpanded = !parkedExpanded;
-      renderParkedSection();
+      opts.setExpanded(!opts.getExpanded());
+      renderLifecycleSections();
     });
   }
-  if (parkedExpanded) {
+  if (expanded) {
     bindSiteCardInteractions(sec);
   }
+}
+
+function renderLifecycleSections() {
+  renderCollapsedLifecycleGroup({
+    sectionId: 'sandboxSection',
+    toggleId: 'sandboxBarToggle',
+    bodyId: 'sandboxBody',
+    status: 'sandbox',
+    icon: '🧪',
+    titleKey: 'Sandbox sites',
+    getExpanded: () => sandboxExpanded,
+    setExpanded: (v) => { sandboxExpanded = v; },
+  });
+  renderCollapsedLifecycleGroup({
+    sectionId: 'parkedSection',
+    toggleId: 'parkedBarToggle',
+    bodyId: 'parkedBody',
+    status: 'parked',
+    icon: '💤',
+    titleKey: 'Parked sites',
+    getExpanded: () => parkedExpanded,
+    setExpanded: (v) => { parkedExpanded = v; },
+  });
 }
 
 function renderSites() {
@@ -962,33 +1060,39 @@ function renderSites() {
   if (!cachedSites.length) {
     el.innerHTML = `<p class="empty">${te('No sites yet — use the “＋ New site” button to add one.')}<br>`
       + `${te('Just deployed?')} <a href="/health.html">${te('Run the self-check ↗')}</a></p>`;
-    renderParkedSection();
+    renderLifecycleSections();
     return;
   }
   const now = Date.now();
   const list = filteredSortedSites();
-  const activeList = list.filter((s) => !s.parked);
-  const parkedMatches = list.filter((s) => !!s.parked);
-  const totalActive = cachedSites.filter((s) => !s.parked).length;
+  const activeList = list.filter((s) => siteLifecycle(s) === 'active');
+  const sandboxMatches = list.filter((s) => siteLifecycle(s) === 'sandbox');
+  const parkedMatches = list.filter((s) => siteLifecycle(s) === 'parked');
+  const totalActive = cachedSites.filter((s) => siteLifecycle(s) === 'active').length;
 
   if (!activeList.length) {
     if (totalActive === 0) {
-      el.innerHTML = `<p class="empty">${te('All sites are currently parked — expand the Parked sites bar below to view or resume.')}</p>`;
-    } else if (parkedMatches.length > 0) {
-      el.innerHTML = `<p class="empty">${esc(t('No active sites match — {n} parked site(s) matched below.').replace('{n}', String(parkedMatches.length)))} `
-        + `<button type="button" class="btn sm" id="expandParkedHint" style="margin-left:8px">${te('Expand parked sites')} ▾</button></p>`;
-      const hintBtn = document.getElementById('expandParkedHint');
-      if (hintBtn) hintBtn.addEventListener('click', () => { parkedExpanded = true; renderParkedSection(); });
+      el.innerHTML = `<p class="empty">${te('All sites are currently in Sandbox or Parked — expand the collapsed bars below to view or resume.')}</p>`;
+    } else if (sandboxMatches.length > 0 || parkedMatches.length > 0) {
+      const matchedTotal = sandboxMatches.length + parkedMatches.length;
+      el.innerHTML = `<p class="empty">${esc(t('No active sites match — {n} site(s) matched in collapsed sections below.').replace('{n}', String(matchedTotal)))} `
+        + `<button type="button" class="btn sm" id="expandHiddenHint" style="margin-left:8px">${te('Expand matching')} ▾</button></p>`;
+      const hintBtn = document.getElementById('expandHiddenHint');
+      if (hintBtn) hintBtn.addEventListener('click', () => {
+        if (sandboxMatches.length > 0) sandboxExpanded = true;
+        if (parkedMatches.length > 0) parkedExpanded = true;
+        renderLifecycleSections();
+      });
     } else {
       el.innerHTML = `<p class="empty">${te('No matching sites.')}</p>`;
     }
-    renderParkedSection();
+    renderLifecycleSections();
     return;
   }
 
   el.innerHTML = '<div class="scards">' + activeList.map((s) => siteCardHtml(s, now)).join('') + '</div>';
   bindSiteCardInteractions(el);
-  renderParkedSection();
+  renderLifecycleSections();
 }
 
 function openEmbedModal(s) {
@@ -1176,29 +1280,49 @@ async function loadSites() {
 
 function renderRanking() {
   const sec = document.getElementById('rankingSection');
-  const wrap = document.getElementById('rankingParkedWrap');
-  const cntEl = document.getElementById('rankingParkedCount');
-  const chk = document.getElementById('rankingShowParked');
-  const all = lastRankingSites || [];
-  const parkedCount = all.filter((s) => !!s.parked).length;
-  if (wrap) wrap.hidden = parkedCount === 0;
-  if (cntEl) cntEl.textContent = parkedCount > 0 ? `(${parkedCount})` : '';
-  if (chk) chk.checked = showParkedInRanking;
+  const sWrap = document.getElementById('rankingSandboxWrap');
+  const sCnt = document.getElementById('rankingSandboxCount');
+  const sChk = document.getElementById('rankingShowSandbox');
+  const pWrap = document.getElementById('rankingParkedWrap');
+  const pCnt = document.getElementById('rankingParkedCount');
+  const pChk = document.getElementById('rankingShowParked');
 
-  const sites = showParkedInRanking ? all : all.filter((s) => !s.parked);
+  const all = lastRankingSites || [];
+  const sandboxCount = all.filter((s) => siteLifecycle(s) === 'sandbox').length;
+  const parkedCount = all.filter((s) => siteLifecycle(s) === 'parked').length;
+  if (sWrap) sWrap.hidden = sandboxCount === 0;
+  if (sCnt) sCnt.textContent = sandboxCount > 0 ? `(${sandboxCount})` : '';
+  if (sChk) sChk.checked = showSandboxInRanking;
+  if (pWrap) pWrap.hidden = parkedCount === 0;
+  if (pCnt) pCnt.textContent = parkedCount > 0 ? `(${parkedCount})` : '';
+  if (pChk) pChk.checked = showParkedInRanking;
+
+  const sites = all.filter((s) => {
+    const lc = siteLifecycle(s);
+    if (lc === 'sandbox') return showSandboxInRanking;
+    if (lc === 'parked') return showParkedInRanking;
+    return true;
+  });
   if (all.length < 2 || sites.length === 0) { sec.hidden = true; return; }
   sec.hidden = false;
   const pending = sites.every((s) => !s.external_pv && !s.internal_pv) && sites.some((s) => s.clean_pv > 0);
   const dash = `<span class="muted" title="${te('populated by the hourly rollup — check back after :05')}">—</span>`;
-  const body = sites.map((s, i) => `<tr${s.parked ? ' class="ranking-parked-row"' : ''}>
-    <td class="muted">${i + 1}</td>
-    <td><a href="/site.html?id=${esc(s.site_id)}">${esc(s.name)}</a>${s.parked ? ` <span class="tag parked-tag" style="margin-left:6px">💤 ${te('Parked')}</span>` : ''}</td>
-    <td class="num"><b>${pending ? dash : fmt(s.external_pv)}</b></td>
-    <td class="num muted">${pending ? dash : fmt(s.internal_pv)}</td>
-    <td class="num">${fmt(s.clean_pv)}</td>
-    <td class="num muted">${fmt(s.pv)}</td>
-    <td class="num">${s.quality_score}%</td>
-  </tr>`).join('');
+  const body = sites.map((s, i) => {
+    const lc = siteLifecycle(s);
+    const rowCls = lc === 'sandbox' ? ' class="ranking-sandbox-row"' : (lc === 'parked' ? ' class="ranking-parked-row"' : '');
+    const tag = lc === 'sandbox'
+      ? ` <span class="tag sandbox-tag" style="margin-left:6px">🧪 ${te('Sandbox')}</span>`
+      : (lc === 'parked' ? ` <span class="tag parked-tag" style="margin-left:6px">💤 ${te('Parked')}</span>` : '');
+    return `<tr${rowCls}>
+      <td class="muted">${i + 1}</td>
+      <td><a href="/site.html?id=${esc(s.site_id)}">${esc(s.name)}</a>${tag}</td>
+      <td class="num"><b>${pending ? dash : fmt(s.external_pv)}</b></td>
+      <td class="num muted">${pending ? dash : fmt(s.internal_pv)}</td>
+      <td class="num">${fmt(s.clean_pv)}</td>
+      <td class="num muted">${fmt(s.pv)}</td>
+      <td class="num">${s.quality_score}%</td>
+    </tr>`;
+  }).join('');
   document.getElementById('ranking').innerHTML = `<table>
     <thead><tr>
       <th>#</th><th>${te('Site')}</th><th class="num">${te('External clean')}</th><th class="num">${te('Internal (mutual)')}</th>
@@ -1206,6 +1330,10 @@ function renderRanking() {
     </tr></thead><tbody>${body}</tbody></table>`;
 }
 
+document.getElementById('rankingShowSandbox').addEventListener('change', (e) => {
+  showSandboxInRanking = !!e.target.checked;
+  renderRanking();
+});
 document.getElementById('rankingShowParked').addEventListener('change', (e) => {
   showParkedInRanking = !!e.target.checked;
   renderRanking();
@@ -1335,12 +1463,23 @@ async function loadTokens() {
   while (sel.children.length > 1) sel.removeChild(sel.lastChild);
   try {
     const { sites } = await (await guard(await fetch('/api/sites'))).json();
-    const activeSites = (sites || []).filter((s) => !s.parked);
-    const parkedSites = (sites || []).filter((s) => !!s.parked);
+    const activeSites = (sites || []).filter((s) => siteLifecycle(s) === 'active');
+    const sandboxSites = (sites || []).filter((s) => siteLifecycle(s) === 'sandbox');
+    const parkedSites = (sites || []).filter((s) => siteLifecycle(s) === 'parked');
     for (const s of activeSites) {
       const o = document.createElement('option');
       o.value = s.site_id; o.textContent = s.name;
       sel.appendChild(o);
+    }
+    if (sandboxSites.length) {
+      const grp = document.createElement('optgroup');
+      grp.label = `🧪 ${t('Sandbox sites')} (${sandboxSites.length})`;
+      for (const s of sandboxSites) {
+        const o = document.createElement('option');
+        o.value = s.site_id; o.textContent = `🧪 ${s.name}`;
+        grp.appendChild(o);
+      }
+      sel.appendChild(grp);
     }
     if (parkedSites.length) {
       const grp = document.createElement('optgroup');

@@ -1440,16 +1440,24 @@ main.town-wide {
   .town-drawer, .bldg-pill, .dist-plate { transition: none; }
 }
 
-/* Parked sites integration in Site Town 2.0 */
-.spot-btn.parked-toggle {
+/* 3-state Lifecycle (Sandbox + Parked) integration in Site Town 2.0 */
+.spot-btn.lifecycle-toggle {
   border-left: 1px solid var(--tw-glass-stroke);
   margin-left: 2px;
-  padding-left: 10px;
+  padding-left: 9px;
   color: var(--muted);
 }
-.spot-btn.parked-toggle.active {
+.spot-btn.lifecycle-toggle.is-sandbox.active {
+  color: var(--warn-text);
+  background: var(--warn-bg);
+}
+.spot-btn.lifecycle-toggle.is-parked.active {
   color: var(--text);
   background: var(--surface-3);
+}
+.bldg-pill.is-sandbox {
+  border-color: var(--warn-border);
+  border-style: dashed;
 }
 .bldg-pill.is-parked {
   opacity: 0.78;
@@ -1457,6 +1465,18 @@ main.town-wide {
 }
 .bldg-pill.is-parked .bldg-pill-name {
   color: var(--tw-pill-muted);
+}
+.dr-sandbox-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--warn-bg);
+  color: var(--warn-text);
+  border: 1px solid var(--warn-border);
 }
 .dr-parked-pill {
   display: inline-flex;
@@ -1470,7 +1490,7 @@ main.town-wide {
   color: var(--muted);
   border: 1px dashed var(--border-3);
 }
-.town-all-parked {
+.town-all-hidden {
   padding: 36px 20px;
   text-align: center;
   background: var(--surface);
@@ -1478,4 +1498,5 @@ main.town-wide {
   border-radius: 18px;
   color: var(--muted);
 }
-.town-all-parked p { margin: 0 0 12px; font-size: 13.5px; }
+.town-all-hidden p { margin: 0 0 12px; font-size: 13.5px; }
+.town-all-hidden-acts { display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }

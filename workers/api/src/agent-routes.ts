@@ -37,7 +37,7 @@ import {
   deleteSiteMemo,
 } from './site-memos';
 import {
-  parseParkedTarget,
+  parseLifecycleTarget,
   setSiteLifecycleStatus,
 } from './site-lifecycle';
 import { ApiError } from './queries';
@@ -583,16 +583,17 @@ export async function handleAgentRoutes(
     return json({ error: 'method not allowed' }, 405);
   }
 
-  // 6f. Site Lifecycle Status (active <-> parked; orthogonal to recycle bin)
-  const lifecycleMatch = sub.match(/^\/sites\/([A-Za-z0-9_-]{3,24})(?:\/(status|park|unpark))?$/);
+  // 6f. Site Lifecycle Status (active | sandbox | parked; orthogonal to recycle bin)
+  const lifecycleMatch = sub.match(/^\/sites\/([A-Za-z0-9_-]{3,24})(?:\/(status|park|unpark|sandbox))?$/);
   if (lifecycleMatch) {
     const [, siteId, action] = lifecycleMatch;
     const isPatchRoot = !action && request.method === 'PATCH';
     const isStatusAction = action === 'status' && (request.method === 'PATCH' || request.method === 'POST');
     const isParkAction = action === 'park' && request.method === 'POST';
     const isUnparkAction = action === 'unpark' && request.method === 'POST';
+    const isSandboxAction = action === 'sandbox' && request.method === 'POST';
 
-    if (isPatchRoot || isStatusAction || isParkAction || isUnparkAction) {
+    if (isPatchRoot || isStatusAction || isParkAction || isUnparkAction || isSandboxAction) {
       const caller = await authenticateRequest(request, env, now);
       try {
         await authorizeSiteCaller(db, caller, siteId, 'write_sites');
@@ -609,20 +610,20 @@ export async function handleAgentRoutes(
         throw err;
       }
 
-      const body = (isParkAction || isUnparkAction)
+      const body = (isParkAction || isUnparkAction || isSandboxAction)
         ? await readJsonBody(request).catch(() => ({} as Record<string, unknown>))
         : await readJsonBody(request);
-      const targetParked = isUnparkAction
-        ? false
-        : parseParkedTarget(body, isParkAction ? true : undefined);
+      const targetStatus = isUnparkAction
+        ? 'active'
+        : parseLifecycleTarget(body, isParkAction ? 'parked' : isSandboxAction ? 'sandbox' : undefined);
 
-      const updated = await setSiteLifecycleStatus(db, siteId, targetParked, now);
+      const updated = await setSiteLifecycleStatus(db, siteId, targetStatus, now);
       await recordAgentAudit(
         db,
         caller,
         'api:set_site_status',
         siteId,
-        `${updated.name} -> ${updated.lifecycle_status}`,
+        `${updated.name} (${updated.previous_status} -> ${updated.lifecycle_status})`,
         'ok',
         now,
       );

@@ -2581,14 +2581,20 @@ export interface RankingSite {
   internal_pv: number;   // clean pv referred by another owned site (mutual)
   external_pv: number;   // clean pv from outside — the ranking basis
   score: number;         // default ranking score = external_pv
+  lifecycle_status: 'active' | 'sandbox' | 'parked';
+  status_changed_at: number | null;
   parked: boolean;
-  lifecycle_status: 'active' | 'parked';
+  sandboxed: boolean;
 }
 
 export async function ranking(db: D1Database, period: Period, limit = 100, ownerId?: string) {
   const siteRows = await db.prepare(
-    "SELECT site_id, name, allowed_domains, owner_id, parked FROM sites WHERE status = 'active' AND deleted_at IS NULL AND name != '__pvuv_selftest'",
-  ).all<{ site_id: string; name: string; allowed_domains: string; owner_id: string; parked: number | null }>();
+    "SELECT site_id, name, allowed_domains, owner_id, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE status = 'active' AND deleted_at IS NULL AND name != '__pvuv_selftest'",
+  ).all<{
+    site_id: string; name: string; allowed_domains: string; owner_id: string;
+    lifecycle_status: string | null; status_changed_at: number | null;
+    parked: number | null; parked_at: number | null;
+  }>();
 
   // Owned-domain set across the WHOLE deployment — internal-referral detection
   // is global (a visit from owner A's site to owner B's is still an internal
@@ -2646,8 +2652,22 @@ export async function ranking(db: D1Database, period: Period, limit = 100, owner
       quality_score: Math.round(human_share * 100),
       internal_pv: sp.internal, external_pv: sp.external,
       score: sp.external,
-      parked: Boolean(s.parked),
-      lifecycle_status: s.parked ? 'parked' : 'active',
+      ...(() => {
+        const raw = typeof s.lifecycle_status === 'string' ? s.lifecycle_status.trim().toLowerCase() : '';
+        const ls: 'active' | 'sandbox' | 'parked' =
+          raw === 'sandbox' || raw === 'parked' || raw === 'active'
+            ? raw
+            : (s.parked ? 'parked' : 'active');
+        const changedAt = ls === 'active'
+          ? null
+          : (s.status_changed_at ?? (ls === 'parked' ? s.parked_at ?? null : null));
+        return {
+          lifecycle_status: ls,
+          status_changed_at: changedAt,
+          parked: ls === 'parked',
+          sandboxed: ls === 'sandbox',
+        };
+      })(),
     });
   }
   out.sort((a, b) => b.score - a.score || b.clean_pv - a.clean_pv);

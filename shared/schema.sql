@@ -64,10 +64,13 @@ CREATE TABLE sites (
   deleted_at      INTEGER,                   -- non-NULL = soft-deleted into recycle bin (added by 0022)
   webhook_secret  TEXT,                      -- per-site signing secret for revenue webhooks (added by 0023)
   public_config   TEXT,                      -- JSON privacy toggles for public share dashboard (added by 0025)
-  parked          INTEGER NOT NULL DEFAULT 0,-- 1 = parked/idle site (still ingests; collapsed in console by default) (added by 0028)
-  parked_at       INTEGER                    -- epoch ms when parked; NULL = active (added by 0028)
+  parked          INTEGER NOT NULL DEFAULT 0,-- compat flag: 1 when lifecycle_status='parked' (added by 0028)
+  parked_at       INTEGER,                   -- compat timestamp when parked (added by 0028)
+  lifecycle_status TEXT NOT NULL DEFAULT 'active', -- 'active' | 'sandbox' | 'parked' (added by 0029)
+  status_changed_at INTEGER                  -- epoch ms when moved to sandbox/parked; NULL = active (added by 0029)
 );
 CREATE INDEX idx_sites_owner_parked ON sites(owner_id, parked, deleted_at);
+CREATE INDEX idx_sites_deleted_lifecycle ON sites(deleted_at, lifecycle_status);
 
 -- raw events (monthly-partitioned; initial month 202607)
 CREATE TABLE events_202607 (

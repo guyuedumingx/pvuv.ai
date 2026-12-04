@@ -33,7 +33,7 @@ import { verifySession, SESSION_COOKIE, authenticateRequest, authorizeSiteCaller
 import { handleMcpHttp } from '../../api/src/mcp-http';
 import { handleAgentRoutes } from '../../api/src/agent-routes';
 import { handleProRoutes } from '../../api/src/pro-routes';
-import { normalizeSiteLifecycle, parseIncludeParked } from '../../api/src/site-lifecycle';
+import { buildLifecycleWhereClause, normalizeSiteLifecycle } from '../../api/src/site-lifecycle';
 import {
   normalizePublicConfig, maskPublicOverview, maskPublicBreakdown, maskPublicTimeseries,
   type PublicShareConfig,
@@ -747,12 +747,16 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
 
   // Concept C / Site Town 2.0: batched street/town summary in ONE fast call (visitors, bots, friction, hourly24h, grade, level)
   if ((path === '/api/sites/street-summary' || path === '/api/sites/street') && request.method === 'GET') {
-    const includeParked = parseIncludeParked(url.searchParams.get('include_parked'), true);
-    const parkedClause = includeParked ? '' : ' AND COALESCE(parked, 0) = 0';
+    const lc = buildLifecycleWhereClause({
+      lifecycleStatus: url.searchParams.get('lifecycle_status'),
+      includeParked: url.searchParams.get('include_parked'),
+    });
+    const where = ['owner_id = ?', 'deleted_at IS NULL', "status != 'deleted'", "name != '__pvuv_selftest'", ...lc.clauses];
     const rows = await env.DB.prepare(
-      `SELECT site_id, name, allowed_domains, timezone, parked, parked_at FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest'${parkedClause} ORDER BY created_at DESC`,
-    ).bind(user).all<{
+      `SELECT site_id, name, allowed_domains, timezone, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
+    ).bind(user, ...lc.binds).all<{
       site_id: string; name: string; allowed_domains: string | null; timezone: string | null;
+      lifecycle_status: string | null; status_changed_at: number | null;
       parked: number | null; parked_at: number | null;
     }>();
     return json(await sitesStreetSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
@@ -761,12 +765,14 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   // recycle bin: soft-deleted sites
   if (path === '/api/sites/trash' && request.method === 'GET') {
     const rows = await env.DB.prepare(
-      "SELECT site_id, name, allowed_domains, adguard_mode, timezone, created_at, deleted_at, parked, parked_at FROM sites WHERE owner_id = ? AND (deleted_at IS NOT NULL OR status = 'deleted') AND name != '__pvuv_selftest' ORDER BY deleted_at DESC, created_at DESC",
+      "SELECT site_id, name, allowed_domains, adguard_mode, timezone, created_at, deleted_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE owner_id = ? AND (deleted_at IS NOT NULL OR status = 'deleted') AND name != '__pvuv_selftest' ORDER BY deleted_at DESC, created_at DESC",
     ).bind(user).all<Record<string, unknown>>();
     return json({
       sites: rows.results.map((r) => ({
         ...r,
         ...normalizeSiteLifecycle({
+          lifecycle_status: r.lifecycle_status as string | null | undefined,
+          status_changed_at: r.status_changed_at as number | null | undefined,
           parked: r.parked as number | boolean | null | undefined,
           parked_at: r.parked_at as number | null | undefined,
         }),
@@ -776,22 +782,31 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
 
   if (path === '/api/sites') {
     if (request.method === 'GET') {
-      const includeParked = parseIncludeParked(url.searchParams.get('include_parked'), true);
-      const parkedClause = includeParked ? '' : ' AND COALESCE(parked, 0) = 0';
-      const [rows, trashCount, parkedCount] = await Promise.all([
+      const lc = buildLifecycleWhereClause({
+        lifecycleStatus: url.searchParams.get('lifecycle_status'),
+        includeParked: url.searchParams.get('include_parked'),
+      });
+      const where = ['owner_id = ?', 'deleted_at IS NULL', "status != 'deleted'", "name != '__pvuv_selftest'", ...lc.clauses];
+      const [rows, trashCount, lifecycleCounts] = await Promise.all([
         env.DB.prepare(
-          `SELECT site_id, name, allowed_domains, adguard_mode, adclient, timezone, created_at, status, shadow_until, public_token, public_config, parked, parked_at, EXISTS(SELECT 1 FROM visitor_profiles vp WHERE vp.site_id = sites.site_id) AS has_data FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest'${parkedClause} ORDER BY created_at DESC`,
-        ).bind(user).all<Record<string, unknown>>(),
+          `SELECT site_id, name, allowed_domains, adguard_mode, adclient, timezone, created_at, status, shadow_until, public_token, public_config, lifecycle_status, status_changed_at, parked, parked_at, EXISTS(SELECT 1 FROM visitor_profiles vp WHERE vp.site_id = sites.site_id) AS has_data FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
+        ).bind(user, ...lc.binds).all<Record<string, unknown>>(),
         env.DB.prepare(
           "SELECT COUNT(*) AS n FROM sites WHERE owner_id = ? AND (deleted_at IS NOT NULL OR status = 'deleted') AND name != '__pvuv_selftest'",
         ).bind(user).first<{ n: number }>(),
         env.DB.prepare(
-          "SELECT COUNT(*) AS n FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest' AND COALESCE(parked, 0) = 1",
-        ).bind(user).first<{ n: number }>(),
+          `SELECT
+             SUM(CASE WHEN COALESCE(lifecycle_status, CASE WHEN COALESCE(parked, 0) = 1 THEN 'parked' ELSE 'active' END) = 'sandbox' THEN 1 ELSE 0 END) AS sandbox_n,
+             SUM(CASE WHEN COALESCE(lifecycle_status, CASE WHEN COALESCE(parked, 0) = 1 THEN 'parked' ELSE 'active' END) = 'parked' THEN 1 ELSE 0 END) AS parked_n
+           FROM sites
+           WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest'`,
+        ).bind(user).first<{ sandbox_n: number | null; parked_n: number | null }>(),
       ]);
       const normalized = rows.results.map((r) => ({
         ...r,
         ...normalizeSiteLifecycle({
+          lifecycle_status: r.lifecycle_status as string | null | undefined,
+          status_changed_at: r.status_changed_at as number | null | undefined,
           parked: r.parked as number | boolean | null | undefined,
           parked_at: r.parked_at as number | null | undefined,
         }),
@@ -799,7 +814,8 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       return json({
         sites: normalized,
         trashed_count: trashCount?.n ?? 0,
-        parked_count: parkedCount?.n ?? 0,
+        sandbox_count: lifecycleCounts?.sandbox_n ?? 0,
+        parked_count: lifecycleCounts?.parked_n ?? 0,
       });
     }
     if (request.method === 'POST') return createSite(request, env, user);

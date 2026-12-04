@@ -23,6 +23,7 @@ import {
   frictionDiagnostics, listAnnotations, createAnnotation, sessionsFeed, sessionTimeline,
 } from './deep-queries';
 import { siteBriefing } from './street-queries';
+import { normalizeSiteLifecycle } from './site-lifecycle';
 
 type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -101,9 +102,13 @@ export async function getSiteDiagnosisBundle(
   now: number = Date.now(),
 ) {
   const meta = await db
-    .prepare('SELECT site_id, name, allowed_domains, timezone, parked, parked_at FROM sites WHERE site_id = ?')
+    .prepare('SELECT site_id, name, allowed_domains, timezone, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE site_id = ?')
     .bind(siteId)
-    .first<{ site_id: string; name: string; allowed_domains: string | null; timezone: string | null; parked: number | null; parked_at: number | null }>();
+    .first<{
+      site_id: string; name: string; allowed_domains: string | null; timezone: string | null;
+      lifecycle_status: string | null; status_changed_at: number | null;
+      parked: number | null; parked_at: number | null;
+    }>();
   if (!meta) throw new ApiError(404, 'site not found');
 
   const tz = meta.timezone || 'UTC';
@@ -221,16 +226,13 @@ export async function getSiteDiagnosisBundle(
     });
   }
 
-  const isParked = Boolean(meta.parked);
   return {
     site: {
       site_id: meta.site_id,
       name: meta.name,
       domains,
       timezone: tz,
-      parked: isParked,
-      parked_at: isParked ? (meta.parked_at ?? null) : null,
-      lifecycle_status: isParked ? 'parked' : 'active',
+      ...normalizeSiteLifecycle(meta),
     },
     period: { token: periodToken || '7d', start: period.start, end: period.end },
     kpis: {

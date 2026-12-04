@@ -23,7 +23,7 @@ import {
 import { handleMcpHttp } from './mcp-http';
 import { handleAgentRoutes } from './agent-routes';
 import { handleProRoutes } from './pro-routes';
-import { normalizeSiteLifecycle, parseIncludeParked } from './site-lifecycle';
+import { buildLifecycleWhereClause, normalizeSiteLifecycle } from './site-lifecycle';
 import { bearerFrom } from '../../../shared/tokens';
 import { hmacSign } from '../../../shared/ids';
 
@@ -141,14 +141,17 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (url.pathname === '/v1/sites') {
     const caller = await authenticateRequest(request, env);
     assertScope(caller, 'read');
-    const includeParked = parseIncludeParked(url.searchParams.get('include_parked'), true);
+    const lc = buildLifecycleWhereClause({
+      lifecycleStatus: url.searchParams.get('lifecycle_status'),
+      includeParked: url.searchParams.get('include_parked'),
+    });
     const f = callerSiteSqlFilter(caller);
-    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
-    if (!includeParked) where.push('COALESCE(parked, 0) = 0');
+    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses, ...lc.clauses];
     const rows = await env.DB.prepare(
-      `SELECT site_id, name, allowed_domains, timezone, created_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at`,
-    ).bind(...f.binds).all<{
+      `SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at`,
+    ).bind(...f.binds, ...lc.binds).all<{
       site_id: string; name: string; allowed_domains: string; timezone: string; created_at: number;
+      lifecycle_status: string | null; status_changed_at: number | null;
       parked: number | null; parked_at: number | null;
     }>();
     return json({
@@ -183,14 +186,17 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (url.pathname === '/v1/sites/street-summary' || url.pathname === '/v1/sites/street') {
     const caller = await authenticateRequest(request, env);
     assertScope(caller, 'read');
-    const includeParked = parseIncludeParked(url.searchParams.get('include_parked'), true);
+    const lc = buildLifecycleWhereClause({
+      lifecycleStatus: url.searchParams.get('lifecycle_status'),
+      includeParked: url.searchParams.get('include_parked'),
+    });
     const f = callerSiteSqlFilter(caller);
-    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
-    if (!includeParked) where.push('COALESCE(parked, 0) = 0');
+    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses, ...lc.clauses];
     const rows = await env.DB.prepare(
-      `SELECT site_id, name, allowed_domains, timezone, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
-    ).bind(...f.binds).all<{
+      `SELECT site_id, name, allowed_domains, timezone, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
+    ).bind(...f.binds, ...lc.binds).all<{
       site_id: string; name: string; allowed_domains: string | null; timezone: string | null;
+      lifecycle_status: string | null; status_changed_at: number | null;
       parked: number | null; parked_at: number | null;
     }>();
     return json(await sitesStreetSummary(env.DB, rows.results, url.searchParams.get('period')));

@@ -80,34 +80,36 @@ export const TOOLS = [
   },
   {
     name: 'list_sites',
-    description: 'List sites accessible to this key (ids, domains, timezone, parked, lifecycle_status). Includes parked sites by default; pass include_parked=false for active sites only.',
+    description: 'List sites accessible to this key (ids, domains, timezone, lifecycle_status, status_changed_at, parked, sandboxed). Optionally filter by lifecycle_status ("all" | "active" | "sandbox" | "parked").',
     inputSchema: {
       type: 'object',
       properties: {
-        include_parked: { type: 'boolean', description: 'Include parked/idle sites (default true; pass false for active sites only)' },
+        lifecycle_status: { type: 'string', enum: ['all', 'active', 'sandbox', 'parked'], description: 'Filter by lifecycle status (default "all")' },
+        include_parked: { type: 'boolean', description: 'Backward-compatible filter when lifecycle_status is "all" (default true)' },
       },
     },
   },
   {
     name: 'set_site_status',
-    description: 'Mark a site as "parked" (collapsed/hidden by default in console while still ingesting) or restore it to "active". Requires write_sites scope.',
+    description: 'Set a site lifecycle status to "active", "sandbox" (observation), or "parked" (idle). Both sandbox and parked stay collapsed in console while still ingesting. Requires write_sites scope.',
     inputSchema: {
       type: 'object',
       properties: {
         ...siteArg,
-        status: { type: 'string', enum: ['active', 'parked'], description: 'Target lifecycle status: "parked" or "active"' },
+        status: { type: 'string', enum: ['active', 'sandbox', 'parked'], description: 'Target lifecycle status: "active" | "sandbox" | "parked"' },
       },
       required: ['site_id', 'status'],
     },
   },
   {
     name: 'get_street_summary',
-    description: 'Portfolio-wide batched summary across all sites (visitors, pageviews, human share, blocked bots, friction, revenue, Business Grade, Tycoon Level, parked/lifecycle_status).',
+    description: 'Portfolio-wide batched summary across all sites (visitors, pageviews, human share, blocked bots, friction, revenue, Business Grade, Tycoon Level, lifecycle_status).',
     inputSchema: {
       type: 'object',
       properties: {
         ...periodArg,
-        include_parked: { type: 'boolean', description: 'Include parked/idle sites (default true; pass false for active sites only)' },
+        lifecycle_status: { type: 'string', enum: ['all', 'active', 'sandbox', 'parked'], description: 'Filter by lifecycle status (default "all")' },
+        include_parked: { type: 'boolean', description: 'Backward-compatible filter when lifecycle_status is "all" (default true)' },
       },
     },
   },
@@ -514,18 +516,24 @@ export async function callTool(name, a = {}) {
     case 'get_site_diagnosis_bundle':
       return fmt(await api(`/v1/sites/${sid(a)}/diagnosis-bundle`, { period: P(a) }));
     case 'list_sites': {
-      const d = await api('/v1/sites', { include_parked: a.include_parked === false ? 'false' : undefined });
+      const d = await api('/v1/sites', {
+        lifecycle_status: a.lifecycle_status,
+        include_parked: a.include_parked === false ? 'false' : undefined,
+      });
       if (!d.sites?.length) return 'No sites found for this key.';
-      return d.sites.map((s) =>
-        `${s.site_id}  ${s.name}  [${(s.domains || []).join(', ')}]  tz=${s.timezone}${s.parked ? '  [parked]' : ''}`).join('\n');
+      return d.sites.map((s) => {
+        const tag = s.lifecycle_status === 'sandbox' ? '  [sandbox]' : (s.lifecycle_status === 'parked' || s.parked ? '  [parked]' : '');
+        return `${s.site_id}  ${s.name}  [${(s.domains || []).join(', ')}]  tz=${s.timezone}${tag}`;
+      }).join('\n');
     }
     case 'set_site_status': {
-      if (!a.status) throw new Error('status ("active" | "parked") is required');
+      if (!a.status) throw new Error('status ("active" | "sandbox" | "parked") is required');
       return fmt(await api(`/v1/sites/${sid(a)}/status`, {}, { method: 'PATCH', body: { status: a.status } }));
     }
     case 'get_street_summary':
       return fmt(await api('/v1/sites/street-summary', {
         period: a.period || 'today',
+        lifecycle_status: a.lifecycle_status,
         include_parked: a.include_parked === false ? 'false' : undefined,
       }));
     case 'get_site_briefing':

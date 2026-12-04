@@ -36,7 +36,9 @@
     background: none !important;
   }
   .switch-pop li.switch-group-hd:first-child { margin-top: 0; padding-top: 3px; }
+  .switch-pop li.switch-group-hd[data-group="sandbox"] { border-top: 1px dashed var(--warn-border); color: var(--warn-text); padding-top: 8px; margin-top: 6px; }
   .switch-pop li.switch-group-hd[data-group="parked"] { border-top: 1px dashed var(--border); padding-top: 8px; margin-top: 6px; }
+  .switch-pop li.is-sandbox .nm { color: var(--text-2); font-weight: 500; }
   .switch-pop li.is-parked .nm { color: var(--text-2); font-weight: 500; }
   .switch-pop li .nm-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
   .switch-pop li .nm { font-weight: 600; color: var(--text); }
@@ -384,8 +386,14 @@
       <ul id="switchList" role="listbox"></ul>
     </div>
   </div>
-  <span class="parked-pill" id="siteParkedBadge" hidden>💤 <span data-i18n="Parked">Parked</span></span>
-  <button type="button" class="btn sm park-toggle-btn" id="siteLifecycleBtn" hidden></button>
+  <div class="menu-wrap" id="siteLifecycleWrap" hidden>
+    <button type="button" class="btn sm lifecycle-btn" id="siteLifecycleBtn" aria-haspopup="menu" aria-expanded="false"></button>
+    <div class="menu-pop left lifecycle-menu-pop" id="siteLifecyclePop" hidden role="menu">
+      <button type="button" class="menu-item" role="menuitem" data-set-lc="active">🟢 <span data-i18n="Active (main)">Active (main)</span><span class="lc-check" data-lc-chk="active"></span></button>
+      <button type="button" class="menu-item" role="menuitem" data-set-lc="sandbox">🧪 <span data-i18n="Sandbox sites">Sandbox sites</span><span class="lc-check" data-lc-chk="sandbox"></span></button>
+      <button type="button" class="menu-item" role="menuitem" data-set-lc="parked">💤 <span data-i18n="Parked sites">Parked sites</span><span class="lc-check" data-lc-chk="parked"></span></button>
+    </div>
+  </div>
   <span class="rt-pill" id="realtimePill" title="Active human visitors in the last 5 minutes">
     <span class="pulse"></span><b id="rtCount">0</b> <span data-i18n="online · 5 min">online · 5 min</span>
   </span>
@@ -476,7 +484,9 @@
         <button type="button" class="menu-item" id="menuConnectAi">🤖 <span data-i18n="Connect AI">Connect AI</span></button>
         <button type="button" class="menu-item" id="embedBtn">&lt;/&gt; <span data-i18n="Embed code">Embed code</span></button>
         <button type="button" class="menu-item" id="shareBtn">🔗 <span data-i18n="Share link">Share link</span></button>
-        <button type="button" class="menu-item" id="menuToggleParked" hidden></button>
+        <button type="button" class="menu-item" id="menuSetActive" hidden>▶ <span data-i18n="Resume active">Resume active</span></button>
+        <button type="button" class="menu-item" id="menuSetSandbox" hidden>🧪 <span data-i18n="Move to sandbox">Move to sandbox</span></button>
+        <button type="button" class="menu-item" id="menuSetParked" hidden>💤 <span data-i18n="Park site">Park site</span></button>
         <div class="menu-sep"></div>
         <button type="button" class="menu-item" id="dlJsonBtn">⬇ <span data-i18n="Download JSON">Download JSON</span></button>
         <button type="button" class="menu-item" id="dlCsvBtn">📄 <span data-i18n="Download CSV">Download CSV</span></button>
@@ -507,7 +517,7 @@
   </section>
 
   <div class="shadow-banner" id="shadowBanner" hidden></div>
-  <div class="parked-banner" id="parkedBanner" hidden></div>
+  <div class="lifecycle-banner" id="lifecycleBanner" hidden></div>
   <div class="filters" id="filters"></div>
   <div id="alertsDrawer">
     <div class="alerts" id="alerts"></div>
@@ -1381,6 +1391,12 @@ function closePopovers() {
   document.getElementById('filterPop').hidden = true;
   const sp = document.getElementById('segPop');
   if (sp) sp.hidden = true;
+  const lcp = document.getElementById('siteLifecyclePop');
+  if (lcp) {
+    lcp.hidden = true;
+    const lcb = document.getElementById('siteLifecycleBtn');
+    if (lcb) lcb.setAttribute('aria-expanded', 'false');
+  }
   document.getElementById('customRangePop').hidden = true;
   if (window.PVBriefing) window.PVBriefing.close();
   closeSwitch();
@@ -2474,8 +2490,29 @@ function restorePrefs() {
 
 let allSites = [];
 let siteShadowUntil = 0;
-let siteParked = false;
+let siteLifecycleStatus = 'active';
+let siteStatusChangedAt = null;
 let siteToastTimer = 0;
+
+function siteLifecycleOf(s) {
+  if (!s) return 'active';
+  if (s.lifecycle_status === 'sandbox' || s.lifecycle_status === 'parked' || s.lifecycle_status === 'active') {
+    return s.lifecycle_status;
+  }
+  return s.parked ? 'parked' : 'active';
+}
+
+function formatSiteLifecycleAge(status, changedAt) {
+  if (!changedAt || !Number.isFinite(Number(changedAt))) return '';
+  const days = Math.max(0, Math.floor((Date.now() - Number(changedAt)) / 86400000));
+  if (status === 'sandbox') {
+    return days === 0 ? t('Sandboxed today') : t('In sandbox · {d}d').replace('{d}', String(days));
+  }
+  if (status === 'parked') {
+    return days === 0 ? t('Parked today') : t('Parked · {d}d').replace('{d}', String(days));
+  }
+  return '';
+}
 
 function showSiteToast(message, undoFn) {
   const el = document.getElementById('pvToast');
@@ -2500,73 +2537,120 @@ function showSiteToast(message, undoFn) {
 }
 
 function syncSiteLifecycleUI() {
-  const badge = document.getElementById('siteParkedBadge');
+  const wrap = document.getElementById('siteLifecycleWrap');
   const btn = document.getElementById('siteLifecycleBtn');
-  const menuBtn = document.getElementById('menuToggleParked');
-  const banner = document.getElementById('parkedBanner');
+  const pop = document.getElementById('siteLifecyclePop');
+  const banner = document.getElementById('lifecycleBanner');
+  const mActive = document.getElementById('menuSetActive');
+  const mSandbox = document.getElementById('menuSetSandbox');
+  const mParked = document.getElementById('menuSetParked');
   const hasSite = allSites.some((x) => x.site_id === site);
+  const lc = siteLifecycleStatus;
+  const ageText = formatSiteLifecycleAge(lc, siteStatusChangedAt);
 
-  if (badge) badge.hidden = !siteParked;
+  if (wrap) wrap.hidden = !hasSite;
   if (btn) {
-    btn.hidden = !hasSite;
-    btn.classList.toggle('is-resume', siteParked);
-    btn.classList.toggle('is-ghost', !siteParked);
-    btn.textContent = siteParked ? `▶ ${t('Resume active')}` : `💤 ${t('Park site')}`;
-    btn.title = siteParked
-      ? t('Restore to active site list')
-      : t('Mark as parked (collapsed by default in overview, still collects data)');
+    btn.classList.remove('is-active-ghost', 'is-sandbox', 'is-parked');
+    if (lc === 'sandbox') {
+      btn.classList.add('is-sandbox');
+      btn.textContent = `🧪 ${t('Sandbox')}${ageText ? ` · ${ageText}` : ''} ▾`;
+    } else if (lc === 'parked') {
+      btn.classList.add('is-parked');
+      btn.textContent = `💤 ${t('Parked')} ▾`;
+    } else {
+      btn.classList.add('is-active-ghost');
+      btn.textContent = `${t('Lifecycle status')} ▾`;
+    }
+    btn.title = t('Change site lifecycle status (Active / Sandbox / Parked)');
   }
-  if (menuBtn) {
-    menuBtn.hidden = !hasSite;
-    menuBtn.innerHTML = siteParked
-      ? `▶ <span>${te('Resume active')}</span>`
-      : `💤 <span>${te('Park site')}</span>`;
+  if (pop) {
+    pop.querySelectorAll('[data-set-lc]').forEach((item) => {
+      const isCur = item.dataset.setLc === lc;
+      item.classList.toggle('current', isCur);
+      const chk = item.querySelector('[data-lc-chk]');
+      if (chk) chk.textContent = isCur ? '✓' : '';
+    });
   }
+  if (mActive) mActive.hidden = !hasSite || lc === 'active';
+  if (mSandbox) {
+    mSandbox.hidden = !hasSite || lc === 'sandbox';
+    const sp = mSandbox.querySelector('span');
+    if (sp) sp.textContent = t(lc === 'active' ? 'Move to sandbox' : 'Switch to sandbox');
+  }
+  if (mParked) {
+    mParked.hidden = !hasSite || lc === 'parked';
+    const sp = mParked.querySelector('span');
+    if (sp) sp.textContent = t(lc === 'active' ? 'Park site' : 'Switch to parked');
+  }
+
   if (banner) {
-    if (!siteParked) {
+    banner.classList.remove('is-sandbox', 'is-parked');
+    if (lc === 'active') {
       banner.hidden = true;
       banner.innerHTML = '';
     } else {
+      const isSandbox = lc === 'sandbox';
+      banner.classList.add(isSandbox ? 'is-sandbox' : 'is-parked');
       banner.hidden = false;
-      banner.innerHTML = `<span><b>💤 ${te('Parked')}</b> — ${te('This site is parked and collapsed by default in the site list — PV/UV and behavior analytics continue collecting normally.')}</span>`
-        + `<button type="button" id="parkedBannerResumeBtn" class="btn sm park-toggle-btn is-resume parked-banner-act">▶ ${te('Resume active')}</button>`;
-      const rb = document.getElementById('parkedBannerResumeBtn');
-      if (rb) rb.addEventListener('click', () => toggleCurrentSiteParked(false));
+      const headLbl = isSandbox ? `🧪 ${te('Sandbox sites')}` : `💤 ${te('Parked sites')}`;
+      const bodyTxt = isSandbox
+        ? te('This site is in Sandbox observation and collapsed by default in the site list — PV/UV and behavior analytics continue collecting normally.')
+        : te('This site is parked and collapsed by default in the site list — PV/UV and behavior analytics continue collecting normally.');
+      const altStatus = isSandbox ? 'parked' : 'sandbox';
+      const altLabel = isSandbox ? `💤 ${te('Switch to parked')}` : `🧪 ${te('Switch to sandbox')}`;
+      banner.innerHTML = `<span><b>${headLbl}</b>${ageText ? ` (${esc(ageText)})` : ''} — ${bodyTxt}</span>`
+        + `<div class="lifecycle-banner-acts">`
+        + `<button type="button" id="lcBannerAltBtn" class="btn sm">${altLabel}</button>`
+        + `<button type="button" id="lcBannerResumeBtn" class="btn sm lifecycle-btn is-resume">▶ ${te('Resume active')}</button>`
+        + `</div>`;
+      const rb = document.getElementById('lcBannerResumeBtn');
+      if (rb) rb.addEventListener('click', () => setCurrentSiteLifecycle('active'));
+      const ab = document.getElementById('lcBannerAltBtn');
+      if (ab) ab.addEventListener('click', () => setCurrentSiteLifecycle(altStatus));
     }
   }
 }
 
-async function toggleCurrentSiteParked(targetParked, opts) {
-  const nextStatus = targetParked ? 'parked' : 'active';
+async function setCurrentSiteLifecycle(targetStatus, opts) {
+  const prevStatus = siteLifecycleStatus;
+  if (targetStatus === prevStatus) return;
   const btn = document.getElementById('siteLifecycleBtn');
   if (btn) btn.disabled = true;
   try {
     const r = await guard(await fetch(`/api/sites/${encodeURIComponent(site)}/status`, {
       method: 'PATCH',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ status: nextStatus }),
+      body: JSON.stringify({ lifecycle_status: targetStatus }),
     }));
     const d = await r.json().catch(() => ({}));
     if (!r.ok) {
       showSiteToast(d.error || t('Failed to update site status.'));
       return;
     }
-    siteParked = !!d.parked;
+    siteLifecycleStatus = d.lifecycle_status || targetStatus;
+    siteStatusChangedAt = d.status_changed_at ?? null;
     const me = allSites.find((x) => x.site_id === site);
     if (me) {
-      me.parked = siteParked;
+      me.lifecycle_status = siteLifecycleStatus;
+      me.status_changed_at = siteStatusChangedAt;
+      me.parked = siteLifecycleStatus === 'parked';
       me.parked_at = d.parked_at ?? null;
-      me.lifecycle_status = d.lifecycle_status || nextStatus;
+      me.sandboxed = siteLifecycleStatus === 'sandbox';
     }
     syncSiteLifecycleUI();
     if (!document.getElementById('switchPop').hidden) {
       renderSwitchList(document.getElementById('switchSearch').value || '');
     }
     if (!opts || !opts.silent) {
-      const msg = siteParked
-        ? '💤 ' + t('"{name}" marked as parked — hidden by default while still collecting data.').replace('{name}', siteName)
-        : '▶ ' + t('"{name}" restored to active.').replace('{name}', siteName);
-      showSiteToast(msg, () => toggleCurrentSiteParked(!siteParked, { silent: false }));
+      let msg;
+      if (siteLifecycleStatus === 'sandbox') {
+        msg = '🧪 ' + t('"{name}" moved to Sandbox — collapsed by default while still collecting data.').replace('{name}', siteName);
+      } else if (siteLifecycleStatus === 'parked') {
+        msg = '💤 ' + t('"{name}" marked as parked — hidden by default while still collecting data.').replace('{name}', siteName);
+      } else {
+        msg = '▶ ' + t('"{name}" restored to active.').replace('{name}', siteName);
+      }
+      showSiteToast(msg, () => setCurrentSiteLifecycle(prevStatus, { silent: false }));
     }
   } catch {
     showSiteToast(t('Failed to update site status.'));
@@ -2575,11 +2659,24 @@ async function toggleCurrentSiteParked(targetParked, opts) {
   }
 }
 
-document.getElementById('siteLifecycleBtn').addEventListener('click', () => toggleCurrentSiteParked(!siteParked));
-document.getElementById('menuToggleParked').addEventListener('click', () => {
+document.getElementById('siteLifecycleBtn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const pop = document.getElementById('siteLifecyclePop');
+  const open = pop.hidden;
   closePopovers();
-  toggleCurrentSiteParked(!siteParked);
+  pop.hidden = !open;
+  document.getElementById('siteLifecycleBtn').setAttribute('aria-expanded', String(open));
 });
+document.getElementById('siteLifecyclePop').addEventListener('click', (e) => e.stopPropagation());
+document.querySelectorAll('#siteLifecyclePop [data-set-lc]').forEach((item) => {
+  item.addEventListener('click', () => {
+    closePopovers();
+    setCurrentSiteLifecycle(item.dataset.setLc);
+  });
+});
+document.getElementById('menuSetActive').addEventListener('click', () => { closePopovers(); setCurrentSiteLifecycle('active'); });
+document.getElementById('menuSetSandbox').addEventListener('click', () => { closePopovers(); setCurrentSiteLifecycle('sandbox'); });
+document.getElementById('menuSetParked').addEventListener('click', () => { closePopovers(); setCurrentSiteLifecycle('parked'); });
 
 async function loadSiteName() {
   try {
@@ -2589,7 +2686,8 @@ async function loadSiteName() {
     if (s) {
       if (s.name) siteName = s.name;
       siteShadowUntil = s.shadow_until || 0;
-      siteParked = !!s.parked;
+      siteLifecycleStatus = siteLifecycleOf(s);
+      siteStatusChangedAt = s.status_changed_at ?? s.parked_at ?? null;
     }
   } catch { /* ignore */ }
   document.getElementById('titleText').textContent = siteName;
@@ -2663,24 +2761,39 @@ function renderSwitchList(filter) {
     ul.innerHTML = `<div class="none">${te('No sites found')}</div>`;
     return;
   }
-  const activeItems = items.filter((s) => !s.parked);
-  const parkedItems = items.filter((s) => !!s.parked);
+  const activeItems = items.filter((s) => siteLifecycleOf(s) === 'active');
+  const sandboxItems = items.filter((s) => siteLifecycleOf(s) === 'sandbox');
+  const parkedItems = items.filter((s) => siteLifecycleOf(s) === 'parked');
+  const hasSecondary = sandboxItems.length > 0 || parkedItems.length > 0;
   let firstOptionDone = false;
   const renderRow = (s) => {
     const isFirst = !firstOptionDone;
     firstOptionDone = true;
-    const cls = [s.site_id === site ? 'current' : '', isFirst ? 'active' : '', s.parked ? 'is-parked' : ''].filter(Boolean).join(' ');
+    const lc = siteLifecycleOf(s);
+    const cls = [
+      s.site_id === site ? 'current' : '',
+      isFirst ? 'active' : '',
+      lc === 'sandbox' ? 'is-sandbox' : '',
+      lc === 'parked' ? 'is-parked' : '',
+    ].filter(Boolean).join(' ');
+    const badge = lc === 'sandbox'
+      ? `<span class="tag sandbox-tag">🧪 ${te('Sandbox')}</span>`
+      : (lc === 'parked' ? `<span class="tag parked-tag">💤 ${te('Parked')}</span>` : '');
     return `<li role="option" data-id="${esc(s.site_id)}" class="${cls}">
-      <span class="nm-row"><span class="nm">${esc(s.name || s.site_id)}</span>${s.parked ? `<span class="tag parked-tag">💤 ${te('Parked')}</span>` : ''}</span>
+      <span class="nm-row"><span class="nm">${esc(s.name || s.site_id)}</span>${badge}</span>
       ${siteDomain(s) ? `<span class="dm">${esc(siteDomain(s))}</span>` : ''}
     </li>`;
   };
   let html = '';
   if (activeItems.length) {
-    if (parkedItems.length) {
+    if (hasSecondary) {
       html += `<li class="switch-group-hd" role="presentation" data-group="active">${te('Active sites')} (${activeItems.length})</li>`;
     }
     html += activeItems.map(renderRow).join('');
+  }
+  if (sandboxItems.length) {
+    html += `<li class="switch-group-hd" role="presentation" data-group="sandbox">🧪 ${te('Sandbox sites')} (${sandboxItems.length})</li>`;
+    html += sandboxItems.map(renderRow).join('');
   }
   if (parkedItems.length) {
     html += `<li class="switch-group-hd" role="presentation" data-group="parked">💤 ${te('Parked sites')} (${parkedItems.length})</li>`;

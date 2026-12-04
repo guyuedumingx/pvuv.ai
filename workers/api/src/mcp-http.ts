@@ -44,7 +44,8 @@ import {
   listSiteMemos, createSiteMemo, updateSiteMemo, deleteSiteMemo,
 } from './site-memos';
 import {
-  normalizeSiteLifecycle, parseIncludeParked, parseParkedTarget, setSiteLifecycleStatus,
+  SITE_LIFECYCLE_STATUSES,
+  buildLifecycleWhereClause, normalizeSiteLifecycle, parseLifecycleTarget, setSiteLifecycleStatus,
 } from './site-lifecycle';
 import type { AgentScope } from '../../../shared/agent-keys';
 
@@ -89,21 +90,26 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'list_sites',
-    description: 'List sites accessible to this key (site_id, name, domains, timezone, parked, parked_at, lifecycle_status). Includes parked sites by default; pass include_parked=false for active sites only.',
+    description: 'List sites accessible to this key (site_id, name, domains, timezone, lifecycle_status, status_changed_at, parked, sandboxed). Returns all non-deleted sites by default; optionally filter by lifecycle_status ("all" | "active" | "sandbox" | "parked").',
     requiredScope: 'read',
     inputSchema: {
       type: 'object',
       properties: {
+        lifecycle_status: {
+          type: 'string',
+          enum: ['all', ...SITE_LIFECYCLE_STATUSES],
+          description: 'Filter by lifecycle_status: "all" (default) | "active" | "sandbox" | "parked"',
+        },
         include_parked: {
           type: 'boolean',
-          description: 'Include parked/idle sites (default true; pass false to return active sites only)',
+          description: 'Backward-compatible filter when lifecycle_status is "all" (default true; pass false to exclude parked sites)',
         },
       },
     },
   },
   {
     name: 'set_site_status',
-    description: 'Mark a site as "parked" (idle/low-priority: collapsed & hidden by default in the console while 100% continuing event ingestion & rollups) or restore it to "active". Orthogonal to the recycle bin. Requires `write_sites` scope.',
+    description: 'Set a site lifecycle status to "active", "sandbox" (Google sandbox / observation period), or "parked" (idle/low-priority). Both sandbox and parked sites are collapsed by default in the console while 100% continuing event ingestion & rollups. Orthogonal to the recycle bin. Requires `write_sites` scope.',
     requiredScope: 'write_sites',
     audited: true,
     inputSchema: {
@@ -112,8 +118,8 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
         ...SITE_PROP,
         status: {
           type: 'string',
-          enum: ['active', 'parked'],
-          description: 'Target lifecycle status: "parked" (collapsed/hidden by default in console; still collects data) or "active" (normal active site)',
+          enum: [...SITE_LIFECYCLE_STATUSES],
+          description: 'Target lifecycle status: "active" | "sandbox" | "parked"',
         },
       },
       required: ['site_id', 'status'],
@@ -121,15 +127,20 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'get_street_summary',
-    description: 'Portfolio-wide summary across all accessible sites in one call: visitors, pageviews, human share, blocked bots, friction, revenue, Business Grade (S–D), Tycoon Level (Lv.1–Lv.5), and parked/lifecycle_status.',
+    description: 'Portfolio-wide summary across all accessible sites in one call: visitors, pageviews, human share, blocked bots, friction, revenue, Business Grade (S–D), Tycoon Level (Lv.1–Lv.5), and lifecycle_status/status_changed_at.',
     requiredScope: 'read',
     inputSchema: {
       type: 'object',
       properties: {
         ...PERIOD_PROP,
+        lifecycle_status: {
+          type: 'string',
+          enum: ['all', ...SITE_LIFECYCLE_STATUSES],
+          description: 'Filter by lifecycle_status: "all" (default) | "active" | "sandbox" | "parked"',
+        },
         include_parked: {
           type: 'boolean',
-          description: 'Include parked/idle sites (default true; pass false for active sites only)',
+          description: 'Backward-compatible filter when lifecycle_status is "all" (default true)',
         },
       },
     },
@@ -742,15 +753,18 @@ export async function executeMcpTool(
   try {
     switch (name) {
       case 'list_sites': {
-        const includeParked = parseIncludeParked(args.include_parked, true);
+        const lc = buildLifecycleWhereClause({
+          lifecycleStatus: args.lifecycle_status,
+          includeParked: args.include_parked,
+        });
         const f = callerSiteSqlFilter(caller);
-        const where = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
-        if (!includeParked) where.push('COALESCE(parked, 0) = 0');
+        const where = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses, ...lc.clauses];
         const rows = await db
-          .prepare(`SELECT site_id, name, allowed_domains, timezone, created_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
-          .bind(...f.binds)
+          .prepare(`SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
+          .bind(...f.binds, ...lc.binds)
           .all<{
             site_id: string; name: string; allowed_domains: string; timezone: string; created_at: number;
+            lifecycle_status: string | null; status_changed_at: number | null;
             parked: number | null; parked_at: number | null;
           }>();
         result = {
@@ -778,21 +792,24 @@ export async function executeMcpTool(
           await recordAgentAudit(db, caller, `mcp:${name}`, siteId, `denied: ${err instanceof Error ? err.message : 'forbidden'}`, 'denied', now);
           throw err;
         }
-        const targetParked = parseParkedTarget(args);
-        result = await setSiteLifecycleStatus(db, siteId, targetParked, now);
+        const targetStatus = parseLifecycleTarget(args);
+        result = await setSiteLifecycleStatus(db, siteId, targetStatus, now);
         break;
       }
 
       case 'get_street_summary': {
-        const includeParked = parseIncludeParked(args.include_parked, true);
+        const lc = buildLifecycleWhereClause({
+          lifecycleStatus: args.lifecycle_status,
+          includeParked: args.include_parked,
+        });
         const f = callerSiteSqlFilter(caller);
-        const where = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
-        if (!includeParked) where.push('COALESCE(parked, 0) = 0');
+        const where = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses, ...lc.clauses];
         const rows = await db
-          .prepare(`SELECT site_id, name, allowed_domains, timezone, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
-          .bind(...f.binds)
+          .prepare(`SELECT site_id, name, allowed_domains, timezone, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
+          .bind(...f.binds, ...lc.binds)
           .all<{
             site_id: string; name: string; allowed_domains: string | null; timezone: string | null;
+            lifecycle_status: string | null; status_changed_at: number | null;
             parked: number | null; parked_at: number | null;
           }>();
         result = await sitesStreetSummary(db, rows.results, typeof args.period === 'string' ? args.period : 'today', now);
