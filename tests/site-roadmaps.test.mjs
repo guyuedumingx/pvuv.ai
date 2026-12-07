@@ -1085,36 +1085,127 @@ test('7. Minimalist Human-First UI: signal classification, Linkfield background 
   assert.equal(cls.isActionRequiredStep(urgentLiveErr), true);
   assert.equal(cls.isActionRequiredStep(blockedStep), true);
 
-  // Site classification
-  const quietLinkfieldSite = {
+  // Site classification & tightened Progress & Wins signal
+  const nowMs = Date.parse('2026-12-07T08:00:00Z');
+  const staleLaunchSite = {
     lifecycle_status: 'active',
     stats: { achieved_steps: 1, total_steps: 4 },
     cadence: { effect_7d: { uv_clean_7d: 54, uv_delta_pct: null, errors_7d: 3, errors_prev_7d: 0 } },
     steps: [
-      { status: 'achieved', horizon: 'now', assigned_agent: '云端管家', is_overdue: false, is_due_today: false },
+      { status: 'achieved', horizon: 'now', assigned_agent: '云端管家', achieved_at: nowMs - 14 * 86400e3, is_overdue: false, is_due_today: false },
       linkfieldBg,
     ],
   };
-  assert.equal(cls.isActionSite(quietLinkfieldSite), false);
-  assert.equal(cls.isDueSite(quietLinkfieldSite), false);
-  assert.equal(cls.isProgressSite(quietLinkfieldSite), true);
+  assert.equal(cls.isActionSite(staleLaunchSite), false);
+  assert.equal(cls.isDueSite(staleLaunchSite), false);
+  assert.equal(cls.isProgressSite(staleLaunchSite, nowMs), false, 'stale >7d single launch milestone must not clutter Progress tab');
+
+  const freshAchievedSite = {
+    lifecycle_status: 'active',
+    stats: { achieved_steps: 1, total_steps: 4 },
+    cadence: { effect_7d: { uv_clean_7d: 54, uv_delta_pct: null, errors_7d: 0, errors_prev_7d: 0 } },
+    steps: [
+      { status: 'achieved', horizon: 'now', assigned_agent: '云端管家', achieved_at: nowMs - 2 * 86400e3, is_overdue: false, is_due_today: false },
+      linkfieldBg,
+    ],
+  };
+  assert.equal(cls.isProgressSite(freshAchievedSite, nowMs), true);
+  assert.match(cls.progressReasonLabel(freshAchievedSite, nowMs), /近 7 天新达成 1 步/);
+
+  const multiMilestoneSite = {
+    lifecycle_status: 'active',
+    stats: { achieved_steps: 2, total_steps: 4 },
+    cadence: { effect_7d: { uv_clean_7d: 30, uv_delta_pct: null, errors_7d: 0, errors_prev_7d: 0 } },
+    steps: [
+      { status: 'achieved', horizon: 'now', achieved_at: nowMs - 20 * 86400e3, is_overdue: false, is_due_today: false },
+      { status: 'achieved', horizon: 'next', achieved_at: nowMs - 10 * 86400e3, is_overdue: false, is_due_today: false },
+    ],
+  };
+  assert.equal(cls.isProgressSite(multiMilestoneSite, nowMs), true);
 
   const urgentSite = {
     lifecycle_status: 'active',
     stats: { achieved_steps: 1, total_steps: 4 },
-    cadence: { effect_7d: { uv_clean_7d: 754, uv_delta_pct: 25, errors_7d: 39, errors_prev_7d: 0 } },
+    profile: { owner_agent: '云端管家' },
+    cadence: {
+      cadence_status: 'cooldown',
+      next_safe_release_date: '2026-12-11',
+      effect_7d: { uv_clean_7d: 754, uv_delta_pct: 18, errors_7d: 39, errors_prev_7d: 0 },
+    },
     steps: [urgentLiveErr, linkfieldBg],
   };
   assert.equal(cls.isActionSite(urgentSite), true);
-  assert.equal(cls.isProgressSite(urgentSite), true);
+  assert.equal(cls.isProgressSite(urgentSite, nowMs), true);
+  assert.match(cls.progressReasonLabel(urgentSite, nowMs), /近 7 天 UV \+18%/);
 
   const liftedNoAchievedSite = {
     lifecycle_status: 'active',
     stats: { achieved_steps: 0, total_steps: 2 },
-    cadence: { effect_7d: { uv_clean_7d: 45, uv_delta_pct: 32, errors_7d: 0, errors_prev_7d: 0 } },
+    cadence: { effect_7d: { uv_clean_7d: 45, uv_delta_pct: 15, errors_7d: 0, errors_prev_7d: 0 } },
     steps: [{ status: 'planned', horizon: 'next', assigned_agent: '云端管家', is_overdue: false, is_due_today: false }],
   };
-  assert.equal(cls.isProgressSite(liftedNoAchievedSite), true);
+  assert.equal(cls.isProgressSite(liftedNoAchievedSite, nowMs), true);
+
+  // Decision-ready 3-cell guidance (Act vs Wait · Who Owns It · When)
+  const techHotfixDec = cls.describeStepDecision({
+    status: 'in_progress',
+    horizon: 'now',
+    category: 'tech',
+    assigned_agent: '云端管家',
+    target_date: '2026-12-15',
+    days_remaining: 8,
+    is_overdue: false,
+    is_due_today: false,
+  }, urgentSite);
+  assert.equal(techHotfixDec.action.tone, 'act');
+  assert.match(techHotfixDec.action.title, /静默热修/);
+  assert.match(techHotfixDec.owner.title, /云端管家（需触发\/排期执行）/);
+  assert.match(techHotfixDec.timing.title, /计划 2026-12-15 前完成（还有 8 天）/);
+  assert.match(techHotfixDec.timing.hint, /SEO 冷却至 2026-12-11/);
+  assert.match(techHotfixDec.honestFallback, /尚未开始执行/);
+
+  const nonTechCooldownDec = cls.describeStepDecision({
+    status: 'in_progress',
+    horizon: 'now',
+    category: 'content',
+    assigned_agent: '云端管家',
+    target_date: '2026-12-15',
+    days_remaining: 8,
+    is_overdue: false,
+    is_due_today: false,
+  }, urgentSite);
+  assert.equal(nonTechCooldownDec.action.tone, 'warn');
+  assert.match(nonTechCooldownDec.action.title, /等待冷却结束再改/);
+
+  const linkfieldDec = cls.describeStepDecision({
+    status: 'in_progress',
+    horizon: 'now',
+    category: 'seo',
+    assigned_agent: 'linkfield-resident',
+    target_date: '2027-01-05',
+    days_remaining: 29,
+    is_overdue: false,
+    is_due_today: false,
+  }, urgentSite);
+  assert.equal(linkfieldDec.action.tone, 'wait');
+  assert.match(linkfieldDec.action.title, /等着就行 · 后台自动跑/);
+  assert.match(linkfieldDec.owner.title, /Linkfield 自动代理/);
+  assert.match(linkfieldDec.timing.title, /目标复盘日 2027-01-05/);
+
+  const holdDec = cls.describeStepDecision({
+    status: 'in_progress',
+    horizon: 'hold',
+    category: 'product',
+    assigned_agent: '云端管家',
+    target_date: '2026-12-12',
+    days_remaining: 5,
+    is_overdue: false,
+    is_due_today: false,
+  }, urgentSite);
+  assert.equal(holdDec.action.tone, 'wait');
+  assert.match(holdDec.action.title, /等着就行 · 静默观察中/);
+  assert.match(holdDec.owner.title, /云端管家（到期自动复盘）/);
+  assert.match(holdDec.timing.title, /目标复盘日 2026-12-12/);
 
   // Default-collapsed engineering details & single-column editorial hooks
   assert.match(ovJs, /showEngineering:\s*false/);
@@ -1133,6 +1224,8 @@ test('7. Minimalist Human-First UI: signal classification, Linkfield background 
     /\.rm-single-wrap\b/,
     /\.rm-plan-list\b/,
     /\.rm-agent-drawer\b/,
+    /\.rm-dec-bar\b/,
+    /\.rm-quiet-row-btn\b/,
   ]) {
     assert.match(css, selector, `missing minimalist CSS rule ${selector}`);
   }
@@ -1148,6 +1241,7 @@ test('7. Minimalist Human-First UI: signal classification, Linkfield background 
     'Overall Goal', 'Add Step', 'Edit Goal', 'Update Progress', 'Completed',
     'View execution details for Agent',
     'Engineering Config, SEO Guardrails & Audit Log (For Agents, Collapsed by Default)',
+    'Act or wait', 'Who owns it', 'When / review', 'What is planned', 'Loading details…',
   ]) {
     assert.notEqual(ctx.window.PVI18N.t(key), key, `missing zh translation for "${key}"`);
   }

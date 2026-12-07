@@ -1370,6 +1370,11 @@
       'View execution details for Agent': '查看给 Agent 的执行细节',
       'Engineering Config, SEO Guardrails & Audit Log (For Agents, Collapsed by Default)': '工程配置、SEO 护栏与变更记录（给 Agent 看，默认收起）',
       'Edit Engineering & Strategy Config': '编辑工程与战略配置',
+      'Act or wait': '现在做什么（改还是等）',
+      'Who owns it': '谁在负责',
+      'When / review': '什么时候做 / 看结果',
+      'Loading details…': '正在读取详细说明…',
+      'What is planned': '具体打算怎么改 / 做什么',
     },
     ja: {
       'API tokens': 'API トークン',

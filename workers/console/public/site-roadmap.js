@@ -152,7 +152,8 @@
     return '';
   }
 
-  function humanStepMeta(st) {
+  function humanStepMeta(st, site) {
+    var lifecycle = (site && site.lifecycle_status) || 'active';
     if (st.status === 'achieved') {
       return { kind: 'done', label: isZh() ? '已完成' : 'Completed' };
     }
@@ -160,7 +161,7 @@
       return { kind: 'muted', label: isZh() ? '已跳过' : 'Skipped' };
     }
     if (st.status === 'blocked') {
-      return { kind: 'alert', label: isZh() ? '已受阻' : 'Blocked' };
+      return { kind: 'alert', label: isZh() ? '需处理' : 'Blocked' };
     }
     if (st.status === 'missed') {
       return { kind: 'alert', label: isZh() ? '未达成' : 'Missed' };
@@ -177,37 +178,225 @@
     if (isBackgroundAutoStep(st)) {
       return { kind: 'auto', label: isZh() ? '后台自动跑' : 'Running in Background' };
     }
+    if (st.horizon === 'hold' || lifecycle === 'sandbox' || lifecycle === 'parked') {
+      return { kind: 'wait', label: isZh() ? '等复盘' : 'Observing' };
+    }
     if (st.horizon === 'now') {
-      return { kind: 'focus', label: isZh() ? '当前重点' : 'Current Focus' };
+      return { kind: 'focus', label: isZh() ? '需动手改' : 'Action Needed' };
     }
     if (st.status === 'partial') {
       return { kind: 'warn', label: isZh() ? '部分完成' : 'Partially Done' };
-    }
-    if (st.horizon === 'hold') {
-      return { kind: 'wait', label: isZh() ? '等待复盘' : 'Waiting Review' };
     }
     if (st.status === 'in_progress') {
       return { kind: 'active', label: isZh() ? '进行中' : 'In Progress' };
     }
     return { kind: 'next', label: isZh() ? '下一步' : 'Next Up' };
   }
-  function defaultProgressCopy(st) {
-    if (st.status === 'achieved') return isZh() ? '已完成验收。' : 'Completed and verified.';
-    if (st.status === 'skipped') return isZh() ? '已跳过此步骤。' : 'Skipped.';
-    if (st.status === 'blocked') return isZh() ? '当前受阻，需要处理。' : 'Blocked — needs attention.';
-    if (st.status === 'missed') return isZh() ? '未达到预期目标，待复盘调整。' : 'Target missed — review needed.';
-    if (isBackgroundAutoStep(st)) {
-      return isZh()
-        ? 'Linkfield 后台自动执行中，到期自动提醒。'
-        : 'Running automatically via Linkfield — will alert when due.';
+
+  function describeStepDecision(st, site, profile, cadence) {
+    var prof = profile || {};
+    var cad = cadence || {};
+    var lifecycle = (site && site.lifecycle_status) || 'active';
+    var zh = isZh();
+    var isBg = isBackgroundAutoStep(st);
+    var isHoldLike = st.horizon === 'hold' || lifecycle === 'sandbox' || lifecycle === 'parked';
+    var isCooldown = cad.cadence_status === 'cooldown';
+    var nextSafe = cad.next_safe_release_date || '';
+
+    // 1. Act or Wait?
+    var action;
+    if (st.status === 'achieved') {
+      action = {
+        tone: 'done',
+        title: zh ? '已完成 · 无需操作' : 'Completed · No action needed',
+        hint: zh ? '已完成验收闭环' : 'Verified and closed',
+      };
+    } else if (st.status === 'skipped') {
+      action = {
+        tone: 'muted',
+        title: zh ? '已跳过 · 无需操作' : 'Skipped · No action needed',
+        hint: '',
+      };
+    } else if (st.status === 'blocked' || st.status === 'missed') {
+      action = {
+        tone: 'alert',
+        title: zh ? '需要你介入处理' : 'Needs your intervention',
+        hint: st.status === 'blocked'
+          ? (zh ? '当前步骤受阻，需要决策或解除卡点' : 'Step is blocked and needs attention')
+          : (zh ? '原定目标未达标，需复盘调整方向' : 'Target missed — review and adjust'),
+      };
+    } else if (st.is_overdue || st.is_due_today) {
+      action = {
+        tone: 'warn',
+        title: zh ? '已到时间 · 该验收/复盘' : 'Due now · Ready for review',
+        hint: st.is_overdue
+          ? (zh ? '已超过原定节点，建议核查效果并更新进度' : 'Past target date — check results and update')
+          : (zh ? '今日到期，建议查看数据并完成验收' : 'Due today — inspect data and verify'),
+      };
+    } else if (isBg) {
+      action = {
+        tone: 'wait',
+        title: zh ? '等着就行 · 后台自动跑' : 'Just wait · Running automatically',
+        hint: zh ? 'Linkfield 每日按计划自动执行，无需手动操作' : 'Linkfield executes daily on schedule — no manual work needed',
+      };
+    } else if (isHoldLike) {
+      action = {
+        tone: 'wait',
+        title: zh ? '等着就行 · 静默观察中' : 'Just wait · Observing quietly',
+        hint: zh ? '当前处于观察/等待窗口，到期再看效果' : 'In observation window — review once window ends',
+      };
+    } else if (st.horizon === 'now') {
+      if (isCooldown && st.category === 'tech') {
+        action = {
+          tone: 'act',
+          title: zh ? '需要动手改（静默热修，不伤 SEO）' : 'Action needed (silent bugfix, SEO-safe)',
+          hint: zh ? '仅修复线上报错/性能，不触碰 SEO 结构' : 'Fixes live errors/speed without touching SEO structure',
+        };
+      } else if (isCooldown) {
+        action = {
+          tone: 'warn',
+          title: zh ? '等待冷却结束再改' : 'Wait for SEO cooldown to finish',
+          hint: nextSafe
+            ? (zh ? ('SEO 冷却中，预计 ' + nextSafe + ' 后可发') : ('In SEO cooldown — safe to release after ' + nextSafe))
+            : (zh ? '当前处于 SEO 发版冷却期' : 'Currently in SEO release cooldown'),
+        };
+      } else {
+        action = {
+          tone: 'act',
+          title: zh ? '需要动手改（当前重点）' : 'Action needed (current priority)',
+          hint: zh ? '建议安排 Agent 执行或由你确认启动' : 'Ready for an Agent to execute or for your go-ahead',
+        };
+      }
+    } else {
+      action = {
+        tone: 'wait',
+        title: zh ? '暂不用动 · 排在下一步' : 'Hold off · Queued for next',
+        hint: zh ? '等前置重点或冷却完成后再启动' : 'Starts after current priority or cooldown completes',
+      };
     }
-    if (st.horizon === 'hold') {
-      return isZh() ? '等待观察期满后复盘。' : 'Waiting for observation window to finish.';
+
+    // 2. Who owns it?
+    var rawAgent = String(st.assigned_agent || '').trim() || String(prof.owner_agent || '').trim();
+    var owner;
+    if (/linkfield/i.test(rawAgent)) {
+      owner = {
+        title: zh ? 'Linkfield 自动代理（后台定时跑）' : 'Linkfield Resident Agent (Auto)',
+        hint: zh ? '每日后台定时执行，到期自动提醒复盘' : 'Runs daily in background; alerts when review is due',
+      };
+    } else if (rawAgent === '云端管家') {
+      if (st.status === 'achieved' || st.status === 'skipped') {
+        owner = {
+          title: zh ? '云端管家' : 'Cloud Butler',
+          hint: zh ? '已完成交付并归档' : 'Delivered and archived',
+        };
+      } else if (isHoldLike) {
+        owner = {
+          title: zh ? '云端管家（到期自动复盘）' : 'Cloud Butler (Auto-review when due)',
+          hint: zh ? '观察期内静默守望，到期核验数据' : 'Monitors quietly until review date arrives',
+        };
+      } else {
+        owner = {
+          title: zh ? '云端管家（需触发/排期执行）' : 'Cloud Butler (Trigger / schedule to run)',
+          hint: zh ? '尚未自动跑，需你确认或由管家排期启动' : 'Needs trigger or scheduling to start execution',
+        };
+      }
+    } else if (/mac/i.test(rawAgent)) {
+      owner = {
+        title: zh ? 'Mac 管家' : 'Mac Butler',
+        hint: zh ? '由本地 Mac 环境执行代码改动与部署' : 'Handled via local Mac workspace',
+      };
+    } else if (rawAgent) {
+      owner = {
+        title: rawAgent,
+        hint: zh ? '已指派该负责人跟进此步骤' : 'Assigned owner for this step',
+      };
+    } else {
+      owner = {
+        title: zh ? '未指派负责人' : 'Unassigned',
+        hint: zh ? '可点击编辑为此步骤指定执行 Agent' : 'Click Edit to assign an Agent',
+      };
     }
-    if (st.status === 'in_progress') {
-      return isZh() ? '正在推进中。' : 'In progress.';
+
+    // 3. When / review?
+    var timingTitle = '';
+    var timingHint = '';
+    if (st.status === 'achieved') {
+      var doneDay = st.achieved_at ? fmtDate(st.achieved_at) : '';
+      timingTitle = doneDay
+        ? (zh ? ('已于 ' + doneDay + ' 完成') : ('Completed on ' + doneDay))
+        : (zh ? '已完成' : 'Completed');
+    } else if (st.status === 'skipped') {
+      timingTitle = zh ? '已跳过' : 'Skipped';
+    } else if (st.target_date) {
+      if (st.is_overdue) {
+        timingTitle = zh
+          ? ('已超期 ' + st.overdue_days + ' 天（原定 ' + st.target_date + '）')
+          : ('Overdue ' + st.overdue_days + 'd (target ' + st.target_date + ')');
+      } else if (st.is_due_today) {
+        timingTitle = zh
+          ? ('就是今天（' + st.target_date + '）到期')
+          : ('Due today (' + st.target_date + ')');
+      } else if (st.days_remaining != null && st.days_remaining > 0) {
+        if (isHoldLike || isBg) {
+          timingTitle = zh
+            ? ('目标复盘日 ' + st.target_date + '（还有 ' + st.days_remaining + ' 天）')
+            : ('Review date ' + st.target_date + ' (in ' + st.days_remaining + 'd)');
+        } else {
+          timingTitle = zh
+            ? ('计划 ' + st.target_date + ' 前完成（还有 ' + st.days_remaining + ' 天）')
+            : ('Target by ' + st.target_date + ' (in ' + st.days_remaining + 'd)');
+        }
+      } else {
+        timingTitle = zh ? ('目标日期 ' + st.target_date) : ('Target ' + st.target_date);
+      }
+      if (isCooldown && nextSafe) {
+        timingHint = zh
+          ? ('SEO 冷却至 ' + nextSafe + '（修 Bug 静默热修不受限）')
+          : ('SEO cooldown until ' + nextSafe + ' (silent bugfixes exempt)');
+      }
+    } else {
+      timingTitle = zh ? '暂未设定日期' : 'No target date set';
+      if (isCooldown && nextSafe) {
+        timingHint = zh
+          ? ('SEO 冷却至 ' + nextSafe + '（修 Bug 静默热修不受限）')
+          : ('SEO cooldown until ' + nextSafe + ' (silent bugfixes exempt)');
+      }
     }
-    return isZh() ? '按计划排期中。' : 'Scheduled on plan.';
+
+    // 4. Honest progress fallback when actual_result / effect_summary is empty
+    var honestFallback;
+    if (st.status === 'achieved') {
+      honestFallback = zh ? '已完成验收。' : 'Completed and verified.';
+    } else if (st.status === 'skipped') {
+      honestFallback = zh ? '已跳过此步骤。' : 'Skipped.';
+    } else if (st.status === 'blocked') {
+      honestFallback = zh ? '当前受阻，尚未推进完成，需要你或 Agent 介入解除卡点。' : 'Currently blocked — requires intervention to unblock.';
+    } else if (st.status === 'missed') {
+      honestFallback = zh ? '未达到预期指标，待复盘后调整下一步方案。' : 'Missed target — awaiting review to adjust plan.';
+    } else if (isBg) {
+      honestFallback = zh
+        ? '后台按日常节奏自动执行中，暂无人工干预需求，到期后看数据复盘。'
+        : 'Running automatically on daily schedule — no manual action needed until review date.';
+    } else if (isHoldLike) {
+      honestFallback = zh
+        ? '等待观察窗口到期，期间保持静默不改页面。'
+        : 'Waiting for observation window to finish — keeping site quiet with no page edits.';
+    } else if (st.horizon === 'now') {
+      honestFallback = zh
+        ? '已列入当前重点，尚未开始执行本次修复（需要安排 Agent 动手或由你确认启动）。'
+        : 'Marked as current priority — execution has not started yet (assign an Agent or confirm to begin).';
+    } else {
+      honestFallback = zh
+        ? '暂未启动，等当前优先项完成后按顺序推进。'
+        : 'Not started yet — queued to begin once current priorities finish.';
+    }
+
+    return {
+      action: action,
+      owner: owner,
+      timing: { title: timingTitle, hint: timingHint },
+      honestFallback: honestFallback,
+    };
   }
 
   function isZh() {
@@ -897,19 +1086,28 @@
       listHtml = '<ol class="rm-rail-list">'
         + steps.map(function (step, idx) {
             var isLast = idx === steps.length - 1;
-            var meta = humanStepMeta(step);
+            var meta = humanStepMeta(step, d.site);
             var isOpen = !!state.expandedRailIds[step.id];
             var dateStr = step.target_date ? fmtShortMd(step.target_date) : '';
+            var decision = describeStepDecision(step, d.site, profile, d.cadence);
             var whyText = (step.rationale && step.rationale.trim()) || (step.description && step.description.trim()) || '';
+            var descText = (step.description && step.description.trim()) || '';
+            var showPlan = Boolean(descText && step.rationale && step.rationale.trim() && descText !== step.rationale.trim());
             var progressText = (step.effect_summary && step.effect_summary.trim())
               || (step.actual_result && step.actual_result.trim())
-              || defaultProgressCopy(step);
+              || decision.honestFallback;
             var expandedBody = '';
             if (isOpen) {
               expandedBody = '<div class="rm-rs-drawer">'
+                + '<div class="rm-dec-bar is-rail">'
+                + '  <div class="rm-dec-cell is-' + decision.action.tone + '"><div class="rm-dec-k">' + te('Act or wait') + '</div><div class="rm-dec-v">' + esc(decision.action.title) + '</div></div>'
+                + '  <div class="rm-dec-cell"><div class="rm-dec-k">' + te('Who owns it') + '</div><div class="rm-dec-v">' + esc(decision.owner.title) + '</div></div>'
+                + '  <div class="rm-dec-cell"><div class="rm-dec-k">' + te('When / review') + '</div><div class="rm-dec-v">' + esc(decision.timing.title) + '</div></div>'
+                + '</div>'
                 + '<div class="rm-hum-kv"><div class="rm-hum-kv-k">' + te('Why this step') + '</div>'
                 + (whyText ? '<div class="rm-hum-kv-v">' + esc(whyText) + '</div>' : '<div class="rm-hum-kv-v is-muted">' + te('No rationale written yet.') + '</div>')
                 + '</div>'
+                + (showPlan ? '<div class="rm-hum-kv"><div class="rm-hum-kv-k">' + te('What is planned') + '</div><div class="rm-hum-kv-v">' + esc(descText) + '</div></div>' : '')
                 + '<div class="rm-hum-kv"><div class="rm-hum-kv-k">' + te('Success criteria') + '</div>'
                 + (step.target_metric ? '<div class="rm-hum-kv-v">' + esc(step.target_metric) + '</div>' : '<div class="rm-hum-kv-v is-muted">' + te('No success criteria set yet.') + '</div>')
                 + '</div>'
@@ -1018,7 +1216,7 @@
       bar.hidden = true;
       return;
     }
-    var meta = humanStepMeta(focusStep);
+    var meta = humanStepMeta(focusStep, d.site);
     var stepText = String(focusStep.step_order).padStart(2, '0') + ' · ' + focusStep.title;
 
     bar.hidden = false;
@@ -1047,7 +1245,6 @@
     var refs = Array.isArray(step.evidence_refs) ? step.evidence_refs : [];
     var isOpen = Boolean(state.showEngineering || state.stepAgentDetailsOpen[step.id]);
 
-    var hasDesc = Boolean(step.description && step.description.trim());
     var hasVerify = Boolean(step.verification_plan && step.verification_plan.trim());
     var hasFallback = Boolean(step.fallback_plan && step.fallback_plan.trim());
     var hasBaseline = Boolean(step.baseline_snapshot && step.baseline_snapshot.trim());
@@ -1066,9 +1263,6 @@
       + (step.assigned_agent ? '<span class="rm-agent-tag">' + te('Assigned Agent') + ': ' + esc(step.assigned_agent) + '</span>' : '')
       + (step.source ? '<span class="rm-source-tag">' + esc(step.source) + '</span>' : '')
       + '    </div>'
-      + (hasDesc
-          ? '<div class="rm-agent-subblock"><div class="rm-agent-subk">' + te('Deliverables & Scope') + '</div><div class="rm-loop-md memo-md">' + renderMarkdownSafe(step.description) + '</div></div>'
-          : '')
       + (hasBaseline
           ? '<div class="rm-agent-subblock"><div class="rm-agent-subk">' + te('Baseline Snapshot') + '</div><div class="rm-loop-txt">' + esc(step.baseline_snapshot) + '</div></div>'
           : '')
@@ -1088,14 +1282,47 @@
       + '</details>';
   }
 
-  function buildHumanStepDetailHtml(step, orderIndex, totalSteps) {
-    var hasRationale = Boolean(step.rationale && step.rationale.trim());
-    var hasDesc = Boolean(step.description && step.description.trim());
-    var whyBody = hasRationale
-      ? '<div class="rm-hum-md memo-md">' + renderMarkdownSafe(step.rationale) + '</div>'
-      : (hasDesc
-          ? '<div class="rm-hum-md memo-md">' + renderMarkdownSafe(step.description) + '</div>'
-          : '<p class="rm-hum-kv-v is-muted">' + te('No rationale written yet.') + '</p>');
+  function buildHumanStepDetailHtml(step, orderIndex, totalSteps, site, profile, cadence) {
+    var decision = describeStepDecision(step, site, profile, cadence);
+    var decisionBarHtml = '<div class="rm-dec-bar">'
+      + '  <div class="rm-dec-cell is-' + decision.action.tone + '">'
+      + '    <div class="rm-dec-k">' + te('Act or wait') + '</div>'
+      + '    <div class="rm-dec-v">' + esc(decision.action.title) + '</div>'
+      + (decision.action.hint ? '<div class="rm-dec-hint">' + esc(decision.action.hint) + '</div>' : '')
+      + '  </div>'
+      + '  <div class="rm-dec-cell">'
+      + '    <div class="rm-dec-k">' + te('Who owns it') + '</div>'
+      + '    <div class="rm-dec-v">' + esc(decision.owner.title) + '</div>'
+      + (decision.owner.hint ? '<div class="rm-dec-hint">' + esc(decision.owner.hint) + '</div>' : '')
+      + '  </div>'
+      + '  <div class="rm-dec-cell">'
+      + '    <div class="rm-dec-k">' + te('When / review') + '</div>'
+      + '    <div class="rm-dec-v">' + esc(decision.timing.title) + '</div>'
+      + (decision.timing.hint ? '<div class="rm-dec-hint">' + esc(decision.timing.hint) + '</div>' : '')
+      + '  </div>'
+      + '</div>';
+
+    var rawRationale = step.rationale ? step.rationale.trim() : '';
+    var rawDesc = step.description ? step.description.trim() : '';
+    var usedDescAsWhy = false;
+    var whyBody = '';
+    if (rawRationale) {
+      whyBody = '<div class="rm-hum-md memo-md">' + renderMarkdownSafe(rawRationale) + '</div>';
+    } else if (rawDesc) {
+      usedDescAsWhy = true;
+      whyBody = '<div class="rm-hum-md memo-md">' + renderMarkdownSafe(rawDesc) + '</div>';
+    } else {
+      whyBody = '<p class="rm-hum-kv-v is-muted">' + te('No rationale written yet.') + '</p>';
+    }
+
+    // Show concrete action plan (`description`) by default whenever distinct from `rationale`!
+    var planBlockHtml = '';
+    if (rawDesc && !usedDescAsWhy && rawDesc !== rawRationale) {
+      planBlockHtml = '<div class="rm-hum-kv">'
+        + '  <div class="rm-hum-kv-k">' + te('What is planned') + '</div>'
+        + '  <div class="rm-hum-md memo-md">' + renderMarkdownSafe(rawDesc) + '</div>'
+        + '</div>';
+    }
 
     var targetBody = (step.target_metric && step.target_metric.trim())
       ? '<p class="rm-hum-kv-v">' + esc(step.target_metric) + '</p>'
@@ -1112,7 +1339,7 @@
     }
     var progressBody = progressBlocks.length
       ? progressBlocks.join('')
-      : '<p class="rm-hum-kv-v is-muted">' + esc(defaultProgressCopy(step)) + '</p>';
+      : '<p class="rm-hum-kv-v is-muted">' + esc(decision.honestFallback) + '</p>';
 
     var memoLinkHtml = step.linked_memo_id
       ? '<div class="rm-plan-memo-wrap"><button type="button" class="rm-memo-link" data-rm-open-memo="' + esc(step.linked_memo_id) + '" title="' + te('Jump to linked release memo') + '">📝 '
@@ -1128,10 +1355,12 @@
       : '';
 
     return '<div class="rm-plan-detail">'
+      + '  ' + decisionBarHtml
       + '  <div class="rm-hum-kv">'
       + '    <div class="rm-hum-kv-k">' + te('Why this step') + '</div>'
       + '    ' + whyBody
       + '  </div>'
+      + '  ' + planBlockHtml
       + '  <div class="rm-hum-kv">'
       + '    <div class="rm-hum-kv-k">' + te('Success criteria') + '</div>'
       + '    ' + targetBody
@@ -1391,7 +1620,7 @@
     } else {
       planHtml = '<ol class="rm-plan-list" id="rmPipeline">'
         + steps.map(function (step, idx) {
-            var meta = humanStepMeta(step);
+            var meta = humanStepMeta(step, site);
             var isOpen = !!state.expandedCardIds[step.id];
             var dateStr = step.target_date ? fmtShortMd(step.target_date) : '';
             var itemCls = 'rm-plan-item is-' + meta.kind + (isOpen ? ' is-open' : '');
@@ -1408,7 +1637,7 @@
               + '      <span class="rm-hum-step-chev' + (isOpen ? ' is-open' : '') + '" aria-hidden="true">' + CHEV_SVG + '</span>'
               + '    </span>'
               + '  </button>'
-              + (isOpen ? buildHumanStepDetailHtml(step, idx, steps.length) : '')
+              + (isOpen ? buildHumanStepDetailHtml(step, idx, steps.length, site, profile, cadence) : '')
               + '</li>';
           }).join('')
         + '</ol>';
