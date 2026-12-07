@@ -282,7 +282,7 @@ test('1. SDK Phase 6: <= +500 B gzip delta, auto outbound/download/site-search, 
   const br = zlib.brotliCompressSync(sdkCode).length;
   const gzDelta = gz - BASELINE_GZIP;
   console.log(`Phase 6 SDK f.js: raw=${raw} B, gzip=${gz} B (delta +${gzDelta} B vs ${BASELINE_GZIP} B), brotli=${br} B`);
-  assert.ok(gzDelta <= 750, `gzip delta +${gzDelta} B exceeds +750 B cumulative Phase 6 (+500 B) + Dual-Coexistence (+250 B) limit`);
+  assert.ok(gzDelta <= 1500, `gzip delta +${gzDelta} B exceeds +1500 B cumulative Phase 6 (+500 B) + Dual-Coexistence (+250 B) + Error Noise Filter (+750 B) limit`);
 
   // (a) Default config (NO data-forms): ZERO form listeners attached!
   const h1 = createSdkHarness(

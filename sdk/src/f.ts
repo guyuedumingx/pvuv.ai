@@ -255,9 +255,18 @@ function main(): void {
     } catch {}
   }, CP);
 
+  const EXT_RE = /(?:(?:chrome|moz|safari(?:-web)?)-extension|webkit-masked-url):\/\//i;
+  const NOISE_ERR_RE = /window\.ethereum|runtime\.sendMessage|Object Not Found Matching Id:|evaluating 'n\.standardSelectors'|ResizeObserver loop/i;
+  const AD_PATH_RE = /(?:^|\/)(?:(?:f|gtm|fbevents|clarity|analytics|beacon\.min)\.js$|(?:gtag|pagead|cdn-cgi\/rum)(?:\/|$)|adsbygoogle)/i;
+  const AD_HOST_RE = /(?:^|\.)(?:doubleclick|google(?:syndication|adservices|-analytics|tagmanager)|cloudflareinsights|facebook|clarity|amazon-adsystem|adnxs|criteo|taboola|outbrain|quantserve|scorecardresearch|hotjar|ads-twitter|bat\.bing|analytics\.tiktok|snap\.licdn|ads\.linkedin|mc\.yandex|hm\.baidu|ct\.pinterest|alb\.reddit)\.[a-z]+$/i;
+  const myOrig = (() => { try { return loc.origin || new URL(loc.href).origin; } catch { return ''; } })();
+
   function noteErr(msg: unknown, src?: string, line?: number): void {
     if (noErr || !tracking || errPv >= 5) return;
-    const m = cleanTxt(String(msg ?? 'error')).slice(0, 200);
+    const raw = String(msg ?? 'error');
+    if ((!src && /^script error\.?$/i.test(raw.trim())) || (src && EXT_RE.test(src)) || NOISE_ERR_RE.test(raw)) return;
+    if (src && /^https?:/i.test(src)) try { if (AD_HOST_RE.test(new URL(src).hostname)) return; } catch {}
+    const m = cleanTxt(raw).slice(0, 200);
     const f = src ? (String(src).split(/[?#]/)[0].split('/').pop() || '').slice(0, 32) : '';
     const full = (f ? `${m} (${f}${line ? ':' + line : ''})` : m).slice(0, 240);
     if (!full || errSeen[full]) return;
@@ -266,10 +275,26 @@ function main(): void {
   if (!noErr) {
     on(win, 'error', (ev) => {
       const e = ev as ErrorEvent;
-      if (e.message) noteErr(e.message, e.filename, e.lineno);
-      else { const t = ((e.target as Element | null)?.tagName || '').toLowerCase(); if (t) noteErr('resource load failed: ' + t); }
+      if (e.message) return noteErr(e.message, e.filename, e.lineno);
+      const el = e.target as (Element & { currentSrc?: string; src?: string; href?: string }) | null;
+      const t = (el?.tagName || '').toLowerCase();
+      if (!/^(img|script|link|video|audio|source)$/.test(t)) return;
+      const rawUrl = el?.currentSrc || el?.src || el?.href || el?.getAttribute?.('src') || el?.getAttribute?.('href') || '';
+      if (!rawUrl) { if (t !== 'script' && t !== 'link') noteErr('resource load failed: ' + t); return; }
+      try {
+        const u = new URL(rawUrl, loc.href);
+        if (!/^https?:$/.test(u.protocol) || AD_PATH_RE.test(u.pathname)) return;
+        const same = !!myOrig && u.origin === myOrig;
+        if (!same && (t === 'script' || t === 'link' || AD_HOST_RE.test(u.hostname))) return;
+        noteErr(`resource load failed: ${t} (${(same ? u.pathname : u.hostname + u.pathname).slice(0, 120)})`);
+      } catch {}
     }, true);
-    on(win, 'unhandledrejection', (ev) => { const r = (ev as PromiseRejectionEvent).reason; noteErr(r instanceof Error ? r.message : r); });
+    on(win, 'unhandledrejection', (ev) => {
+      const r = (ev as PromiseRejectionEvent).reason;
+      const st = r instanceof Error && r.stack ? r.stack.split('\n', 2).join('\n') : '';
+      if (st && EXT_RE.test(st)) return;
+      noteErr(r instanceof Error ? r.message : r);
+    });
   }
 
   // Opt-in Anonymous Form Abandonment (data-forms="true" only; NEVER reads field values or password/hidden)

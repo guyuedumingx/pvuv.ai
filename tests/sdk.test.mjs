@@ -107,6 +107,7 @@ function createHarness(attrs = {}, opts = {}) {
       },
     };
     if (elAttrs.href) el.href = elAttrs.href;
+    if (elAttrs.src) el.src = elAttrs.src;
     return el;
   }
 
@@ -367,10 +368,11 @@ test('SDK bundle hygiene: zero external deps, zero cookies, zero DOM mutations, 
   const br = zlib.brotliCompressSync(sdkCode).length;
   console.log(`SDK f.js measured AFTER: raw=${raw} B, gzip=${gz} B (${(gz / 1024).toFixed(2)} KB), brotli=${br} B (${(br / 1024).toFixed(2)} KB)`);
 
-  // Dual-tag coexistence budget: <= +250 B gzip over Phase 6 baseline (7759 B) and raw < 16600 B
+  // Cumulative budget: Phase 6 baseline (7759 B) + Dual-Coexistence (+250 B) + Error Noise Filter (+750 B)
+  // and raw < 18500 B
   const PHASE6_GZIP = 7759;
-  assert.ok(gz - PHASE6_GZIP <= 250, `expected gzip delta (${gz - PHASE6_GZIP} B) <= +250 B over Phase 6 baseline (${PHASE6_GZIP} B)`);
-  assert.ok(raw < 16600, `expected raw (${raw}) < 16600`);
+  assert.ok(gz - PHASE6_GZIP <= 1000, `expected gzip delta (${gz - PHASE6_GZIP} B) <= +1000 B over Phase 6 baseline (${PHASE6_GZIP} B)`);
+  assert.ok(raw < 18500, `expected raw (${raw}) < 18500`);
   assert.ok(!sdkCode.includes('rrweb'), 'must not include rrweb');
   assert.ok(!sdkCode.includes('XMLHttpRequest'), 'must not use XMLHttpRequest');
   assert.ok(!sdkCode.includes('getBoundingClientRect'), 'must not call getBoundingClientRect');
@@ -1012,4 +1014,118 @@ test('Dwell timer: click-triggered pulse keeps clock running, background pause e
   const leaves5 = h5.allSentEvents().filter((e) => e.e === 'page_leave');
   assert.equal(leaves5.length, 1);
   assert.equal(leaves5[0].d, 30_000, 'dwell is NOT silently discarded when pulse hits per-pv event cap');
+});
+
+test('Build & deploy guard: workers/console/public/f.js exists, matches sdk/dist/f.js, and deploy:console runs build:sdk', () => {
+  const consolePublicPath = path.resolve('workers/console/public/f.js');
+  assert.ok(fs.existsSync(consolePublicPath), 'workers/console/public/f.js must exist after build:sdk');
+  const copied = fs.readFileSync(consolePublicPath, 'utf8');
+  assert.ok(copied.length > 0, 'workers/console/public/f.js must be non-empty');
+  assert.equal(copied, sdkCode, 'workers/console/public/f.js must match sdk/dist/f.js byte-for-byte');
+
+  const pkg = JSON.parse(fs.readFileSync(path.resolve('package.json'), 'utf8'));
+  assert.match(
+    pkg.scripts['deploy:console'] || '',
+    /npm run build:sdk\s*&&\s*wrangler deploy -c workers\/console\/wrangler\.toml/,
+    'deploy:console must run build:sdk before wrangler deploy so /f.js can never 404',
+  );
+});
+
+test('Error noise filter: ignores third-party adblocker/CDN script & link load failures, tracking pixels, and /f.js', () => {
+  const h = createHarness({ 'data-site': 'site_noise_res', 'data-api': 'https://in.example.com' });
+
+  // Third-party adblocker-blocked scripts & links -> all ignored
+  const ignoredEls = [
+    h.makeEl({ tagName: 'SCRIPT', elAttrs: { src: 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-123' } }),
+    h.makeEl({ tagName: 'SCRIPT', elAttrs: { src: 'https://www.googletagmanager.com/gtag/js?id=G-XXXX' } }),
+    h.makeEl({ tagName: 'SCRIPT', elAttrs: { src: 'https://static.cloudflareinsights.com/beacon.min.js' } }),
+    h.makeEl({ tagName: 'LINK', elAttrs: { href: 'https://fonts.googleapis.com/css2?family=Inter' } }),
+    h.makeEl({ tagName: 'SCRIPT', elAttrs: { src: 'https://analytics.yohoyes.site/f.js' } }),
+    // Same-origin /f.js and Cloudflare /cdn-cgi/rum -> ignored
+    h.makeEl({ tagName: 'SCRIPT', elAttrs: { src: '/f.js' } }),
+    h.makeEl({ tagName: 'SCRIPT', elAttrs: { src: 'https://example.com/cdn-cgi/rum' } }),
+    // Cross-origin tracking pixels -> ignored
+    h.makeEl({ tagName: 'IMG', elAttrs: { src: 'https://www.facebook.com/tr?id=12345&ev=PageView' } }),
+    h.makeEl({ tagName: 'IMG', elAttrs: { src: 'https://bat.bing.com/action/0?ti=123' } }),
+    h.makeEl({ tagName: 'IMG', elAttrs: { src: 'https://googleads.g.doubleclick.net/pagead/viewthroughconversion/123/' } }),
+    // Browser extension injected element -> ignored
+    h.makeEl({ tagName: 'IMG', elAttrs: { src: 'chrome-extension://abcdef1234/icon.png' } }),
+  ];
+
+  for (const el of ignoredEls) {
+    h.dispatchWin('error', { target: el });
+  }
+
+  h.advance(4000);
+  h.doc.visibilityState = 'hidden';
+  h.dispatchDoc('visibilitychange');
+
+  const leave = h.allSentEvents().find((e) => e.e === 'page_leave');
+  assert.equal(leave?.er, undefined, 'zero errors should be recorded for third-party scripts, links, /f.js, or tracking pixels');
+  assert.equal(leave?.p?.err, undefined);
+});
+
+test('Error noise filter: reports same-origin first-party resource load failures with pathname and real external media', () => {
+  const h = createHarness({ 'data-site': 'site_fp_res', 'data-api': 'https://in.example.com' });
+
+  h.dispatchWin('error', { target: h.makeEl({ tagName: 'IMG', elAttrs: { src: '/assets/hero.webp?v=2' } }) });
+  h.dispatchWin('error', { target: h.makeEl({ tagName: 'SCRIPT', elAttrs: { src: 'https://example.com/assets/app.js' } }) });
+  h.dispatchWin('error', { target: h.makeEl({ tagName: 'LINK', elAttrs: { href: '/styles/main.css' } }) });
+  h.dispatchWin('error', { target: h.makeEl({ tagName: 'VIDEO', elAttrs: { src: '/media/demo.mp4' } }) });
+  h.dispatchWin('error', { target: h.makeEl({ tagName: 'IMG', elAttrs: { src: 'https://cdn.myshop.com/img/banner.webp' } }) });
+
+  h.advance(4000);
+  h.doc.visibilityState = 'hidden';
+  h.dispatchDoc('visibilitychange');
+
+  const leave = h.allSentEvents().find((e) => e.e === 'page_leave');
+  assert.equal(leave.er, 5);
+  const msgs = leave.p.err.map((x) => x.m);
+  assert.ok(msgs.includes('resource load failed: img (/assets/hero.webp)'), `expected hero.webp pathname, got ${JSON.stringify(msgs)}`);
+  assert.ok(msgs.includes('resource load failed: script (/assets/app.js)'), `expected app.js pathname, got ${JSON.stringify(msgs)}`);
+  assert.ok(msgs.includes('resource load failed: link (/styles/main.css)'), `expected main.css pathname, got ${JSON.stringify(msgs)}`);
+  assert.ok(msgs.includes('resource load failed: video (/media/demo.mp4)'), `expected demo.mp4 pathname, got ${JSON.stringify(msgs)}`);
+  assert.ok(msgs.includes('resource load failed: img (cdn.myshop.com/img/banner.webp)'), `expected external CDN media, got ${JSON.stringify(msgs)}`);
+});
+
+test('Error noise filter: ignores Script error., browser-extension URLs/messages, and keeps real first-party JS & rejection errors', () => {
+  const h = createHarness({ 'data-site': 'site_noise_js', 'data-api': 'https://in.example.com' });
+
+  // Ignored noise runtime errors
+  h.dispatchWin('error', { message: 'Script error.', filename: '', lineno: 0 });
+  h.dispatchWin('error', { message: 'Script error', filename: undefined, lineno: 0 });
+  h.dispatchWin('error', { message: 'TypeError: boom', filename: 'chrome-extension://nkbihfbeogaeaoehlefnkodbefgpgknn/inpage.js', lineno: 1 });
+  h.dispatchWin('error', { message: 'ReferenceError: x', filename: 'moz-extension://1234-5678/content.js', lineno: 10 });
+  h.dispatchWin('error', { message: 'Error: ext', filename: 'safari-extension://com.example.ext/inject.js', lineno: 2 });
+  h.dispatchWin('error', { message: 'Error: webext', filename: 'safari-web-extension://abcd/script.js', lineno: 3 });
+  h.dispatchWin('error', { message: 'Error: masked', filename: 'webkit-masked-url://hidden/', lineno: 1 });
+  h.dispatchWin('error', { message: "TypeError: undefined is not an object (evaluating 'window.ethereum.selectedAddress')", filename: 'https://example.com/pricing', lineno: 1 });
+  h.dispatchWin('error', { message: 'Error in invocation of runtime.sendMessage: missing Extension ID', filename: 'https://example.com/pricing', lineno: 1 });
+  h.dispatchWin('error', { message: 'Object Not Found Matching Id:3, MethodName:update, ParamCount:4', filename: '', lineno: 0 });
+  h.dispatchWin('error', { message: "TypeError: undefined is not an object (evaluating 'n.standardSelectors')", filename: 'https://example.com/pricing', lineno: 1 });
+  h.dispatchWin('error', { message: 'ResizeObserver loop completed with undelivered notifications.', filename: 'https://example.com/app.js', lineno: 0 });
+  h.dispatchWin('error', { message: 'AdSense internal error', filename: 'https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js', lineno: 12 });
+
+  // Ignored noise unhandled rejections
+  h.dispatchWin('unhandledrejection', { reason: 'Object Not Found Matching Id:7, MethodName:update, ParamCount:4' });
+  h.dispatchWin('unhandledrejection', { reason: new Error("evaluating 'window.ethereum.enable'") });
+  const extRej = new Error('Extension context invalidated');
+  extRej.stack = 'Error: Extension context invalidated\n    at chrome-extension://abcdef/content.js:42:9';
+  h.dispatchWin('unhandledrejection', { reason: extRej });
+
+  // Real first-party errors -> MUST ALL BE REPORTED
+  h.dispatchWin('error', { message: "TypeError: Cannot read properties of undefined (reading 'items')", filename: 'https://example.com/assets/checkout.js?v=9', lineno: 128 });
+  h.dispatchWin('error', { message: 'Invariant Violation: Hydration mismatch on hero', filename: 'https://example.com/assets/main.js', lineno: 55 });
+  h.dispatchWin('unhandledrejection', { reason: new Error('Checkout API returned 500') });
+
+  h.advance(4000);
+  h.doc.visibilityState = 'hidden';
+  h.dispatchDoc('visibilitychange');
+
+  const leave = h.allSentEvents().find((e) => e.e === 'page_leave');
+  assert.equal(leave.er, 3, `expected exactly 3 real errors, got ${JSON.stringify(leave?.p?.err)}`);
+  const msgs = leave.p.err.map((x) => x.m);
+  assert.ok(msgs.includes("TypeError: Cannot read properties of undefined (reading 'items') (checkout.js:128)"));
+  assert.ok(msgs.includes('Invariant Violation: Hydration mismatch on hero (main.js:55)'));
+  assert.ok(msgs.includes('Checkout API returned 500'));
 });

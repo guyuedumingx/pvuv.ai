@@ -545,9 +545,9 @@ test('6. Agent Onboarding Kit, Ingestion Self-Verification & Zero sdk/src/f.ts i
   assert.equal(verEmpty.ok, false);
   assert.equal(verEmpty.totals.events, 0);
 
-  // Verify SDK respects strict zero-UX-impact bundle budget (Phase 6 <= +500 B + Dual-Coexistence <= +250 B over Phase 5 7325 B baseline)
+  // Verify SDK respects strict zero-UX-impact bundle budget (Phase 6 <= +500 B + Dual-Coexistence <= +250 B + Error Noise Filter <= +750 B over Phase 5 7325 B baseline)
   const sdkBuf = fs.readFileSync(path.resolve('sdk/dist/f.js'));
   const { gzipSync } = await import('node:zlib');
   const gzBytes = gzipSync(sdkBuf, { level: 9 }).length;
-  assert.ok(gzBytes <= 7325 + 750, `sdk/dist/f.js gzip (${gzBytes} B) exceeded Phase 6 + Dual-Coexistence <= +750 B budget`);
+  assert.ok(gzBytes <= 7325 + 1500, `sdk/dist/f.js gzip (${gzBytes} B) exceeded Phase 6 + Dual-Coexistence + Error Noise Filter <= +1500 B budget`);
 });
