@@ -529,37 +529,52 @@ CREATE INDEX idx_site_memos_filter
 CREATE INDEX idx_site_memos_entry_type
   ON site_memos(site_id, entry_type, pinned DESC, occurred_at DESC, created_at DESC);
 
--- site roadmaps & unified iteration plans (migration 0030)
+-- site roadmaps & unified iteration plans (migrations 0030 + 0031)
 CREATE TABLE site_roadmap_profiles (
-  site_id          TEXT PRIMARY KEY,
-  north_star_goal  TEXT NOT NULL DEFAULT '',
-  core_positioning TEXT NOT NULL DEFAULT '',
-  owner_agent      TEXT NOT NULL DEFAULT '云端管家',
-  plan_version     INTEGER NOT NULL DEFAULT 1,
-  created_at       INTEGER NOT NULL,
-  updated_at       INTEGER NOT NULL
+  site_id                   TEXT PRIMARY KEY,
+  north_star_goal           TEXT NOT NULL DEFAULT '',
+  core_positioning          TEXT NOT NULL DEFAULT '',
+  owner_agent               TEXT NOT NULL DEFAULT '云端管家',
+  plan_version              INTEGER NOT NULL DEFAULT 1,
+  repo_url                  TEXT NOT NULL DEFAULT '',
+  default_branch            TEXT NOT NULL DEFAULT 'main',
+  deploy_pipeline           TEXT NOT NULL DEFAULT '',
+  deploy_verify_cmd         TEXT NOT NULL DEFAULT '',
+  seo_policy                TEXT NOT NULL DEFAULT 'growth',
+  min_release_interval_days INTEGER NOT NULL DEFAULT 7,
+  release_policy_note       TEXT NOT NULL DEFAULT '',
+  created_at                INTEGER NOT NULL,
+  updated_at                INTEGER NOT NULL
 );
 
 CREATE TABLE site_roadmap_steps (
-  id              TEXT PRIMARY KEY,
-  site_id         TEXT NOT NULL,
-  step_order      INTEGER NOT NULL,
-  phase           TEXT NOT NULL DEFAULT '',
-  category        TEXT NOT NULL DEFAULT 'product',
-  title           TEXT NOT NULL,
-  description     TEXT NOT NULL DEFAULT '',
-  target_metric   TEXT NOT NULL DEFAULT '',
-  target_date     TEXT,
-  status          TEXT NOT NULL DEFAULT 'planned',
-  actual_result   TEXT NOT NULL DEFAULT '',
-  achieved_at     INTEGER,
-  linked_memo_id  TEXT,
-  source          TEXT NOT NULL DEFAULT '',
-  assigned_agent  TEXT NOT NULL DEFAULT '',
-  created_by_type TEXT NOT NULL DEFAULT 'human',
-  created_by_name TEXT NOT NULL DEFAULT '',
-  created_at      INTEGER NOT NULL,
-  updated_at      INTEGER NOT NULL
+  id                TEXT PRIMARY KEY,
+  site_id           TEXT NOT NULL,
+  step_order        INTEGER NOT NULL,
+  phase             TEXT NOT NULL DEFAULT '',
+  category          TEXT NOT NULL DEFAULT 'product',
+  horizon           TEXT NOT NULL DEFAULT 'next',
+  seo_impact        TEXT NOT NULL DEFAULT 'positive',
+  title             TEXT NOT NULL,
+  description       TEXT NOT NULL DEFAULT '',
+  rationale         TEXT NOT NULL DEFAULT '',
+  evidence_refs     TEXT NOT NULL DEFAULT '[]',
+  verification_plan TEXT NOT NULL DEFAULT '',
+  fallback_plan     TEXT NOT NULL DEFAULT '',
+  baseline_snapshot TEXT NOT NULL DEFAULT '',
+  effect_summary    TEXT NOT NULL DEFAULT '',
+  target_metric     TEXT NOT NULL DEFAULT '',
+  target_date       TEXT,
+  status            TEXT NOT NULL DEFAULT 'planned',
+  actual_result     TEXT NOT NULL DEFAULT '',
+  achieved_at       INTEGER,
+  linked_memo_id    TEXT,
+  source            TEXT NOT NULL DEFAULT '',
+  assigned_agent    TEXT NOT NULL DEFAULT '',
+  created_by_type   TEXT NOT NULL DEFAULT 'human',
+  created_by_name   TEXT NOT NULL DEFAULT '',
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL
 );
 CREATE INDEX idx_roadmap_steps_site_order ON site_roadmap_steps(site_id, step_order);
 CREATE INDEX idx_roadmap_steps_status     ON site_roadmap_steps(site_id, status);

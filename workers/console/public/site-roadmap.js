@@ -1,21 +1,22 @@
 /**
- * pvuv.ai Single-Site Roadmap & Unified Iteration Plan Module (`site-roadmap.js`).
+ * pvuv.ai Single-Site Roadmap v2 (`site-roadmap.js`).
  * Plain vanilla JS, zero dependencies, full Light/Dark & EN/ZH i18n support.
  *
- * Features:
- *   1. Top North Star Strategic Hero Card (positioning guardrail, north star goal,
- *      owner agent, Plan vN, SVG completion ring, quick actions)
- *   2. Connected Linear Milestone Pipeline (vertical state-coded nodes & solid/dashed
- *      connectors, rich Markdown deliverables, dedicated Target & Verification bar)
- *   3. Interactive Reordering (up/down buttons + drag-and-drop with atomic API persist)
- *   4. One-Click Check-in Modal (status picker, actual result, achieved date, linked
- *      release memo dropdown fetched from Site Memos, audit reason)
- *   5. One-Click "Copy Agent Prompt" (structured Single-Source-of-Truth handoff)
- *   6. Expandable Plan Revisions Audit Timeline (who changed what, when, and why)
+ * Three synchronized surfaces fed by one shared state:
+ *   1. Desktop (>=1200px) Sticky Borderless Right Rail (`#roadmapRail`) —
+ *      always visible beside Overview/Behavior/Growth/etc., auto-hidden on `#roadmap`,
+ *      collapsible with localStorage persistence + floating edge reopen tab.
+ *   2. Mobile (<1200px) Compact Top Capsule Bar (`#rmMobileBar`) —
+ *      single-row SEO cadence light + active "Do Now" step + one-tap jump to `#roadmap`.
+ *   3. Full-Screen Single-Site `#roadmap` Workspace (`#roadmapRoot`) —
+ *      North Star Hero + SEO Release Cadence & Repo Guardrail Telemetry +
+ *      Horizon Filters + Minimalist Click-to-Expand Scientific Loop Pipeline +
+ *      Interactive Reordering + Modals + Audit Revisions.
  */
 (function () {
   var C = null;
   var AUTHOR_STORAGE_KEY = 'pvuv.memoAuthorName';
+  var RAIL_COLLAPSED_KEY = 'pvuv.roadmapRailCollapsed';
 
   var CATEGORIES = [
     { id: 'product',      icon: '🧩', label: 'Product',      zh: '产品', cls: 'rm-cat-product' },
@@ -41,26 +42,81 @@
   var STATUS_MAP = {};
   STATUSES.forEach(function (s) { STATUS_MAP[s.id] = s; });
 
+  var HORIZONS = [
+    { id: 'now',   icon: '🔥', shortZh: '立即',   shortEn: 'Now',   zh: '立即要做', en: 'Do Now',      cls: 'hz-now' },
+    { id: 'next',  icon: '⏭️', shortZh: '下阶段', shortEn: 'Next',  zh: '下一阶段', en: 'Next Phase',  cls: 'hz-next' },
+    { id: 'later', icon: '🧭', shortZh: '远期',   shortEn: 'Later', zh: '远期规划', en: 'Later',       cls: 'hz-later' },
+    { id: 'hold',  icon: '🧊', shortZh: '闸门',   shortEn: 'Hold',  zh: '观察闸门', en: 'Hold / Gate', cls: 'hz-hold' },
+  ];
+  var HORIZON_MAP = {};
+  HORIZONS.forEach(function (h) { HORIZON_MAP[h.id] = h; });
+
+  var SEO_IMPACTS = [
+    { id: 'positive',  icon: '↗',  shortZh: 'SEO正向', shortEn: 'SEO+',      zh: 'SEO 正向', en: 'SEO Positive',  cls: 'seo-positive' },
+    { id: 'neutral',   icon: '○',  shortZh: '零伤',    shortEn: 'Zero-Harm', zh: 'SEO 零伤', en: 'SEO Neutral',   cls: 'seo-neutral' },
+    { id: 'guardrail', icon: '🛡️', shortZh: '护栏',    shortEn: 'Guardrail', zh: 'SEO 护栏', en: 'SEO Guardrail', cls: 'seo-guardrail' },
+    { id: 'caution',   icon: '⚠️', shortZh: '慎改',    shortEn: 'Caution',   zh: 'SEO 慎改', en: 'SEO Caution',   cls: 'seo-caution' },
+  ];
+  var SEO_IMPACT_MAP = {};
+  SEO_IMPACTS.forEach(function (s) { SEO_IMPACT_MAP[s.id] = s; });
+
+  var SEO_POLICIES = [
+    { id: 'growth',          icon: '🌱', zh: '成长期（正常节律）', en: 'Growth (Standard)' },
+    { id: 'cashcow_p0_only', icon: '🛡️', zh: '现金牛（仅 P0 修复）', en: 'Cashcow (P0 Only)' },
+    { id: 'sandbox_freeze',  icon: '🔒', zh: '沙盒封板（禁止发版）', en: 'Sandbox Freeze' },
+    { id: 'parked',          icon: '💤', zh: '挂机静默（暂停迭代）', en: 'Parked (Paused)' },
+  ];
+  var SEO_POLICY_MAP = {};
+  SEO_POLICIES.forEach(function (p) { SEO_POLICY_MAP[p.id] = p; });
+
+  var DEPLOY_PIPELINES = [
+    { id: '',                   zh: '— 未指定 —',              en: '— Unspecified —' },
+    { id: 'github_main_ci',     zh: 'GitHub main 自动 CI',     en: 'GitHub main CI' },
+    { id: 'wrangler_from_main', zh: 'main 分支 Wrangler 部署', en: 'Wrangler from main' },
+    { id: 'gefeisites_only',    zh: '仅 GeFeiSites 托管',      en: 'GeFeiSites Only' },
+    { id: 'dual_sync_needed',   zh: '需双端同步（防覆盖）',    en: 'Dual Sync Needed' },
+    { id: 'unverified',         zh: '待核实上线通道',          en: 'Unverified Pipeline' },
+  ];
+  var DEPLOY_PIPELINE_MAP = {};
+  DEPLOY_PIPELINES.forEach(function (p) { DEPLOY_PIPELINE_MAP[p.id] = p; });
+
+  var EVIDENCE_TYPES = [
+    { id: 'pvuv',       icon: '📊', zh: 'PVUV 数据', en: 'PVUV' },
+    { id: 'gsc',        icon: '🔍', zh: 'GSC 搜索',  en: 'GSC' },
+    { id: 'semrush',    icon: '📈', zh: 'Semrush',   en: 'Semrush' },
+    { id: 'competitor', icon: '⚔️', zh: '竞品拆解',  en: 'Competitor' },
+    { id: 'memo',       icon: '📝', zh: '站点备忘',  en: 'Memo' },
+    { id: 'url',        icon: '🔗', zh: '参考链接',  en: 'URL' },
+    { id: 'metric',     icon: '🎯', zh: '指标监控',  en: 'Metric' },
+    { id: 'ref',        icon: '📌', zh: '依据来源',  en: 'Reference' },
+  ];
+  var EVIDENCE_TYPE_MAP = {};
+  EVIDENCE_TYPES.forEach(function (e) { EVIDENCE_TYPE_MAP[e.id] = e; });
+
   var PHASE_SUGGESTIONS_ZH = ['冷启动', '流量验证', '转化优化', '长尾扩张', '矩阵复利'];
   var PHASE_SUGGESTIONS_EN = ['Cold Start', 'Traffic Validation', 'Conversion Optimization', 'Long-Tail Expansion', 'Compounding Growth'];
 
   var REVISION_ACTION_META = {
-    profile_updated:     { icon: '🧭', label: 'Strategy Updated', zh: '主线战略更新', cls: 'rev-profile' },
-    step_created:        { icon: '➕', label: 'Step Added',       zh: '新增计划节点', cls: 'rev-create' },
-    step_updated:        { icon: '✏️', label: 'Step Edited',      zh: '节点内容调整', cls: 'rev-edit' },
+    profile_updated:     { icon: '🧭', label: 'Strategy Updated', zh: '主线与护栏更新', cls: 'rev-profile' },
+    step_created:        { icon: '➕', label: 'Step Added',       zh: '新增计划节点',   cls: 'rev-create' },
+    step_updated:        { icon: '✏️', label: 'Step Edited',      zh: '节点内容调整',   cls: 'rev-edit' },
     step_status_changed: { icon: '✅', label: 'Status Checked',   zh: '状态与验收更新', cls: 'rev-status' },
-    steps_reordered:     { icon: '↕️', label: 'Steps Reordered',  zh: '节点顺序调整', cls: 'rev-reorder' },
-    step_deleted:        { icon: '🗑️', label: 'Step Deleted',     zh: '删除计划节点', cls: 'rev-delete' },
+    steps_reordered:     { icon: '↕️', label: 'Steps Reordered',  zh: '节点顺序调整',   cls: 'rev-reorder' },
+    step_deleted:        { icon: '🗑️', label: 'Step Deleted',     zh: '删除计划节点',   cls: 'rev-delete' },
   };
 
   var state = {
     loading: false,
     loadedOnce: false,
     error: '',
-    data: null, // { site, profile, stats, steps, current_step, next_due_step, revisions }
-    filter: 'all', // all | in_progress | planned | achieved | attention
+    data: null,
+    filter: 'all',        // all | now | next | later | hold | achieved | attention
+    railFilter: 'all',    // all | now | active | achieved
     revisionsOpen: false,
-    expandedDescIds: {},
+    expandedCardIds: {},  // full-screen card accordion state (default collapsed!)
+    expandedRailIds: {},  // desktop right-rail step accordion state (default collapsed!)
+    railCollapsed: false,
+    activeSection: 'overview',
     dragStepId: null,
     reordering: false,
   };
@@ -86,9 +142,49 @@
     var s = STATUS_MAP[id] || STATUS_MAP.planned;
     return isZh() ? s.zh : s.label;
   }
+  function horizonMeta(id) {
+    return HORIZON_MAP[id] || HORIZON_MAP.next;
+  }
+  function seoImpactMeta(id) {
+    return SEO_IMPACT_MAP[id] || SEO_IMPACT_MAP.positive;
+  }
+  function seoPolicyMeta(id) {
+    return SEO_POLICY_MAP[id] || SEO_POLICY_MAP.growth;
+  }
+  function deployPipelineLabel(id) {
+    var p = DEPLOY_PIPELINE_MAP[id || ''];
+    if (!p) return id || '';
+    return isZh() ? p.zh : p.en;
+  }
   function revActionMeta(action) {
     var m = REVISION_ACTION_META[action] || REVISION_ACTION_META.step_updated;
     return { icon: m.icon, label: isZh() ? m.zh : m.label, cls: m.cls };
+  }
+
+  function isSafeHref(url) {
+    if (!url || typeof url !== 'string') return false;
+    var s = url.trim();
+    return /^https?:\/\/\S+$/i.test(s) || /^\/[^\s]*$/.test(s);
+  }
+
+  function shortRepoLabel(url) {
+    if (!url) return '';
+    try {
+      var u = new URL(url);
+      var parts = u.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/');
+      if (u.hostname.toLowerCase().indexOf('github.com') >= 0 && parts.length >= 2) {
+        return parts[0] + '/' + parts[1];
+      }
+      return (u.hostname + (parts.length ? '/' + parts.slice(0, 2).join('/') : '')).replace(/^www\./, '');
+    } catch (e) {
+      return url.replace(/^https?:\/\//i, '').slice(0, 42);
+    }
+  }
+
+  function shortRepoName(url) {
+    var lbl = shortRepoLabel(url);
+    var parts = lbl.split('/');
+    return parts.length >= 2 ? parts[parts.length - 1] : lbl;
   }
 
   function defaultActorName() {
@@ -104,12 +200,39 @@
     } catch (e) { /* ignore */ }
   }
 
+  function loadRailCollapsedPref() {
+    try {
+      return localStorage.getItem(RAIL_COLLAPSED_KEY) === '1';
+    } catch (e) {
+      return false;
+    }
+  }
+  function saveRailCollapsedPref(val) {
+    try {
+      localStorage.setItem(RAIL_COLLAPSED_KEY, val ? '1' : '0');
+    } catch (e) { /* ignore */ }
+  }
+
+  function syncRailBodyState() {
+    if (typeof document === 'undefined') return;
+    document.body.classList.toggle('rm-rail-collapsed', state.railCollapsed);
+    var reopen = document.getElementById('roadmapRailReopen');
+    if (reopen) {
+      reopen.hidden = !state.railCollapsed || state.activeSection === 'roadmap';
+    }
+  }
+
   function fmtDate(ms) {
     if (!ms || !Number.isFinite(Number(ms))) return '';
     var d = new Date(Number(ms));
     if (isNaN(d.getTime())) return '';
     var pad = function (n) { return String(n).padStart(2, '0'); };
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+  }
+
+  function fmtShortMd(ymd) {
+    if (!ymd || typeof ymd !== 'string') return '';
+    return ymd.length >= 10 ? ymd.slice(5, 10) : ymd;
   }
 
   function fmtDateTime(ms) {
@@ -119,6 +242,10 @@
     var pad = function (n) { return String(n).padStart(2, '0'); };
     return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate())
       + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+
+  function fmtNum(n) {
+    return n == null ? '–' : Number(n).toLocaleString('en-US');
   }
 
   function toast(msg) {
@@ -186,10 +313,9 @@
       updateNavBadges(state.data.stats);
       return;
     }
-    try {
-      var d = await apiRoadmap('GET', '?include_revisions=0');
-      if (d && d.stats) updateNavBadges(d.stats);
-    } catch (e) { /* non-fatal */ }
+    if (!state.loading) {
+      await fetchRoadmap(true);
+    }
   }
 
   async function fetchRoadmap(silent) {
@@ -197,7 +323,7 @@
     if (!silent) {
       state.loading = true;
       state.error = '';
-      render();
+      renderAll();
     }
     try {
       var d = await apiRoadmap('GET', '');
@@ -209,17 +335,98 @@
       state.error = (e && e.message) || t('Failed to load roadmap');
     } finally {
       state.loading = false;
-      render();
+      renderAll();
     }
   }
 
-  // ── Smart Date Badge Builder ────────────────────────────────────────────
-  function buildDueBadgeHtml(step) {
+  // ── Shared Pill & Telemetry Builders ────────────────────────────────────
+  function cadenceBadgeInfo(cadence) {
+    var c = cadence || {};
+    var st = c.cadence_status || 'ready';
+    var r7 = Number(c.releases_7d || 0);
+    var rem = Number(c.cooldown_remaining_days || 0);
+    if (st === 'frozen') {
+      var isParked = c.seo_policy === 'parked';
+      return {
+        cls: 'cad-frozen',
+        icon: isParked ? '💤' : '🔒',
+        short: isParked ? (isZh() ? '挂机静默' : 'Parked') : (isZh() ? '沙盒封板' : 'Frozen'),
+        full: isParked ? (isZh() ? '挂机静默 · 暂停发版' : 'Parked · Releases paused') : (isZh() ? '沙盒封板 · 禁止发版' : 'Sandbox Freeze'),
+      };
+    }
+    if (st === 'p0_only') {
+      return {
+        cls: 'cad-p0',
+        icon: '🛡️',
+        short: isZh() ? '现金牛仅P0' : 'P0 Only',
+        full: isZh() ? '现金牛保护 · 仅 P0 修复' : 'Cashcow Guard · P0 Only',
+      };
+    }
+    if (st === 'burst_warning') {
+      return {
+        cls: 'cad-burst',
+        icon: '⚠️',
+        short: isZh() ? ('7日高频 ' + r7 + '次') : ('Burst ' + r7 + '/7d'),
+        full: isZh() ? ('7日高频预警 · 已发 ' + r7 + ' 次') : ('7d Burst Warning (' + r7 + ' releases)'),
+      };
+    }
+    if (st === 'cooldown') {
+      return {
+        cls: 'cad-cooldown',
+        icon: '⏳',
+        short: isZh() ? ('冷却剩' + rem + '天') : ('Cooldown ' + rem + 'd'),
+        full: isZh() ? ('冷却期 · 剩 ' + rem + ' 天') : ('Cooldown · ' + rem + 'd left'),
+      };
+    }
+    return {
+      cls: 'cad-ready',
+      icon: '🟢',
+      short: isZh() ? ('可发版 · 7日' + r7 + '次') : ('Ready · ' + r7 + '/7d'),
+      full: isZh() ? ('可安全发版 · 7日' + r7 + '次') : ('Safe to release · ' + r7 + ' in 7d'),
+    };
+  }
+
+  function buildCadencePillHtml(cadence, compact) {
+    var info = cadenceBadgeInfo(cadence);
+    return '<span class="rm-cad-pill ' + info.cls + '">'
+      + '<span class="rm-cad-ico" aria-hidden="true">' + info.icon + '</span>'
+      + '<span>' + esc(compact ? info.short : info.full) + '</span>'
+      + '</span>';
+  }
+
+  function buildUvDeltaPillHtml(effect) {
+    var ef = effect || {};
+    var uv7 = Number(ef.uv_clean_7d || 0);
+    var delta = ef.uv_delta_pct;
+    if (delta === null || delta === undefined) {
+      return '<span class="rm-delta-pill flat" title="' + te('Clean UV in last 7 days') + '">7d UV ' + fmtNum(uv7) + '</span>';
+    }
+    var sign = delta > 0 ? '+' : '';
+    var cls = delta > 0 ? 'up' : (delta < 0 ? 'down' : 'flat');
+    return '<span class="rm-delta-pill ' + cls + '" title="' + esc((isZh() ? '近7日净UV ' : '7d clean UV ') + fmtNum(uv7) + ' vs ' + fmtNum(ef.uv_clean_prev_7d || 0)) + '">'
+      + 'UV ' + sign + delta + '%</span>';
+  }
+
+  function buildHorizonPillHtml(horizon, compact) {
+    var h = horizonMeta(horizon);
+    var txt = compact ? (isZh() ? h.shortZh : h.shortEn) : (isZh() ? h.zh : h.en);
+    return '<span class="rm-hz-pill ' + h.cls + '">' + h.icon + ' ' + esc(txt) + '</span>';
+  }
+
+  function buildSeoImpactPillHtml(seoImpact, compact) {
+    var s = seoImpactMeta(seoImpact);
+    var txt = compact ? (isZh() ? s.shortZh : s.shortEn) : (isZh() ? s.zh : s.en);
+    return '<span class="rm-seo-pill ' + s.cls + '">' + s.icon + ' ' + esc(txt) + '</span>';
+  }
+
+  function buildDueBadgeHtml(step, compact) {
     if (step.status === 'achieved' || step.status === 'partial') {
       var doneDay = step.achieved_at ? fmtDate(step.achieved_at) : '';
-      var doneText = doneDay
-        ? (isZh() ? ('已于 ' + doneDay + ' 达成') : ('Achieved ' + doneDay))
-        : (step.status === 'achieved' ? (isZh() ? '已达成' : 'Achieved') : (isZh() ? '部分达成' : 'Partially achieved'));
+      var doneText = compact
+        ? (step.status === 'achieved' ? (isZh() ? '已达成' : 'Done') : (isZh() ? '部分达成' : 'Partial'))
+        : (doneDay
+            ? (isZh() ? ('已于 ' + doneDay + ' 达成') : ('Achieved ' + doneDay))
+            : (step.status === 'achieved' ? (isZh() ? '已达成' : 'Achieved') : (isZh() ? '部分达成' : 'Partially achieved')));
       var cls = step.status === 'achieved' ? 'rm-due-good' : 'rm-due-warn';
       return '<span class="rm-due-pill ' + cls + '">' + esc(doneText) + '</span>';
     }
@@ -227,11 +434,11 @@
       return '<span class="rm-due-pill rm-due-muted">' + esc(isZh() ? '已跳过' : 'Skipped') + '</span>';
     }
     if (!step.target_date) {
-      return '<span class="rm-due-pill rm-due-muted">' + esc(isZh() ? '未设日期' : 'No date') + '</span>';
+      return compact ? '' : '<span class="rm-due-pill rm-due-muted">' + esc(isZh() ? '未设日期' : 'No date') + '</span>';
     }
     if (step.is_overdue) {
       var odText = isZh()
-        ? ('已超期 ' + step.overdue_days + ' 天')
+        ? ((compact ? '超期' : '已超期 ') + step.overdue_days + (compact ? 'd' : ' 天'))
         : ('Overdue ' + step.overdue_days + 'd');
       return '<span class="rm-due-pill rm-due-bad">⚠ ' + esc(odText) + '</span>';
     }
@@ -241,32 +448,40 @@
     if (step.days_remaining != null && step.days_remaining > 0) {
       var remCls = step.days_remaining <= 3 ? 'rm-due-warn' : 'rm-due-info';
       var remText = isZh()
-        ? ('剩余 ' + step.days_remaining + ' 天')
+        ? ((compact ? '剩' : '剩余 ') + step.days_remaining + (compact ? 'd' : ' 天'))
         : (step.days_remaining + 'd left');
       return '<span class="rm-due-pill ' + remCls + '">' + esc(remText) + '</span>';
     }
     return '';
   }
 
-  function stepNodeIconHtml(step) {
+  function buildEvidenceChipsHtml(refs) {
+    if (!Array.isArray(refs) || !refs.length) return '';
+    return '<div class="rm-ev-list">'
+      + refs.map(function (ref) {
+          var meta = EVIDENCE_TYPE_MAP[ref.type] || EVIDENCE_TYPE_MAP.ref;
+          var typeTag = '<span class="rm-ev-type">' + meta.icon + ' ' + esc(isZh() ? meta.zh : meta.en) + '</span>';
+          var detail = ref.detail ? '<span class="rm-ev-detail">' + esc(ref.detail) + '</span>' : '';
+          if (ref.url && isSafeHref(ref.url)) {
+            var isExt = /^https?:\/\//i.test(ref.url);
+            return '<a class="rm-ev-chip is-link" href="' + esc(ref.url) + '"'
+              + (isExt ? ' target="_blank" rel="noopener noreferrer"' : '') + '>'
+              + typeTag + '<span class="rm-ev-lbl">' + esc(ref.label) + '</span>' + detail + '<span class="rm-ev-ext" aria-hidden="true">↗</span></a>';
+          }
+          return '<span class="rm-ev-chip">' + typeTag + '<span class="rm-ev-lbl">' + esc(ref.label) + '</span>' + detail + '</span>';
+        }).join('')
+      + '</div>';
+  }
+
+  function stepNodeIconHtml(step, compact) {
     if (step.status === 'achieved') {
-      return '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M3.2 8.4l3.1 3.2L12.8 4.8" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      var sz = compact ? 11 : 14;
+      return '<svg viewBox="0 0 16 16" width="' + sz + '" height="' + sz + '" fill="none" aria-hidden="true"><path d="M3.2 8.4l3.1 3.2L12.8 4.8" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/></svg>';
     }
-    if (step.status === 'in_progress') {
-      return '<span class="rm-node-num">' + String(step.step_order).padStart(2, '0') + '</span>';
-    }
-    if (step.status === 'partial') {
-      return '<span aria-hidden="true">◐</span>';
-    }
-    if (step.status === 'missed') {
-      return '<span aria-hidden="true">!</span>';
-    }
-    if (step.status === 'blocked') {
-      return '<span aria-hidden="true">⊘</span>';
-    }
-    if (step.status === 'skipped') {
-      return '<span aria-hidden="true">–</span>';
-    }
+    if (step.status === 'partial') return '<span aria-hidden="true">◐</span>';
+    if (step.status === 'missed') return '<span aria-hidden="true">!</span>';
+    if (step.status === 'blocked') return '<span aria-hidden="true">⊘</span>';
+    if (step.status === 'skipped') return '<span aria-hidden="true">–</span>';
     return '<span class="rm-node-num">' + String(step.step_order).padStart(2, '0') + '</span>';
   }
 
@@ -284,11 +499,124 @@
       + '</svg>';
   }
 
+  function buildScientificDrawerHtml(step, compact) {
+    var refs = Array.isArray(step.evidence_refs) ? step.evidence_refs : [];
+    var hasRationale = Boolean(step.rationale && step.rationale.trim());
+    var hasVerify = Boolean(step.verification_plan && step.verification_plan.trim());
+    var hasFallback = Boolean(step.fallback_plan && step.fallback_plan.trim());
+    var hasBaseline = Boolean(step.baseline_snapshot && step.baseline_snapshot.trim());
+    var hasEffect = Boolean(step.effect_summary && step.effect_summary.trim());
+    var hasActual = Boolean(step.actual_result && step.actual_result.trim());
+    var hasDesc = Boolean(step.description && step.description.trim());
+    var memoLinkHtml = step.linked_memo_id
+      ? '<button type="button" class="rm-memo-link" data-rm-open-memo="' + esc(step.linked_memo_id) + '" title="' + te('Jump to linked release memo') + '">📝 '
+        + esc(step.linked_memo_title || step.linked_memo_id) + ' →</button>'
+      : '';
+
+    var rationaleBody = '';
+    if (hasRationale) {
+      rationaleBody += '<div class="rm-loop-md memo-md">' + renderMarkdownSafe(step.rationale) + '</div>';
+    } else if (hasDesc && !refs.length) {
+      rationaleBody += '<div class="rm-loop-md memo-md">' + renderMarkdownSafe(step.description) + '</div>';
+    } else {
+      rationaleBody += '<div class="rm-loop-empty">' + te('No rationale recorded yet — click Edit to document why this step matters.') + '</div>';
+    }
+    if (refs.length) rationaleBody += buildEvidenceChipsHtml(refs);
+    if (step.source || step.assigned_agent) {
+      rationaleBody += '<div class="rm-loop-meta">'
+        + (step.source ? '<span class="rm-source-tag">📌 ' + esc(step.source) + '</span>' : '')
+        + (step.assigned_agent ? '<span class="rm-agent-tag">🤖 ' + esc(step.assigned_agent) + '</span>' : '')
+        + '</div>';
+    }
+
+    var verifyBody = hasVerify
+      ? '<div class="rm-loop-md memo-md">' + renderMarkdownSafe(step.verification_plan) + '</div>'
+      : '<div class="rm-loop-empty">' + te('Not specified yet — define pre-deploy checks & post-release observation window.') + '</div>';
+
+    var targetBody = step.target_metric
+      ? '<div class="rm-loop-txt">' + esc(step.target_metric) + '</div>'
+      : '<div class="rm-loop-empty">' + te('Not specified') + '</div>';
+
+    var fallbackBody = hasFallback
+      ? '<div class="rm-loop-md memo-md">' + renderMarkdownSafe(step.fallback_plan) + '</div>'
+      : '<div class="rm-loop-empty">' + te('No fallback plan defined yet.') + '</div>';
+
+    var effectBlock = '';
+    if (hasBaseline || hasEffect || hasActual || memoLinkHtml) {
+      effectBlock = '<div class="rm-loop-block is-effect">'
+        + '  <div class="rm-loop-k">📊 ' + te('Baseline & Post-Release Effect') + '</div>'
+        + '  <div class="rm-eff-compare' + (compact ? ' is-stack' : '') + '">'
+        + '    <div class="rm-eff-col">'
+        + '      <div class="rm-eff-sub">' + te('Baseline Snapshot') + '</div>'
+        + '      <div class="rm-eff-val">' + (hasBaseline ? esc(step.baseline_snapshot) : '<span class="muted">–</span>') + '</div>'
+        + '    </div>'
+        + '    <div class="rm-eff-arrow" aria-hidden="true">' + (compact ? '↓' : '→') + '</div>'
+        + '    <div class="rm-eff-col">'
+        + '      <div class="rm-eff-sub">' + te('Effect / Actual Result') + '</div>'
+        + '      <div class="rm-eff-val">'
+        + (hasEffect ? '<div>' + esc(step.effect_summary) + '</div>' : '')
+        + (hasActual ? '<div class="rm-eff-actual">' + esc(step.actual_result) + '</div>' : '')
+        + (!hasEffect && !hasActual ? '<span class="muted">' + te('Pending verification check-in') + '</span>' : '')
+        + memoLinkHtml
+        + '      </div>'
+        + '    </div>'
+        + '  </div>'
+        + '</div>';
+    }
+
+    // Show deliverables separately if description exists AND was not already used as rationale fallback
+    var delivBlock = '';
+    if (hasDesc && (hasRationale || refs.length > 0)) {
+      delivBlock = '<div class="rm-loop-block is-deliv">'
+        + '  <div class="rm-loop-k">📋 ' + te('Deliverables & Scope') + '</div>'
+        + '  <div class="rm-loop-md memo-md">' + renderMarkdownSafe(step.description) + '</div>'
+        + '</div>';
+    }
+
+    return '<div class="rm-loop-drawer' + (compact ? ' is-rail' : '') + '">'
+      + '  <div class="rm-loop-grid">'
+      + '    <div class="rm-loop-block">'
+      + '      <div class="rm-loop-k">📌 ' + te('Why (Rationale & Evidence)') + '</div>'
+      + '      ' + rationaleBody
+      + '    </div>'
+      + '    <div class="rm-loop-block">'
+      + '      <div class="rm-loop-k">🧪 ' + te('Verification Plan') + '</div>'
+      + '      ' + verifyBody
+      + '    </div>'
+      + '    <div class="rm-loop-block">'
+      + '      <div class="rm-loop-k">🎯 ' + te('Success Signal') + '</div>'
+      + '      ' + targetBody
+      + '    </div>'
+      + '    <div class="rm-loop-block">'
+      + '      <div class="rm-loop-k">🔁 ' + te('Fallback Follow-up') + '</div>'
+      + '      ' + fallbackBody
+      + '    </div>'
+      + '  </div>'
+      + '  ' + effectBlock
+      + '  ' + delivBlock
+      + '</div>';
+  }
+
+  function stepDrawerHintTags(step) {
+    var tags = [];
+    if (step.rationale && step.rationale.trim()) tags.push(isZh() ? '依据' : 'Why');
+    if (Array.isArray(step.evidence_refs) && step.evidence_refs.length) {
+      tags.push(isZh() ? (step.evidence_refs.length + '条证据') : (step.evidence_refs.length + ' refs'));
+    }
+    if (step.verification_plan && step.verification_plan.trim()) tags.push(isZh() ? '验证' : 'Verify');
+    if (step.fallback_plan && step.fallback_plan.trim()) tags.push(isZh() ? '预案' : 'Fallback');
+    if ((step.baseline_snapshot && step.baseline_snapshot.trim()) || (step.effect_summary && step.effect_summary.trim())) {
+      tags.push(isZh() ? '效果' : 'Effect');
+    }
+    return tags;
+  }
+
   function matchesFilter(step) {
     var f = state.filter;
     if (f === 'all') return true;
-    if (f === 'in_progress') return step.status === 'in_progress';
-    if (f === 'planned') return step.status === 'planned';
+    if (f === 'now' || f === 'next' || f === 'later' || f === 'hold') {
+      return (step.horizon || 'next') === f;
+    }
     if (f === 'achieved') return step.status === 'achieved';
     if (f === 'attention') {
       return step.is_overdue || step.status === 'missed' || step.status === 'blocked' || step.status === 'partial';
@@ -296,88 +624,403 @@
     return true;
   }
 
+  function matchesRailFilter(step) {
+    var f = state.railFilter;
+    if (f === 'all') return true;
+    if (f === 'now') return (step.horizon || 'next') === 'now';
+    if (f === 'active') return step.status === 'in_progress' || step.status === 'blocked' || step.status === 'partial';
+    if (f === 'achieved') return step.status === 'achieved';
+    return true;
+  }
+
+  // ── v2 Agent Prompt Generator ───────────────────────────────────────────
   function buildAgentPrompt(step) {
     var d = state.data;
     if (!d) return '';
     var site = d.site || {};
     var profile = d.profile || {};
+    var cadence = d.cadence || {};
+    var eff = cadence.effect_7d || {};
     var steps = d.steps || [];
     var domain = (site.domains && site.domains[0]) || C.getPrimaryDomain();
+    var hz = horizonMeta(step.horizon);
+    var si = seoImpactMeta(step.seo_impact);
+    var cadInfo = cadenceBadgeInfo(cadence);
+    var refs = Array.isArray(step.evidence_refs) ? step.evidence_refs : [];
     var lines = [];
+
     if (isZh()) {
-      lines.push('# 网站统一路线图执行任务（Single Source of Truth）');
+      lines.push('# 网站统一路线图 v2 执行任务（Single Source of Truth）');
       lines.push('');
-      lines.push('## 站点信息与战略护栏');
-      lines.push('- **站点名称**: ' + (site.name || C.site));
-      lines.push('- **PVUV site_id**: `' + C.site + '`');
-      lines.push('- **主域名**: ' + domain);
+      lines.push('## 一、站点、独立仓库与唯一上线护栏');
+      lines.push('- **站点名称**: ' + (site.name || C.site) + '（`site_id: ' + C.site + '` · 主域名: ' + domain + '）');
       lines.push('- **Plan 版本**: v' + (profile.plan_version || 1) + ' · **统筹 Agent**: ' + (profile.owner_agent || '云端管家'));
+      lines.push('- **独立 GitHub 仓库**: ' + (profile.repo_url || '⚠️ 未绑定（动手前先核实独立仓库并回填 Profile）'));
+      lines.push('- **唯一上线主分支**: `' + (profile.default_branch || 'main') + '` · **唯一上线通道**: ' + (deployPipelineLabel(profile.deploy_pipeline) || '未指定'));
+      if (profile.deploy_verify_cmd) lines.push('- **发布前强制校验命令**: `' + profile.deploy_verify_cmd + '`');
+      lines.push('- **防覆盖铁律**: 严禁跳过独立仓库主分支直推线上，杜绝 Mac 与云端双端覆盖。');
       if (profile.core_positioning) lines.push('- **核心定位（严禁跑偏）**: ' + profile.core_positioning);
       if (profile.north_star_goal) lines.push('- **北极星目标**: ' + profile.north_star_goal);
       lines.push('');
-      lines.push('## 当前指派步骤：Step ' + String(step.step_order).padStart(2, '0') + ' — ' + step.title);
-      lines.push('- **step_id**: `' + step.id + '`');
-      if (step.phase) lines.push('- **阶段**: ' + step.phase);
-      lines.push('- **分类**: ' + catLabel(step.category) + ' (`' + step.category + '`)');
-      lines.push('- **当前状态**: ' + statusLabel(step.status) + ' (`' + step.status + '`)');
-      if (step.target_metric) lines.push('- **🎯 核心量化目标**: ' + step.target_metric);
+      lines.push('## 二、SEO 发版节奏与安全护栏');
+      lines.push('- **当前节奏状态**: ' + cadInfo.icon + ' ' + cadInfo.full);
+      lines.push('- **SEO 护栏档位**: ' + seoPolicyMeta(profile.seo_policy).zh + ' · **最小发版间隔**: ' + (profile.min_release_interval_days ?? 7) + ' 天');
+      lines.push('- **近 7 / 30 天发版**: ' + (cadence.releases_7d || 0) + ' 次 / ' + (cadence.releases_30d || 0) + ' 次'
+        + (cadence.next_safe_release_date ? ' · **下次安全发版日**: ' + cadence.next_safe_release_date : ''));
+      lines.push('- **近 7 天真实流量对比**: 净 UV ' + fmtNum(eff.uv_clean_7d || 0) + '（前 7 天 ' + fmtNum(eff.uv_clean_prev_7d || 0)
+        + (eff.uv_delta_pct != null ? '，' + (eff.uv_delta_pct > 0 ? '+' : '') + eff.uv_delta_pct + '%' : '') + '）· JS 报错 ' + (eff.errors_7d || 0) + '（前 7 天 ' + (eff.errors_prev_7d || 0) + '）');
+      if (profile.release_policy_note) lines.push('- **节奏补充说明**: ' + profile.release_policy_note);
+      lines.push('');
+      lines.push('## 三、当前指派步骤：Step ' + String(step.step_order).padStart(2, '0') + ' — ' + step.title);
+      lines.push('- **step_id**: `' + step.id + '` · **时机**: ' + hz.icon + ' ' + hz.zh + ' (`' + hz.id + '`) · **SEO 评估**: ' + si.icon + ' ' + si.zh + ' (`' + si.id + '`)');
+      if (step.phase) lines.push('- **阶段**: ' + step.phase + ' · **分类**: ' + catLabel(step.category) + ' · **状态**: ' + statusLabel(step.status));
       if (step.target_date) lines.push('- **📅 目标时间节点**: ' + step.target_date);
-      if (step.source) lines.push('- **计划来源**: ' + step.source);
-      if (step.assigned_agent) lines.push('- **指定执行 Agent**: ' + step.assigned_agent);
+      if (step.target_metric) lines.push('- **🎯 达标信号**: ' + step.target_metric);
+      if (step.baseline_snapshot) lines.push('- **📊 基线快照**: ' + step.baseline_snapshot);
+      if (step.rationale) {
+        lines.push('');
+        lines.push('### 📌 为什么要做（依据与逻辑）');
+        lines.push(step.rationale);
+      }
+      if (refs.length) {
+        lines.push('');
+        lines.push('### 📎 支撑证据');
+        refs.forEach(function (r) {
+          lines.push('- [' + r.type + '] ' + r.label + (r.detail ? ' — ' + r.detail : '') + (r.url ? ' (' + r.url + ')' : ''));
+        });
+      }
+      if (step.verification_plan) {
+        lines.push('');
+        lines.push('### 🧪 验证方式');
+        lines.push(step.verification_plan);
+      }
+      if (step.fallback_plan) {
+        lines.push('');
+        lines.push('### 🔁 不达标跟进预案');
+        lines.push(step.fallback_plan);
+      }
       if (step.description) {
         lines.push('');
-        lines.push('### 详细交付内容与验收标准');
+        lines.push('### 📋 详细交付范围');
         lines.push(step.description);
       }
       lines.push('');
-      lines.push('## 完整主线上下文（按顺序，勿越界临时加戏）');
+      lines.push('## 四、完整主线上下文（按顺序，勿越界临时加戏）');
       steps.forEach(function (st) {
         var mark = st.id === step.id ? ' 👈 [本次执行]' : '';
-        lines.push(st.step_order + '. [' + st.status + '] ' + st.title + (st.target_date ? ' (截止 ' + st.target_date + ')' : '') + mark);
+        var shz = horizonMeta(st.horizon);
+        lines.push(st.step_order + '. [' + shz.shortZh + '/' + st.status + '] ' + st.title + (st.target_date ? ' (截止 ' + st.target_date + ')' : '') + mark);
       });
       lines.push('');
-      lines.push('## 执行与回写纪律（必须完成）');
-      lines.push('1. 动站前先通过 `pvuv-analytics` MCP 调用 `list_site_memos(site_id="' + C.site + '", entry_type="all")` 查看历史改动与单站知识。');
-      lines.push('2. 开始执行时调用 `update_roadmap_step(site_id="' + C.site + '", step_id="' + step.id + '", status="in_progress", reason="开始执行该步骤")`；严禁偏离主线临时加需求，如确需调整计划请先写明 `reason` 调整路线图。');
-      lines.push('3. 上线验收后，先调用 `create_site_memo(site_id="' + C.site + '", entry_type="log", category="release", ...)` 记录发版备忘录，拿到 `memo_id`。');
-      lines.push('4. 再调用 `update_roadmap_step(site_id="' + C.site + '", step_id="' + step.id + '", status="achieved", actual_result="填写实测验收结果", linked_memo_id="<memo_id>", reason="完成上线验收")` 完成闭环打卡。');
+      lines.push('## 五、执行与闭环回写纪律（必须完成）');
+      lines.push('1. 动站前先查 `list_site_memos(site_id="' + C.site + '", entry_type="all")` 与 `get_site_roadmap(site_id="' + C.site + '")`，确认未触发冷却期/封板护栏。');
+      lines.push('2. 开始执行时调用 `update_roadmap_step(site_id="' + C.site + '", step_id="' + step.id + '", status="in_progress", reason="开始执行该步骤")`；变更必须零伤或正向优化 Google SEO。');
+      lines.push('3. 上线并完成实体验收后，先调用 `create_site_memo(site_id="' + C.site + '", entry_type="log", category="release", ...)` 记录发版备忘录，拿到 `memo_id`。');
+      lines.push('4. 再调用 `update_roadmap_step(site_id="' + C.site + '", step_id="' + step.id + '", status="achieved", actual_result="实测结果", effect_summary="相对基线的发布效果", linked_memo_id="<memo_id>", reason="完成上线验收")` 完成闭环。');
     } else {
-      lines.push('# Site Roadmap Execution Directive (Single Source of Truth)');
+      lines.push('# Site Roadmap v2 Execution Directive (Single Source of Truth)');
       lines.push('');
-      lines.push('## Site & Strategic Guardrails');
+      lines.push('## 1. Site, Repository & Single-Source Deploy Guardrails');
       lines.push('- **Site**: ' + (site.name || C.site) + ' (`' + C.site + '`, ' + domain + ')');
       lines.push('- **Plan Version**: v' + (profile.plan_version || 1) + ' · **Owner Agent**: ' + (profile.owner_agent || '云端管家'));
+      lines.push('- **GitHub Repo**: ' + (profile.repo_url || 'Unbound (verify & bind in roadmap profile before deploy)'));
+      lines.push('- **Default Branch**: `' + (profile.default_branch || 'main') + '` · **Deploy Pipeline**: ' + (deployPipelineLabel(profile.deploy_pipeline) || 'Unspecified'));
+      if (profile.deploy_verify_cmd) lines.push('- **Pre-Deploy Verify Command**: `' + profile.deploy_verify_cmd + '`');
       if (profile.core_positioning) lines.push('- **Core Positioning (Do Not Drift)**: ' + profile.core_positioning);
       if (profile.north_star_goal) lines.push('- **North Star Goal**: ' + profile.north_star_goal);
       lines.push('');
-      lines.push('## Assigned Milestone: Step ' + String(step.step_order).padStart(2, '0') + ' — ' + step.title);
-      lines.push('- **step_id**: `' + step.id + '`');
-      if (step.phase) lines.push('- **Phase**: ' + step.phase);
-      lines.push('- **Category**: ' + step.category + ' · **Status**: ' + step.status);
-      if (step.target_metric) lines.push('- **Target Metric**: ' + step.target_metric);
+      lines.push('## 2. SEO Cadence & Safety Guardrail');
+      lines.push('- **Cadence Status**: ' + cadInfo.icon + ' ' + cadInfo.full);
+      lines.push('- **SEO Policy**: ' + seoPolicyMeta(profile.seo_policy).en + ' · **Min Interval**: ' + (profile.min_release_interval_days ?? 7) + 'd');
+      lines.push('- **Releases (7d / 30d)**: ' + (cadence.releases_7d || 0) + ' / ' + (cadence.releases_30d || 0)
+        + (cadence.next_safe_release_date ? ' · **Next Safe Date**: ' + cadence.next_safe_release_date : ''));
+      lines.push('- **7d Effect**: Clean UV ' + fmtNum(eff.uv_clean_7d || 0) + ' vs ' + fmtNum(eff.uv_clean_prev_7d || 0)
+        + (eff.uv_delta_pct != null ? ' (' + (eff.uv_delta_pct > 0 ? '+' : '') + eff.uv_delta_pct + '%)' : '') + ' · JS Errors ' + (eff.errors_7d || 0) + ' vs ' + (eff.errors_prev_7d || 0));
+      if (profile.release_policy_note) lines.push('- **Policy Note**: ' + profile.release_policy_note);
+      lines.push('');
+      lines.push('## 3. Assigned Milestone: Step ' + String(step.step_order).padStart(2, '0') + ' — ' + step.title);
+      lines.push('- **step_id**: `' + step.id + '` · **Horizon**: ' + hz.en + ' (`' + hz.id + '`) · **SEO Impact**: ' + si.en + ' (`' + si.id + '`)');
       if (step.target_date) lines.push('- **Target Date**: ' + step.target_date);
-      if (step.description) {
-        lines.push('');
-        lines.push('### Deliverables & Acceptance Criteria');
-        lines.push(step.description);
+      if (step.target_metric) lines.push('- **Success Signal**: ' + step.target_metric);
+      if (step.baseline_snapshot) lines.push('- **Baseline Snapshot**: ' + step.baseline_snapshot);
+      if (step.rationale) { lines.push('', '### Why (Rationale)', step.rationale); }
+      if (refs.length) {
+        lines.push('', '### Evidence References');
+        refs.forEach(function (r) {
+          lines.push('- [' + r.type + '] ' + r.label + (r.detail ? ' — ' + r.detail : '') + (r.url ? ' (' + r.url + ')' : ''));
+        });
       }
+      if (step.verification_plan) { lines.push('', '### Verification Plan', step.verification_plan); }
+      if (step.fallback_plan) { lines.push('', '### Fallback Follow-up Plan', step.fallback_plan); }
+      if (step.description) { lines.push('', '### Deliverables', step.description); }
       lines.push('');
-      lines.push('## Full Roadmap Context');
-      steps.forEach(function (st) {
-        var mark = st.id === step.id ? ' <-- CURRENT TASK' : '';
-        lines.push(st.step_order + '. [' + st.status + '] ' + st.title + (st.target_date ? ' (due ' + st.target_date + ')' : '') + mark);
-      });
-      lines.push('');
-      lines.push('## Required MCP Closure');
-      lines.push('1. Review `list_site_memos(site_id="' + C.site + '", entry_type="all")` before editing.');
+      lines.push('## 4. Required MCP Closure');
+      lines.push('1. Check `list_site_memos` and `get_site_roadmap` first; respect SEO cooldown/freeze policies.');
       lines.push('2. Mark in progress via `update_roadmap_step(site_id="' + C.site + '", step_id="' + step.id + '", status="in_progress", reason="Started execution")`.');
-      lines.push('3. After deploy & verification, log a release memo via `create_site_memo` and close this step via `update_roadmap_step(..., status="achieved", actual_result="...", linked_memo_id="<memo_id>")`.');
+      lines.push('3. After deploy & live verification, log a release memo via `create_site_memo` and close via `update_roadmap_step(..., status="achieved", actual_result="...", effect_summary="...", linked_memo_id="<memo_id>")`.');
     }
     return lines.join('\n');
   }
 
-  // ── Main Render ─────────────────────────────────────────────────────────
-  function render() {
+  // ── Render Orchestrator ─────────────────────────────────────────────────
+  function renderAll() {
+    syncRailBodyState();
+    renderDesktopRail();
+    renderMobileBar();
+    renderFullView();
+  }
+
+  // ── Surface 1: Desktop Sticky Borderless Right Rail ─────────────────────
+  function renderDesktopRail() {
+    var inner = document.getElementById('roadmapRailInner');
+    if (!inner) return;
+
+    if (state.loading && !state.loadedOnce) {
+      inner.innerHTML = '<div class="rm-rail-head"><span class="rm-rail-title">🗺️ ' + te('Roadmap') + '</span></div>'
+        + '<p class="loading" style="margin:12px 0">' + te('loading…') + '</p>';
+      return;
+    }
+
+    if (state.error && !state.data) {
+      inner.innerHTML = '<div class="rm-rail-head"><span class="rm-rail-title">🗺️ ' + te('Roadmap') + '</span></div>'
+        + '<div class="rm-rail-empty"><span class="muted">' + esc(state.error) + '</span>'
+        + '<button type="button" class="btn sm" id="rmRailRetry">' + te('Retry') + '</button></div>';
+      var rRetry = inner.querySelector('#rmRailRetry');
+      if (rRetry) rRetry.addEventListener('click', function () { fetchRoadmap(false); });
+      return;
+    }
+
+    var d = state.data;
+    if (!d) return;
+    var profile = d.profile || {};
+    var cadence = d.cadence || {};
+    var stats = d.stats || {};
+    var hc = d.horizon_counts || { now: 0, next: 0, later: 0, hold: 0 };
+    var steps = d.steps || [];
+    var visibleSteps = steps.filter(matchesRailFilter);
+
+    var openNowCount = steps.filter(function (s) {
+      return (s.horizon || 'next') === 'now' && s.status !== 'achieved' && s.status !== 'skipped';
+    }).length;
+    var pct = Math.max(0, Math.min(100, Number(stats.completion_pct || 0)));
+
+    // Repo badge line
+    var repoHtml = '';
+    if (profile.repo_url && isSafeHref(profile.repo_url)) {
+      var repoLbl = shortRepoName(profile.repo_url);
+      var pipeShort = profile.deploy_pipeline ? deployPipelineLabel(profile.deploy_pipeline) : '';
+      repoHtml = '<div class="rm-rail-repo">'
+        + '<a class="rm-repo-link" href="' + esc(profile.repo_url) + '" target="_blank" rel="noopener noreferrer" title="' + esc(profile.repo_url) + '">'
+        + '🔗 <span>' + esc(repoLbl) + '</span> · <code>' + esc(profile.default_branch || 'main') + '</code> ↗</a>'
+        + (pipeShort ? '<span class="rm-pipe-tag" title="' + esc(pipeShort) + '">' + esc(pipeShort) + '</span>' : '')
+        + '</div>';
+    } else {
+      repoHtml = '<div class="rm-rail-repo">'
+        + '<button type="button" class="rm-repo-unbind-btn" id="rmRailBindRepo">🔗 ' + te('Bind independent GitHub repo') + ' →</button>'
+        + '</div>';
+    }
+
+    // Compact rail filter bar (only if > 0 steps)
+    var railFilterHtml = '';
+    if (steps.length > 0) {
+      var rfTabs = [
+        { id: 'all',      lbl: isZh() ? '全部' : 'All', cnt: steps.length },
+        { id: 'now',      lbl: '🔥 ' + (isZh() ? '立即' : 'Now'), cnt: hc.now || 0 },
+        { id: 'active',   lbl: isZh() ? '进行中' : 'Active', cnt: (stats.in_progress_steps || 0) + (stats.blocked_steps || 0) + (stats.partial_steps || 0) },
+        { id: 'achieved', lbl: isZh() ? '已完成' : 'Done', cnt: stats.achieved_steps || 0 },
+      ];
+      railFilterHtml = '<div class="rm-rail-tabs" role="tablist">'
+        + rfTabs.map(function (ft) {
+            return '<button type="button" role="tab" data-rail-filter="' + ft.id + '" class="' + (state.railFilter === ft.id ? 'active' : '') + '">'
+              + ft.lbl + ' <span class="cnt">' + ft.cnt + '</span></button>';
+          }).join('')
+        + '</div>';
+    }
+
+    var listHtml = '';
+    if (!steps.length) {
+      listHtml = '<div class="rm-rail-empty">'
+        + '<div class="rm-rail-empty-t">' + te('No roadmap milestones yet') + '</div>'
+        + '<p class="muted">' + te('Pin clear sequential milestones right next to your metrics.') + '</p>'
+        + '<button type="button" class="btn sm primary" id="rmRailEmptyAdd">＋ ' + te('Add First Step') + '</button>'
+        + '</div>';
+    } else if (!visibleSteps.length) {
+      listHtml = '<div class="rm-rail-empty">'
+        + '<div class="muted">' + te('No milestones match this filter') + '</div>'
+        + '<button type="button" class="btn sm" id="rmRailClearFilter">' + te('Show all steps') + '</button>'
+        + '</div>';
+    } else {
+      listHtml = '<ol class="rm-rail-list">'
+        + visibleSteps.map(function (step, idx) {
+            var isLast = idx === visibleSteps.length - 1;
+            var st = STATUS_MAP[step.status] || STATUS_MAP.planned;
+            var isOpen = !!state.expandedRailIds[step.id];
+            var lineCls = isLast
+              ? 'is-hidden'
+              : (step.status === 'achieved' ? 'is-achieved' : (step.status === 'in_progress' ? 'is-active' : 'is-planned'));
+            var dateStr = step.target_date ? fmtShortMd(step.target_date) : '';
+            var dueCompact = buildDueBadgeHtml(step, true);
+            var targetPreview = step.target_metric
+              ? '<span class="rm-rs-target" title="' + esc(step.target_metric) + '">🎯 ' + esc(step.target_metric) + '</span>'
+              : '';
+
+            var expandedBody = '';
+            if (isOpen) {
+              expandedBody = '<div class="rm-rs-drawer">'
+                + buildScientificDrawerHtml(step, true)
+                + '<div class="rm-rs-acts">'
+                + '  <button type="button" class="btn sm rm-checkin-btn" data-rm-checkin="' + esc(step.id) + '">✅ ' + te('Check-in') + '</button>'
+                + '  <button type="button" class="btn sm" data-rm-edit="' + esc(step.id) + '">✏️ ' + te('Edit') + '</button>'
+                + '  <button type="button" class="btn sm rm-prompt-btn" data-rm-prompt="' + esc(step.id) + '">🤖 ' + te('Agent Prompt') + '</button>'
+                + '</div>'
+                + '</div>';
+            }
+
+            return '<li class="rm-rs-item ' + st.cls + (isOpen ? ' is-open' : '') + (step.is_overdue ? ' is-overdue' : '') + '" data-rail-step="' + esc(step.id) + '">'
+              + '  <div class="rm-rs-track" aria-hidden="true">'
+              + '    <div class="rm-rs-dot ' + st.cls + (step.is_overdue ? ' is-overdue' : '') + '">' + stepNodeIconHtml(step, true) + '</div>'
+              + '    <div class="rm-rs-line ' + lineCls + '"></div>'
+              + '  </div>'
+              + '  <div class="rm-rs-body">'
+              + '    <button type="button" class="rm-rs-head" data-rail-toggle="' + esc(step.id) + '" aria-expanded="' + (isOpen ? 'true' : 'false') + '">'
+              + '      <div class="rm-rs-badges">'
+              + '        <span class="rm-rs-num">' + String(step.step_order).padStart(2, '0') + '</span>'
+              + '        ' + buildHorizonPillHtml(step.horizon, true)
+              + '        ' + buildSeoImpactPillHtml(step.seo_impact, true)
+              + (step.status === 'in_progress' || step.status === 'blocked' || step.status === 'missed' || step.status === 'partial'
+                  ? '<span class="rm-status-badge sm ' + st.cls + '">' + esc(statusLabel(step.status)) + '</span>'
+                  : '')
+              + '      </div>'
+              + '      <div class="rm-rs-title">' + esc(step.title) + '</div>'
+              + '      <div class="rm-rs-meta">'
+              + (dateStr ? '<span class="rm-rs-date">📅 ' + esc(dateStr) + '</span>' : '')
+              + '        ' + dueCompact
+              + '        ' + targetPreview
+              + '        <span class="rm-rs-chev">' + (isOpen ? (isZh() ? '收起 ▴' : 'Less ▴') : (isZh() ? '依据 ▾' : 'Why ▾')) + '</span>'
+              + '      </div>'
+              + '    </button>'
+              + '    ' + expandedBody
+              + '  </div>'
+              + '</li>';
+          }).join('')
+        + '</ol>';
+    }
+
+    inner.innerHTML = ''
+      + '<div class="rm-rail-head">'
+      + '  <div class="rm-rail-title-wrap">'
+      + '    <span class="rm-rail-title">🗺️ ' + te('Roadmap') + '</span>'
+      + '    <span class="rm-ver-pill sm">v' + esc(profile.plan_version || 1) + '</span>'
+      + '  </div>'
+      + '  <div class="rm-rail-head-acts">'
+      + '    <button type="button" class="rm-ghost-btn" id="rmRailAddBtn" title="' + te('Add Plan Step') + '">＋ ' + (isZh() ? '加一步' : 'Add') + '</button>'
+      + '    <button type="button" class="rm-ghost-btn" id="rmRailFullBtn" title="' + te('Open full-screen roadmap') + '">' + (isZh() ? '全屏' : 'Full') + ' ↗</button>'
+      + '    <button type="button" class="rm-ghost-ico" id="rmRailCollapseBtn" title="' + te('Collapse sidebar') + '" aria-label="' + te('Collapse sidebar') + '">›|</button>'
+      + '  </div>'
+      + '</div>'
+      + '<div class="rm-rail-telemetry">'
+      + '  <div class="rm-rail-cad-row">'
+      + '    ' + buildCadencePillHtml(cadence, true)
+      + '    ' + buildUvDeltaPillHtml(cadence.effect_7d)
+      + '  </div>'
+      + '  ' + repoHtml
+      + '  <div class="rm-rail-prog">'
+      + '    <div class="rm-rail-prog-track"><i style="width:' + pct + '%"></i></div>'
+      + '    <div class="rm-rail-prog-txt">'
+      + '      <span>' + te('Achieved') + ' <b>' + (stats.achieved_steps || 0) + '/' + (stats.total_steps || 0) + '</b></span>'
+      + '      <span>🔥 ' + (isZh() ? '立即要做 ' : 'Do Now ') + '<b>' + openNowCount + '</b></span>'
+      + '    </div>'
+      + '  </div>'
+      + '</div>'
+      + railFilterHtml
+      + listHtml;
+
+    bindRailEvents(inner);
+  }
+
+  function bindRailEvents(inner) {
+    var addBtn = inner.querySelector('#rmRailAddBtn');
+    if (addBtn) addBtn.addEventListener('click', function () { openStepModal(null); });
+    var emptyAdd = inner.querySelector('#rmRailEmptyAdd');
+    if (emptyAdd) emptyAdd.addEventListener('click', function () { openStepModal(null); });
+    var bindRepo = inner.querySelector('#rmRailBindRepo');
+    if (bindRepo) bindRepo.addEventListener('click', openProfileModal);
+    var fullBtn = inner.querySelector('#rmRailFullBtn');
+    if (fullBtn) {
+      fullBtn.addEventListener('click', function () {
+        if (C && typeof C.showSection === 'function') {
+          C.showSection('roadmap');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      });
+    }
+    var collapseBtn = inner.querySelector('#rmRailCollapseBtn');
+    if (collapseBtn) {
+      collapseBtn.addEventListener('click', function () {
+        state.railCollapsed = true;
+        saveRailCollapsedPref(true);
+        syncRailBodyState();
+      });
+    }
+    inner.querySelectorAll('[data-rail-filter]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        state.railFilter = btn.dataset.railFilter;
+        renderDesktopRail();
+      });
+    });
+    var clearF = inner.querySelector('#rmRailClearFilter');
+    if (clearF) clearF.addEventListener('click', function () { state.railFilter = 'all'; renderDesktopRail(); });
+
+    inner.querySelectorAll('[data-rail-toggle]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        var id = btn.dataset.railToggle;
+        state.expandedRailIds[id] = !state.expandedRailIds[id];
+        renderDesktopRail();
+      });
+    });
+
+    bindSharedStepActions(inner);
+  }
+
+  // ── Surface 2: Mobile (<1200px) Quick Roadmap Capsule Bar ───────────────
+  function renderMobileBar() {
+    var bar = document.getElementById('rmMobileBar');
+    if (!bar) return;
+    var d = state.data;
+    if (!d) {
+      bar.hidden = true;
+      return;
+    }
+    var steps = d.steps || [];
+    var nowStep = steps.find(function (s) {
+      return (s.horizon || 'next') === 'now' && s.status !== 'achieved' && s.status !== 'skipped';
+    }) || d.current_step || d.next_due_step || steps[0] || null;
+    var cadInfo = cadenceBadgeInfo(d.cadence);
+    var stepText = nowStep
+      ? ('#' + String(nowStep.step_order).padStart(2, '0') + ' ' + nowStep.title)
+      : te('No roadmap milestones yet');
+    var stepPrefix = nowStep && (nowStep.horizon === 'now') ? '🔥 ' : '🗺️ ';
+
+    bar.hidden = false;
+    bar.innerHTML = '<button type="button" class="rm-mob-pill" id="rmMobJumpBtn">'
+      + '<span class="rm-cad-pill sm ' + cadInfo.cls + '">' + cadInfo.icon + ' ' + esc(cadInfo.short) + '</span>'
+      + '<span class="rm-mob-step" title="' + esc(stepText) + '">' + stepPrefix + esc(stepText) + '</span>'
+      + '<span class="rm-mob-cta">' + te('View Roadmap') + ' →</span>'
+      + '</button>';
+
+    var btn = bar.querySelector('#rmMobJumpBtn');
+    if (btn) {
+      btn.addEventListener('click', function () {
+        if (C && typeof C.showSection === 'function') {
+          C.showSection('roadmap');
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        }
+      });
+    }
+  }
+
+  // ── Surface 3: Full-Screen Single-Site `#roadmap` View ──────────────────
+  function renderFullView() {
     var root = document.getElementById('roadmapRoot');
     if (!root) return;
 
@@ -398,7 +1041,10 @@
     if (!d) return;
     var site = d.site || {};
     var profile = d.profile || {};
+    var cadence = d.cadence || {};
+    var eff = cadence.effect_7d || {};
     var stats = d.stats || {};
+    var hc = d.horizon_counts || { now: 0, next: 0, later: 0, hold: 0 };
     var steps = d.steps || [];
     var revisions = d.revisions || [];
 
@@ -451,10 +1097,10 @@
       + '    <div class="rm-progress-meta">'
       + '      <div class="rm-progress-main">' + te('Achieved') + ' <b>' + (stats.achieved_steps || 0) + '</b> / ' + (stats.total_steps || 0) + ' ' + te('steps') + '</div>'
       + '      <div class="rm-progress-pills">'
-      + '        <span class="rm-stat-chip info">' + te('In Progress') + ' <b>' + (stats.in_progress_steps || 0) + '</b></span>'
+      + '        <span class="rm-stat-chip info">🔥 ' + (isZh() ? '立即' : 'Now') + ' <b>' + (hc.now || 0) + '</b></span>'
       + ((stats.overdue_steps || 0) > 0
           ? '<span class="rm-stat-chip bad">⚠ ' + te('Overdue') + ' <b>' + stats.overdue_steps + '</b></span>'
-          : '<span class="rm-stat-chip">' + te('Planned') + ' <b>' + (stats.planned_steps || 0) + '</b></span>')
+          : '<span class="rm-stat-chip">' + te('In Progress') + ' <b>' + (stats.in_progress_steps || 0) + '</b></span>')
       + '      </div>'
       + '    </div>'
       + '  </div>'
@@ -468,13 +1114,89 @@
       + '</aside>'
       + '</section>';
 
-    // 2. Filter Bar
+    // 2. SEO Release Cadence & Repo Guardrail Card
+    var polMeta = seoPolicyMeta(profile.seo_policy);
+    var daysSinceTxt = cadence.days_since_last_release != null
+      ? (isZh() ? (cadence.days_since_last_release + ' 天前') : (cadence.days_since_last_release + 'd ago'))
+      : (isZh() ? '暂无发版记录' : 'No releases yet');
+    var nextSafeTxt = cadence.next_safe_release_date
+      ? (isZh() ? ('下次安全发版：' + cadence.next_safe_release_date) : ('Next safe: ' + cadence.next_safe_release_date))
+      : (isZh() ? '当前策略已封板/静默' : 'Releases paused by policy');
+    var errDeltaCls = (eff.errors_7d || 0) > (eff.errors_prev_7d || 0)
+      ? 'is-bad'
+      : ((eff.errors_7d || 0) === 0 ? 'is-good' : '');
+
+    var repoCellHtml = '';
+    if (profile.repo_url && isSafeHref(profile.repo_url)) {
+      repoCellHtml = '<div class="rm-grd-repo-row">'
+        + '<a class="rm-repo-link" href="' + esc(profile.repo_url) + '" target="_blank" rel="noopener noreferrer">🔗 '
+        + esc(shortRepoLabel(profile.repo_url)) + ' ↗</a>'
+        + '<span class="rm-branch-chip">' + esc(profile.default_branch || 'main') + '</span>'
+        + '</div>'
+        + '<div class="rm-grd-sub">'
+        + (profile.deploy_pipeline ? '<span class="rm-pipe-tag">' + esc(deployPipelineLabel(profile.deploy_pipeline)) + '</span>' : '<span class="muted">' + te('Deploy pipeline unspecified') + '</span>')
+        + (profile.deploy_verify_cmd ? ' <code class="rm-verify-cmd" title="' + esc(profile.deploy_verify_cmd) + '">' + esc(profile.deploy_verify_cmd) + '</code>' : '')
+        + '</div>';
+    } else {
+      repoCellHtml = '<div class="rm-grd-unbind">'
+        + '<span class="muted">' + te('Independent GitHub repo not bound yet') + '</span>'
+        + '<button type="button" class="btn sm" id="rmGuardBindBtn">🔗 ' + te('Bind Repo & Pipeline') + '</button>'
+        + '</div>';
+    }
+
+    var guardrailHtml = '<section class="rm-guardrail-card">'
+      + '  <div class="rm-guardrail-grid">'
+      + '    <div class="rm-grd-cell">'
+      + '      <div class="rm-grd-k">🛡️ ' + te('SEO Release Guardrail') + '</div>'
+      + '      <div class="rm-grd-main">' + buildCadencePillHtml(cadence, false) + '</div>'
+      + '      <div class="rm-grd-sub">' + polMeta.icon + ' ' + esc(isZh() ? polMeta.zh : polMeta.en) + ' · ' + esc(nextSafeTxt) + '</div>'
+      + '    </div>'
+      + '    <div class="rm-grd-cell">'
+      + '      <div class="rm-grd-k">⏱️ ' + te('Release Frequency') + '</div>'
+      + '      <div class="rm-grd-main rm-grd-nums">'
+      + '        <span>' + (isZh() ? '近7天' : '7d') + ' <b>' + (cadence.releases_7d || 0) + '</b></span>'
+      + '        <span class="muted">·</span>'
+      + '        <span>' + (isZh() ? '近30天' : '30d') + ' <b>' + (cadence.releases_30d || 0) + '</b></span>'
+      + '        <span class="muted">·</span>'
+      + '        <span>' + (isZh() ? '最小间隔' : 'Min') + ' <b>' + (cadence.min_release_interval_days ?? 7) + 'd</b></span>'
+      + '      </div>'
+      + '      <div class="rm-grd-sub" title="' + esc(cadence.last_release_title || '') + '">'
+      + (isZh() ? '上次发版：' : 'Last: ') + '<b>' + esc(daysSinceTxt) + '</b>'
+      + (cadence.last_release_version ? ' · <code>' + esc(cadence.last_release_version) + '</code>' : '')
+      + (cadence.last_release_title ? ' · ' + esc(cadence.last_release_title.slice(0, 38)) : '')
+      + '      </div>'
+      + '    </div>'
+      + '    <div class="rm-grd-cell">'
+      + '      <div class="rm-grd-k">📊 ' + te('7d Effect vs Prev 7d') + '</div>'
+      + '      <div class="rm-grd-main rm-grd-nums">'
+      + '        <span>UV <b>' + fmtNum(eff.uv_clean_7d || 0) + '</b></span>'
+      + '        ' + buildUvDeltaPillHtml(eff)
+      + '        <span class="rm-err-pill ' + errDeltaCls + '">' + (isZh() ? '报错' : 'Err') + ' ' + fmtNum(eff.errors_7d || 0) + '</span>'
+      + '      </div>'
+      + '      <div class="rm-grd-sub">'
+      + '        PV ' + fmtNum(eff.pv_7d || 0) + ' (' + (isZh() ? '前7天 ' : 'prev ') + fmtNum(eff.pv_prev_7d || 0) + ') · '
+      + (isZh() ? '前7天净UV ' : 'Prev UV ') + fmtNum(eff.uv_clean_prev_7d || 0)
+      + '      </div>'
+      + '    </div>'
+      + '    <div class="rm-grd-cell">'
+      + '      <div class="rm-grd-k">📦 ' + te('Independent Repo & Single Deploy') + '</div>'
+      + '      ' + repoCellHtml
+      + '    </div>'
+      + '  </div>'
+      + (profile.release_policy_note
+          ? '<div class="rm-guardrail-note">📌 ' + esc(profile.release_policy_note) + '</div>'
+          : '')
+      + '</section>';
+
+    // 3. Horizon-First Filter Bar
     var filterTabs = [
-      { id: 'all',         label: te('All'),                 cnt: steps.length },
-      { id: 'in_progress', label: te('In Progress'),         cnt: stats.in_progress_steps || 0 },
-      { id: 'planned',     label: te('Planned'),             cnt: stats.planned_steps || 0 },
-      { id: 'achieved',    label: te('Achieved'),            cnt: stats.achieved_steps || 0 },
-      { id: 'attention',   label: te('Overdue / Attention'), cnt: attentionCount, warn: attentionCount > 0 },
+      { id: 'all',       label: te('All'),                 cnt: steps.length },
+      { id: 'now',       label: '🔥 ' + (isZh() ? '立即要做' : 'Do Now'),      cnt: hc.now || 0 },
+      { id: 'next',      label: '⏭️ ' + (isZh() ? '下一阶段' : 'Next Phase'),  cnt: hc.next || 0 },
+      { id: 'later',     label: '🧭 ' + (isZh() ? '远期规划' : 'Later'),       cnt: hc.later || 0 },
+      { id: 'hold',      label: '🧊 ' + (isZh() ? '观察闸门' : 'Hold'),        cnt: hc.hold || 0 },
+      { id: 'achieved',  label: '✅ ' + te('Achieved'),                        cnt: stats.achieved_steps || 0 },
+      { id: 'attention', label: '⚠ ' + te('Overdue / Attention'),              cnt: attentionCount, warn: attentionCount > 0 },
     ];
     var filterBarHtml = '<div class="rm-filter-bar">'
       + '  <div class="memo-seg rm-filter-seg" role="tablist">'
@@ -485,13 +1207,11 @@
         }).join('')
       + '  </div>'
       + '  <div class="rm-filter-hint muted">'
-      + (state.filter === 'all' && steps.length > 1
-          ? te('Drag handle or use ↑↓ to reorder milestones · all edits are logged.')
-          : te('Every change automatically increments Plan version & logs an audit revision.'))
+      + te('Click any milestone to expand rationale, evidence, verification & fallback plan.')
       + '  </div>'
       + '</div>';
 
-    // 3. Connected Linear Milestone Pipeline
+    // 4. Connected Linear Milestone Pipeline (Minimalist by Default, Click-to-Expand!)
     var pipelineHtml = '';
     if (!steps.length) {
       pipelineHtml = '<div class="panel rm-empty">'
@@ -513,7 +1233,6 @@
       var canReorder = state.filter === 'all' && steps.length > 1;
       pipelineHtml = '<div class="rm-pipeline" id="rmPipeline">'
         + visibleSteps.map(function (step, idx) {
-            var isFirst = idx === 0;
             var isLast = idx === visibleSteps.length - 1;
             var prevStep = idx > 0 ? visibleSteps[idx - 1] : null;
             var topLineCls = prevStep
@@ -524,69 +1243,69 @@
               : (step.status === 'achieved' ? 'line-achieved' : (step.status === 'in_progress' ? 'line-active' : (step.status === 'partial' ? 'line-partial' : 'line-planned')));
             var cat = CAT_MAP[step.category] || CAT_MAP.product;
             var st = STATUS_MAP[step.status] || STATUS_MAP.planned;
-            var isLongDesc = step.description && (step.description.length > 360 || step.description.split('\n').length > 7);
-            var isExpanded = !!state.expandedDescIds[step.id];
-
-            var descHtml = '';
-            if (step.description && step.description.trim()) {
-              descHtml = '<div class="rm-desc memo-body memo-md' + (isLongDesc && !isExpanded ? ' is-clamped' : '') + '">'
-                + renderMarkdownSafe(step.description)
-                + '</div>'
-                + (isLongDesc
-                    ? '<button type="button" class="btn sm link rm-desc-toggle" data-rm-expand="' + esc(step.id) + '">'
-                      + (isExpanded ? te('Collapse') + ' ▴' : te('Expand full deliverables') + ' ▾') + '</button>'
-                    : '');
-            }
+            var isOpen = !!state.expandedCardIds[step.id];
+            var hintTags = stepDrawerHintTags(step);
 
             var memoLinkHtml = step.linked_memo_id
               ? '<button type="button" class="rm-memo-link" data-rm-open-memo="' + esc(step.linked_memo_id) + '" title="' + te('Jump to linked release memo') + '">📝 '
                 + esc(step.linked_memo_title || step.linked_memo_id) + ' →</button>'
               : '';
 
-            var cardCls = 'rm-card ' + st.cls + (step.is_overdue ? ' is-overdue' : '');
+            var cardCls = 'rm-card ' + st.cls + (step.is_overdue ? ' is-overdue' : '') + (isOpen ? ' is-open' : '');
             var orderIndex = steps.findIndex(function (x) { return x.id === step.id; });
+            var actualPreview = step.effect_summary || step.actual_result || '';
 
             return '<article class="rm-item" data-step-id="' + esc(step.id) + '" draggable="' + (canReorder ? 'true' : 'false') + '">'
               + '  <div class="rm-rail" aria-hidden="true">'
               + '    <div class="rm-line rm-line-up ' + topLineCls + '"></div>'
-              + '    <div class="rm-node ' + st.cls + (step.is_overdue ? ' is-overdue' : '') + '">' + stepNodeIconHtml(step) + '</div>'
+              + '    <div class="rm-node ' + st.cls + (step.is_overdue ? ' is-overdue' : '') + '">' + stepNodeIconHtml(step, false) + '</div>'
               + '    <div class="rm-line rm-line-down ' + downLineCls + '"></div>'
               + '  </div>'
               + '  <div class="' + cardCls + '">'
-              + '    <div class="rm-card-top">'
-              + '      <div class="rm-badges">'
-              + '        <span class="rm-step-num">STEP ' + String(step.step_order).padStart(2, '0') + '</span>'
+              + '    <div class="rm-card-hit" data-rm-toggle-card="' + esc(step.id) + '" role="button" tabindex="0" aria-expanded="' + (isOpen ? 'true' : 'false') + '">'
+              + '      <div class="rm-card-top">'
+              + '        <div class="rm-badges">'
+              + '          <span class="rm-step-num">STEP ' + String(step.step_order).padStart(2, '0') + '</span>'
+              + '          ' + buildHorizonPillHtml(step.horizon, false)
+              + '          ' + buildSeoImpactPillHtml(step.seo_impact, false)
+              + '          <span class="rm-status-badge ' + st.cls + '">' + st.icon + ' ' + esc(statusLabel(step.status)) + '</span>'
+              + '          <span class="rm-cat-badge ' + cat.cls + '">' + cat.icon + ' ' + esc(catLabel(step.category)) + '</span>'
               + (step.phase ? '<span class="rm-phase-pill">' + esc(step.phase) + '</span>' : '')
-              + '        <span class="rm-cat-badge ' + cat.cls + '">' + cat.icon + ' ' + esc(catLabel(step.category)) + '</span>'
-              + '        <span class="rm-status-badge ' + st.cls + '">' + st.icon + ' ' + esc(statusLabel(step.status)) + '</span>'
-              + (step.source ? '<span class="rm-source-tag" title="' + te('Plan source') + '">📌 ' + esc(step.source) + '</span>' : '')
-              + (step.assigned_agent ? '<span class="rm-agent-tag" title="' + te('Assigned Agent') + '">🤖 ' + esc(step.assigned_agent) + '</span>' : '')
-              + '      </div>'
-              + '    </div>'
-              + '    <h3 class="rm-card-title">' + esc(step.title) + '</h3>'
-              + '    ' + descHtml
-              + '    <div class="rm-tv-bar ' + st.cls + (step.is_overdue ? ' is-overdue' : '') + '">'
-              + '      <div class="rm-tv-cell">'
-              + '        <div class="rm-tv-k">🎯 ' + te('Target Metric') + '</div>'
-              + '        <div class="rm-tv-v">' + (step.target_metric ? esc(step.target_metric) : '<span class="muted">' + te('Not specified') + '</span>') + '</div>'
-              + '      </div>'
-              + '      <div class="rm-tv-cell">'
-              + '        <div class="rm-tv-k">📅 ' + te('Target Date') + '</div>'
-              + '        <div class="rm-tv-v rm-tv-date-row">'
-              + (step.target_date ? '<span class="rm-date-mono">' + esc(step.target_date) + '</span>' : '')
-              + '          ' + buildDueBadgeHtml(step)
               + '        </div>'
               + '      </div>'
-              + '      <div class="rm-tv-cell">'
-              + '        <div class="rm-tv-k">✅ ' + te('Actual Verification') + '</div>'
-              + '        <div class="rm-tv-v">'
-              + (step.actual_result
-                  ? '<div class="rm-actual-txt">' + esc(step.actual_result) + '</div>'
+              + '      <h3 class="rm-card-title">' + esc(step.title) + '</h3>'
+              + '      <div class="rm-tv-bar rm-tv-compact ' + st.cls + (step.is_overdue ? ' is-overdue' : '') + '">'
+              + '        <div class="rm-tv-cell">'
+              + '          <div class="rm-tv-k">🎯 ' + te('Success Signal') + '</div>'
+              + '          <div class="rm-tv-v rm-clamp-1" title="' + esc(step.target_metric || '') + '">'
+              + (step.target_metric ? esc(step.target_metric) : '<span class="muted">' + te('Not specified') + '</span>')
+              + '          </div>'
+              + '        </div>'
+              + '        <div class="rm-tv-cell">'
+              + '          <div class="rm-tv-k">📅 ' + te('Target Date') + '</div>'
+              + '          <div class="rm-tv-v rm-tv-date-row">'
+              + (step.target_date ? '<span class="rm-date-mono">' + esc(step.target_date) + '</span>' : '')
+              + '            ' + buildDueBadgeHtml(step, false)
+              + '          </div>'
+              + '        </div>'
+              + '        <div class="rm-tv-cell">'
+              + '          <div class="rm-tv-k">✅ ' + te('Actual Verification') + '</div>'
+              + '          <div class="rm-tv-v">'
+              + (actualPreview
+                  ? '<div class="rm-actual-txt rm-clamp-1" title="' + esc(actualPreview) + '">' + esc(actualPreview) + '</div>'
                   : '<span class="muted">' + te('Pending verification check-in') + '</span>')
               + memoLinkHtml
+              + '          </div>'
               + '        </div>'
               + '      </div>'
+              + '      <div class="rm-card-expand-row">'
+              + '        <span class="rm-expand-lbl">'
+              + (isOpen ? te('Hide rationale, verification & fallback') + ' ▴' : te('View rationale, verification & fallback plan') + ' ▾')
+              + '        </span>'
+              + (hintTags.length ? '<span class="rm-expand-tags">' + hintTags.map(function (tg) { return '<span>' + esc(tg) + '</span>'; }).join('') + '</span>' : '')
+              + '      </div>'
               + '    </div>'
+              + (isOpen ? buildScientificDrawerHtml(step, false) : '')
               + '    <div class="rm-card-foot">'
               + '      <div class="rm-card-order">'
               + (canReorder
@@ -608,7 +1327,7 @@
         + '</div>';
     }
 
-    // 4. Expandable Plan Revisions Audit Section
+    // 5. Expandable Plan Revisions Audit Section
     var revBodyHtml = '';
     if (state.revisionsOpen) {
       if (!revisions.length) {
@@ -643,52 +1362,14 @@
       + (state.revisionsOpen ? '<div class="rm-rev-body">' + revBodyHtml + '</div>' : '')
       + '</section>';
 
-    root.innerHTML = heroHtml + filterBarHtml + pipelineHtml + revisionsHtml;
-    bindEvents(root);
+    root.innerHTML = heroHtml + guardrailHtml + filterBarHtml + pipelineHtml + revisionsHtml;
+    bindFullViewEvents(root);
   }
 
-  function bindEvents(root) {
-    var addBtn = root.querySelector('#rmAddStepBtn');
-    if (addBtn) addBtn.addEventListener('click', function () { openStepModal(null); });
-    var emptyAddBtn = root.querySelector('#rmEmptyAddBtn');
-    if (emptyAddBtn) emptyAddBtn.addEventListener('click', function () { openStepModal(null); });
-    var editProfBtn = root.querySelector('#rmEditProfileBtn');
-    if (editProfBtn) editProfBtn.addEventListener('click', openProfileModal);
-    var emptyProfBtn = root.querySelector('#rmEmptyStrategyBtn');
-    if (emptyProfBtn) emptyProfBtn.addEventListener('click', openProfileModal);
-
-    var toggleRev = function (scrollInto) {
-      state.revisionsOpen = !state.revisionsOpen;
-      render();
-      if (state.revisionsOpen && scrollInto) {
-        var p = document.getElementById('rmRevisionsPanel');
-        if (p) p.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }
-    };
-    var revTopBtn = root.querySelector('#rmToggleRevBtn');
-    if (revTopBtn) revTopBtn.addEventListener('click', function () { toggleRev(true); });
-    var revBarBtn = root.querySelector('#rmRevBarToggle');
-    if (revBarBtn) revBarBtn.addEventListener('click', function () { toggleRev(false); });
-
-    root.querySelectorAll('[data-rm-filter]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        state.filter = btn.dataset.rmFilter;
-        render();
-      });
-    });
-    var clearF = root.querySelector('#rmClearFilterBtn');
-    if (clearF) clearF.addEventListener('click', function () { state.filter = 'all'; render(); });
-
-    root.querySelectorAll('[data-rm-expand]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        var id = btn.dataset.rmExpand;
-        state.expandedDescIds[id] = !state.expandedDescIds[id];
-        render();
-      });
-    });
-
-    root.querySelectorAll('[data-rm-open-memo]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
+  function bindSharedStepActions(container) {
+    container.querySelectorAll('[data-rm-open-memo]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
         var memoId = btn.dataset.rmOpenMemo;
         if (C && typeof C.showSection === 'function') {
           C.showSection('memos').then(function () {
@@ -705,29 +1386,33 @@
       });
     });
 
-    root.querySelectorAll('[data-rm-checkin]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
+    container.querySelectorAll('[data-rm-checkin]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
         var step = findStep(btn.dataset.rmCheckin);
         if (step) openCheckinModal(step);
       });
     });
 
-    root.querySelectorAll('[data-rm-edit]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
+    container.querySelectorAll('[data-rm-edit]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
         var step = findStep(btn.dataset.rmEdit);
         if (step) openStepModal(step);
       });
     });
 
-    root.querySelectorAll('[data-rm-delete]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
+    container.querySelectorAll('[data-rm-delete]').forEach(function (btn) {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
         var step = findStep(btn.dataset.rmDelete);
         if (step) openDeleteModal(step);
       });
     });
 
-    root.querySelectorAll('[data-rm-prompt]').forEach(function (btn) {
-      btn.addEventListener('click', async function () {
+    container.querySelectorAll('[data-rm-prompt]').forEach(function (btn) {
+      btn.addEventListener('click', async function (e) {
+        e.stopPropagation();
         var step = findStep(btn.dataset.rmPrompt);
         if (!step) return;
         var text = buildAgentPrompt(step);
@@ -735,13 +1420,67 @@
           await navigator.clipboard.writeText(text);
           var old = btn.innerHTML;
           btn.innerHTML = '✓ ' + te('Copied!');
-          toast(isZh() ? '已复制 Step ' + String(step.step_order).padStart(2, '0') + ' 结构化 Agent 执行指令' : 'Copied structured Agent prompt');
+          toast(isZh() ? '已复制 Step ' + String(step.step_order).padStart(2, '0') + ' 完整 v2 Agent 执行指令' : 'Copied v2 Agent execution prompt');
           setTimeout(function () { btn.innerHTML = old; }, 1800);
-        } catch (e) {
+        } catch (err) {
           C.openModal(t('Agent Execution Prompt'), '<pre class="code-block" style="max-height:60vh;overflow:auto">' + esc(text) + '</pre>');
         }
       });
     });
+  }
+
+  function bindFullViewEvents(root) {
+    var addBtn = root.querySelector('#rmAddStepBtn');
+    if (addBtn) addBtn.addEventListener('click', function () { openStepModal(null); });
+    var emptyAddBtn = root.querySelector('#rmEmptyAddBtn');
+    if (emptyAddBtn) emptyAddBtn.addEventListener('click', function () { openStepModal(null); });
+    var editProfBtn = root.querySelector('#rmEditProfileBtn');
+    if (editProfBtn) editProfBtn.addEventListener('click', openProfileModal);
+    var emptyProfBtn = root.querySelector('#rmEmptyStrategyBtn');
+    if (emptyProfBtn) emptyProfBtn.addEventListener('click', openProfileModal);
+    var guardBindBtn = root.querySelector('#rmGuardBindBtn');
+    if (guardBindBtn) guardBindBtn.addEventListener('click', openProfileModal);
+
+    var toggleRev = function (scrollInto) {
+      state.revisionsOpen = !state.revisionsOpen;
+      renderFullView();
+      if (state.revisionsOpen && scrollInto) {
+        var p = document.getElementById('rmRevisionsPanel');
+        if (p) p.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    };
+    var revTopBtn = root.querySelector('#rmToggleRevBtn');
+    if (revTopBtn) revTopBtn.addEventListener('click', function () { toggleRev(true); });
+    var revBarBtn = root.querySelector('#rmRevBarToggle');
+    if (revBarBtn) revBarBtn.addEventListener('click', function () { toggleRev(false); });
+
+    root.querySelectorAll('[data-rm-filter]').forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        state.filter = btn.dataset.rmFilter;
+        renderFullView();
+      });
+    });
+    var clearF = root.querySelector('#rmClearFilterBtn');
+    if (clearF) clearF.addEventListener('click', function () { state.filter = 'all'; renderFullView(); });
+
+    // Click-to-expand scientific loop drawer on each card
+    root.querySelectorAll('[data-rm-toggle-card]').forEach(function (el) {
+      var toggle = function (e) {
+        if (e && e.target && e.target.closest('button, a')) return;
+        var id = el.dataset.rmToggleCard;
+        state.expandedCardIds[id] = !state.expandedCardIds[id];
+        renderFullView();
+      };
+      el.addEventListener('click', toggle);
+      el.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          toggle(null);
+        }
+      });
+    });
+
+    bindSharedStepActions(root);
 
     root.querySelectorAll('[data-rm-move]').forEach(function (btn) {
       btn.addEventListener('click', function () {
@@ -750,7 +1489,6 @@
       });
     });
 
-    // HTML5 drag-and-drop reordering on full pipeline view
     if (state.filter === 'all' && state.data && state.data.steps && state.data.steps.length > 1) {
       root.querySelectorAll('.rm-item').forEach(function (item) {
         item.addEventListener('dragstart', function (e) {
@@ -836,31 +1574,72 @@
     persistNewOrder(ids, isZh() ? '拖拽调整路线图节点顺序' : 'Reordered steps via drag-and-drop');
   }
 
-  // ── Modals ──────────────────────────────────────────────────────────────
+  // ── Modals (Upgraded for v2) ────────────────────────────────────────────
   function openProfileModal() {
     var profile = (state.data && state.data.profile) || {};
     var html = '<form class="rm-form" id="rmProfileForm">'
+      + '  <div class="rm-form-sec-hd">⭐ ' + te('North Star & Strategic Positioning') + '</div>'
       + '  <div class="memo-field">'
-      + '    <label for="rmProfNorthStar">⭐ ' + te('North Star Goal') + '</label>'
-      + '    <textarea id="rmProfNorthStar" rows="3" maxlength="600" placeholder="' + te('e.g. Reach 500 daily clean organic visitors & $300/mo revenue within 90 days') + '">' + esc(profile.north_star_goal || '') + '</textarea>'
+      + '    <label for="rmProfNorthStar">' + te('North Star Goal') + '</label>'
+      + '    <textarea id="rmProfNorthStar" rows="2" maxlength="600" placeholder="' + te('e.g. Reach 500 daily clean organic visitors & $300/mo revenue within 90 days') + '">' + esc(profile.north_star_goal || '') + '</textarea>'
       + '  </div>'
       + '  <div class="memo-field">'
-      + '    <label for="rmProfPos">🧭 ' + te('Core Positioning & Guardrail') + '</label>'
-      + '    <textarea id="rmProfPos" rows="3" maxlength="1200" placeholder="' + te('e.g. Free browser-first privacy PDF tools targeting long-tail US search queries; do not add login walls before 100 daily clicks.') + '">' + esc(profile.core_positioning || '') + '</textarea>'
+      + '    <label for="rmProfPos">' + te('Core Positioning & Guardrail') + '</label>'
+      + '    <textarea id="rmProfPos" rows="2" maxlength="1200" placeholder="' + te('e.g. Free browser-first privacy PDF tools targeting long-tail US search queries; do not add login walls before 100 daily clicks.') + '">' + esc(profile.core_positioning || '') + '</textarea>'
+      + '  </div>'
+      + '  <div class="rm-form-sec-hd">📦 ' + te('Independent Repo & Single Deploy Source') + '</div>'
+      + '  <div class="rm-form-grid2">'
+      + '    <div class="memo-field">'
+      + '      <label for="rmProfRepo">' + te('GitHub Repo URL') + '</label>'
+      + '      <input id="rmProfRepo" type="url" maxlength="300" value="' + esc(profile.repo_url || '') + '" placeholder="https://github.com/org/site-repo">'
+      + '    </div>'
+      + '    <div class="memo-field">'
+      + '      <label for="rmProfBranch">' + te('Default Branch') + '</label>'
+      + '      <input id="rmProfBranch" type="text" maxlength="80" value="' + esc(profile.default_branch || 'main') + '" placeholder="main">'
+      + '    </div>'
       + '  </div>'
       + '  <div class="rm-form-grid2">'
       + '    <div class="memo-field">'
+      + '      <label for="rmProfPipe">' + te('Deploy Pipeline') + '</label>'
+      + '      <select id="rmProfPipe">' + DEPLOY_PIPELINES.map(function (p) {
+          return '<option value="' + p.id + '"' + ((profile.deploy_pipeline || '') === p.id ? ' selected' : '') + '>' + esc(isZh() ? p.zh : p.en) + '</option>';
+        }).join('') + '</select>'
+      + '    </div>'
+      + '    <div class="memo-field">'
+      + '      <label for="rmProfVerifyCmd">' + te('Pre-Deploy Verify Command') + '</label>'
+      + '      <input id="rmProfVerifyCmd" type="text" maxlength="400" value="' + esc(profile.deploy_verify_cmd || '') + '" placeholder="npm run typecheck && npm test">'
+      + '    </div>'
+      + '  </div>'
+      + '  <div class="rm-form-sec-hd">🛡️ ' + te('SEO Release Cadence Guardrail') + '</div>'
+      + '  <div class="rm-form-grid3">'
+      + '    <div class="memo-field">'
+      + '      <label for="rmProfSeoPol">' + te('SEO Policy Tier') + '</label>'
+      + '      <select id="rmProfSeoPol">' + SEO_POLICIES.map(function (p) {
+          return '<option value="' + p.id + '"' + ((profile.seo_policy || 'growth') === p.id ? ' selected' : '') + '>' + p.icon + ' ' + esc(isZh() ? p.zh : p.en) + '</option>';
+        }).join('') + '</select>'
+      + '    </div>'
+      + '    <div class="memo-field">'
+      + '      <label for="rmProfInterval">' + te('Min Release Interval (Days)') + '</label>'
+      + '      <input id="rmProfInterval" type="number" min="0" max="365" value="' + esc(profile.min_release_interval_days ?? 7) + '">'
+      + '    </div>'
+      + '    <div class="memo-field">'
       + '      <label for="rmProfOwner">' + te('Owner Agent') + '</label>'
       + '      <input id="rmProfOwner" type="text" maxlength="80" value="' + esc(profile.owner_agent || '云端管家') + '" placeholder="云端管家">'
+      + '    </div>'
+      + '  </div>'
+      + '  <div class="memo-field">'
+      + '    <label for="rmProfPolNote">' + te('Release Policy Note') + '</label>'
+      + '    <input id="rmProfPolNote" type="text" maxlength="600" value="' + esc(profile.release_policy_note || '') + '" placeholder="' + te('e.g. Max 1 SEO template change per week; observe GSC 14d before touching H1/URLs') + '">'
+      + '  </div>'
+      + '  <div class="rm-form-grid2">'
+      + '    <div class="memo-field">'
+      + '      <label for="rmProfReason">' + te('Change Reason (Audit Trail)') + '</label>'
+      + '      <input id="rmProfReason" type="text" maxlength="600" placeholder="' + te('Why are we updating the site strategy?') + '">'
       + '    </div>'
       + '    <div class="memo-field">'
       + '      <label for="rmProfActor">' + te('Changed By') + '</label>'
       + '      <input id="rmProfActor" type="text" maxlength="80" value="' + esc(defaultActorName()) + '">'
       + '    </div>'
-      + '  </div>'
-      + '  <div class="memo-field">'
-      + '    <label for="rmProfReason">' + te('Change Reason (Audit Trail)') + '</label>'
-      + '    <input id="rmProfReason" type="text" maxlength="600" placeholder="' + te('Why are we updating the site strategy?') + '">'
       + '  </div>'
       + '  <div class="rm-form-foot">'
       + '    <span class="memo-err" id="rmProfErr"></span>'
@@ -870,6 +1649,8 @@
       + '</form>';
 
     C.openModal(t('Edit Site Roadmap Strategy'), html);
+    var box = document.querySelector('#modal .modal-box');
+    if (box) box.classList.add('wide');
     var cancelBtn = document.getElementById('rmProfCancel');
     if (cancelBtn) cancelBtn.addEventListener('click', C.closeModal);
     var form = document.getElementById('rmProfileForm');
@@ -882,23 +1663,45 @@
       if (saveBtn) saveBtn.disabled = true;
       var actorName = (document.getElementById('rmProfActor').value || '').trim() || defaultActorName();
       saveActorName(actorName);
+      var intervalVal = parseInt(document.getElementById('rmProfInterval').value, 10);
       try {
         await apiRoadmap('PUT', '/profile', {
           north_star_goal: document.getElementById('rmProfNorthStar').value,
           core_positioning: document.getElementById('rmProfPos').value,
           owner_agent: document.getElementById('rmProfOwner').value,
+          repo_url: document.getElementById('rmProfRepo').value.trim(),
+          default_branch: document.getElementById('rmProfBranch').value.trim() || 'main',
+          deploy_pipeline: document.getElementById('rmProfPipe').value,
+          deploy_verify_cmd: document.getElementById('rmProfVerifyCmd').value.trim(),
+          seo_policy: document.getElementById('rmProfSeoPol').value,
+          min_release_interval_days: Number.isInteger(intervalVal) ? intervalVal : 7,
+          release_policy_note: document.getElementById('rmProfPolNote').value.trim(),
           reason: document.getElementById('rmProfReason').value,
           actor_type: 'human',
           actor_name: actorName,
         });
         C.closeModal();
         await fetchRoadmap(true);
-        toast(isZh() ? '主线战略已更新（已写入变更轨迹）' : 'Roadmap strategy updated');
+        toast(isZh() ? '主线战略与护栏已更新（已写入变更轨迹）' : 'Roadmap strategy & guardrails updated');
       } catch (err) {
         if (errEl) errEl.textContent = (err && err.message) || t('save failed');
         if (saveBtn) saveBtn.disabled = false;
       }
     });
+  }
+
+  function evidenceRowHtml(item) {
+    var it = item || {};
+    var typeOpts = EVIDENCE_TYPES.map(function (et) {
+      return '<option value="' + et.id + '"' + ((it.type || 'ref') === et.id ? ' selected' : '') + '>' + et.icon + ' ' + esc(isZh() ? et.zh : et.en) + '</option>';
+    }).join('');
+    return '<div class="rm-ev-edit-row">'
+      + '<select class="rm-ev-in-type">' + typeOpts + '</select>'
+      + '<input type="text" class="rm-ev-in-label" maxlength="160" value="' + esc(it.label || '') + '" placeholder="' + te('Citation label') + '">'
+      + '<input type="text" class="rm-ev-in-url" maxlength="500" value="' + esc(it.url || '') + '" placeholder="https://... (' + te('optional') + ')">'
+      + '<input type="text" class="rm-ev-in-detail" maxlength="400" value="' + esc(it.detail || '') + '" placeholder="' + te('Key metric / note') + '">'
+      + '<button type="button" class="rm-ico-btn danger rm-ev-rm" title="' + te('Remove') + '">×</button>'
+      + '</div>';
   }
 
   function openStepModal(existingStep) {
@@ -907,6 +1710,7 @@
     var total = (state.data && state.data.steps ? state.data.steps.length : 0);
     var phaseHints = isZh() ? PHASE_SUGGESTIONS_ZH : PHASE_SUGGESTIONS_EN;
     var defaultSource = isEdit ? (s.source || '') : (isZh() ? '既定主线' : 'Core Roadmap');
+    var existingRefs = Array.isArray(s.evidence_refs) ? s.evidence_refs : [];
 
     var html = '<form class="rm-form" id="rmStepForm">'
       + '  <div class="memo-field">'
@@ -915,14 +1719,15 @@
       + '  </div>'
       + '  <div class="rm-form-grid3">'
       + '    <div class="memo-field">'
-      + '      <label for="rmStPhase">' + te('Phase') + '</label>'
-      + '      <input id="rmStPhase" type="text" list="rmPhaseList" maxlength="60" value="' + esc(s.phase || '') + '" placeholder="' + esc(phaseHints[0]) + '">'
-      + '      <datalist id="rmPhaseList">' + phaseHints.map(function (p) { return '<option value="' + esc(p) + '">'; }).join('') + '</datalist>'
+      + '      <label for="rmStHorizon">' + te('Execution Horizon') + '</label>'
+      + '      <select id="rmStHorizon">' + HORIZONS.map(function (h) {
+          return '<option value="' + h.id + '"' + ((s.horizon || 'next') === h.id ? ' selected' : '') + '>' + h.icon + ' ' + esc(isZh() ? h.zh : h.en) + '</option>';
+        }).join('') + '</select>'
       + '    </div>'
       + '    <div class="memo-field">'
-      + '      <label for="rmStCat">' + te('Category') + '</label>'
-      + '      <select id="rmStCat">' + CATEGORIES.map(function (c) {
-          return '<option value="' + c.id + '"' + ((s.category || 'product') === c.id ? ' selected' : '') + '>' + c.icon + ' ' + esc(isZh() ? c.zh : c.label) + '</option>';
+      + '      <label for="rmStSeo">' + te('SEO Impact Rating') + '</label>'
+      + '      <select id="rmStSeo">' + SEO_IMPACTS.map(function (si) {
+          return '<option value="' + si.id + '"' + ((s.seo_impact || 'positive') === si.id ? ' selected' : '') + '>' + si.icon + ' ' + esc(isZh() ? si.zh : si.en) + '</option>';
         }).join('') + '</select>'
       + '    </div>'
       + '    <div class="memo-field">'
@@ -932,10 +1737,17 @@
         }).join('') + '</select>'
       + '    </div>'
       + '  </div>'
-      + '  <div class="rm-form-grid2">'
+      + '  <div class="rm-form-grid3">'
       + '    <div class="memo-field">'
-      + '      <label for="rmStMetric">🎯 ' + te('Target Metric') + '</label>'
-      + '      <input id="rmStMetric" type="text" maxlength="300" value="' + esc(s.target_metric || '') + '" placeholder="' + te('e.g. GSC daily clicks >= 50 or 0 console errors') + '">'
+      + '      <label for="rmStCat">' + te('Category') + '</label>'
+      + '      <select id="rmStCat">' + CATEGORIES.map(function (c) {
+          return '<option value="' + c.id + '"' + ((s.category || 'product') === c.id ? ' selected' : '') + '>' + c.icon + ' ' + esc(isZh() ? c.zh : c.label) + '</option>';
+        }).join('') + '</select>'
+      + '    </div>'
+      + '    <div class="memo-field">'
+      + '      <label for="rmStPhase">' + te('Phase') + '</label>'
+      + '      <input id="rmStPhase" type="text" list="rmPhaseList" maxlength="60" value="' + esc(s.phase || '') + '" placeholder="' + esc(phaseHints[0]) + '">'
+      + '      <datalist id="rmPhaseList">' + phaseHints.map(function (p) { return '<option value="' + esc(p) + '">'; }).join('') + '</datalist>'
       + '    </div>'
       + '    <div class="memo-field">'
       + '      <label for="rmStDate">📅 ' + te('Target Date') + '</label>'
@@ -943,8 +1755,41 @@
       + '    </div>'
       + '  </div>'
       + '  <div class="memo-field">'
-      + '    <label for="rmStDesc">' + te('Deliverables & Acceptance Criteria (Markdown)') + '</label>'
-      + '    <textarea id="rmStDesc" rows="5" placeholder="' + te('- Scope & key pages\n- Acceptance checklist\n- Non-goals / guardrails') + '">' + esc(s.description || '') + '</textarea>'
+      + '    <label for="rmStMetric">🎯 ' + te('Success Signal (Target Metric)') + '</label>'
+      + '    <input id="rmStMetric" type="text" maxlength="300" value="' + esc(s.target_metric || '') + '" placeholder="' + te('e.g. GSC daily clicks >= 50 or 0 console errors') + '">'
+      + '  </div>'
+      + '  <div class="rm-form-sec-hd">🔬 ' + te('Scientific Loop (Hidden by Default, Expandable on Click)') + '</div>'
+      + '  <div class="memo-field">'
+      + '    <label for="rmStRationale">📌 ' + te('Why (Rationale & Strategic Basis)') + '</label>'
+      + '    <textarea id="rmStRationale" rows="2" placeholder="' + te('Why do this step now? What data, competitor gap, or user friction triggered it?') + '">' + esc(s.rationale || '') + '</textarea>'
+      + '  </div>'
+      + '  <div class="memo-field">'
+      + '    <div class="rm-ev-edit-hd"><label>📎 ' + te('Evidence References') + '</label><button type="button" class="btn sm" id="rmEvAddBtn">＋ ' + te('Add Evidence') + '</button></div>'
+      + '    <div class="rm-ev-edit-list" id="rmEvEditList">' + existingRefs.map(evidenceRowHtml).join('') + '</div>'
+      + '  </div>'
+      + '  <div class="rm-form-grid2">'
+      + '    <div class="memo-field">'
+      + '      <label for="rmStVerify">🧪 ' + te('Verification Plan') + '</label>'
+      + '      <textarea id="rmStVerify" rows="2" placeholder="' + te('Pre-deploy checks (build/Playwright) + post-deploy observation window & metrics') + '">' + esc(s.verification_plan || '') + '</textarea>'
+      + '    </div>'
+      + '    <div class="memo-field">'
+      + '      <label for="rmStFallback">🔁 ' + te('Fallback Follow-up Plan') + '</label>'
+      + '      <textarea id="rmStFallback" rows="2" placeholder="' + te('If target signal is NOT achieved, how to rollback, adjust, or pivot?') + '">' + esc(s.fallback_plan || '') + '</textarea>'
+      + '    </div>'
+      + '  </div>'
+      + '  <div class="rm-form-grid2">'
+      + '    <div class="memo-field">'
+      + '      <label for="rmStBaseline">📊 ' + te('Baseline Snapshot') + '</label>'
+      + '      <input id="rmStBaseline" type="text" maxlength="2000" value="' + esc(s.baseline_snapshot || '') + '" placeholder="' + te('e.g. 7d clean UV 42, GSC clicks 12/d, 0 JS errors') + '">'
+      + '    </div>'
+      + '    <div class="memo-field">'
+      + '      <label for="rmStEffect">📈 ' + te('Post-Release Effect Summary') + '</label>'
+      + '      <input id="rmStEffect" type="text" maxlength="4000" value="' + esc(s.effect_summary || '') + '" placeholder="' + te('Filled after release verification') + '">'
+      + '    </div>'
+      + '  </div>'
+      + '  <div class="memo-field">'
+      + '    <label for="rmStDesc">📋 ' + te('Deliverables & Acceptance Criteria (Markdown)') + '</label>'
+      + '    <textarea id="rmStDesc" rows="3" placeholder="' + te('- Scope & key pages\n- Acceptance checklist\n- Non-goals / guardrails') + '">' + esc(s.description || '') + '</textarea>'
       + '  </div>'
       + '  <div class="rm-form-grid3">'
       + '    <div class="memo-field">'
@@ -981,6 +1826,27 @@
     var box = document.querySelector('#modal .modal-box');
     if (box) box.classList.add('wide');
 
+    var evList = document.getElementById('rmEvEditList');
+    var bindEvRemoves = function () {
+      if (!evList) return;
+      evList.querySelectorAll('.rm-ev-rm').forEach(function (b) {
+        b.onclick = function () {
+          var row = b.closest('.rm-ev-edit-row');
+          if (row) row.remove();
+        };
+      });
+    };
+    bindEvRemoves();
+    var evAddBtn = document.getElementById('rmEvAddBtn');
+    if (evAddBtn && evList) {
+      evAddBtn.addEventListener('click', function () {
+        var tmp = document.createElement('div');
+        tmp.innerHTML = evidenceRowHtml({ type: 'pvuv' });
+        if (tmp.firstElementChild) evList.appendChild(tmp.firstElementChild);
+        bindEvRemoves();
+      });
+    }
+
     var cancelBtn = document.getElementById('rmStCancel');
     if (cancelBtn) cancelBtn.addEventListener('click', C.closeModal);
     var titleEl = document.getElementById('rmStTitle');
@@ -998,16 +1864,41 @@
         if (errEl) errEl.textContent = t('Title is required');
         return;
       }
+      var evidenceRefs = [];
+      if (evList) {
+        evList.querySelectorAll('.rm-ev-edit-row').forEach(function (row) {
+          var lbl = (row.querySelector('.rm-ev-in-label').value || '').trim();
+          if (!lbl) return;
+          var item = {
+            type: row.querySelector('.rm-ev-in-type').value || 'ref',
+            label: lbl,
+          };
+          var u = (row.querySelector('.rm-ev-in-url').value || '').trim();
+          var dt = (row.querySelector('.rm-ev-in-detail').value || '').trim();
+          if (u) item.url = u;
+          if (dt) item.detail = dt;
+          evidenceRefs.push(item);
+        });
+      }
+
       var actorName = (document.getElementById('rmStActor').value || '').trim() || defaultActorName();
       saveActorName(actorName);
       var orderVal = parseInt(document.getElementById('rmStOrder').value, 10);
       var payload = {
         title: title,
+        horizon: document.getElementById('rmStHorizon').value,
+        seo_impact: document.getElementById('rmStSeo').value,
         phase: document.getElementById('rmStPhase').value,
         category: document.getElementById('rmStCat').value,
         status: document.getElementById('rmStStatus').value,
         target_metric: document.getElementById('rmStMetric').value,
         target_date: document.getElementById('rmStDate').value || '',
+        rationale: document.getElementById('rmStRationale').value,
+        evidence_refs: evidenceRefs,
+        verification_plan: document.getElementById('rmStVerify').value,
+        fallback_plan: document.getElementById('rmStFallback').value,
+        baseline_snapshot: document.getElementById('rmStBaseline').value,
+        effect_summary: document.getElementById('rmStEffect').value,
         description: document.getElementById('rmStDesc').value,
         source: document.getElementById('rmStSource').value,
         assigned_agent: document.getElementById('rmStAgent').value,
@@ -1043,6 +1934,7 @@
       + '  <div class="rm-ci-summary">'
       + '    <div class="rm-ci-step">STEP ' + String(step.step_order).padStart(2, '0') + ' · ' + esc(step.title) + '</div>'
       + (step.target_metric ? '<div class="rm-ci-target">🎯 ' + esc(step.target_metric) + (step.target_date ? ' · 📅 ' + esc(step.target_date) : '') + '</div>' : '')
+      + (step.baseline_snapshot ? '<div class="rm-ci-target">📊 ' + te('Baseline Snapshot') + ': ' + esc(step.baseline_snapshot) + '</div>' : '')
       + '  </div>'
       + '  <div class="memo-field">'
       + '    <label>' + te('Verification Status') + '</label>'
@@ -1057,7 +1949,11 @@
       + '  </div>'
       + '  <div class="memo-field">'
       + '    <label for="rmCiActual">✅ ' + te('Actual Verification Result & Metrics') + '</label>'
-      + '    <textarea id="rmCiActual" rows="3" maxlength="4000" placeholder="' + te('e.g. GSC 7d clicks reached 68/day (+120%), 0 JS errors verified on prod.') + '">' + esc(step.actual_result || '') + '</textarea>'
+      + '    <textarea id="rmCiActual" rows="2" maxlength="4000" placeholder="' + te('e.g. GSC 7d clicks reached 68/day (+120%), 0 JS errors verified on prod.') + '">' + esc(step.actual_result || '') + '</textarea>'
+      + '  </div>'
+      + '  <div class="memo-field">'
+      + '    <label for="rmCiEffect">📈 ' + te('Post-Release Effect Summary') + '</label>'
+      + '    <textarea id="rmCiEffect" rows="2" maxlength="4000" placeholder="' + te('e.g. 7d clean UV 42 -> 71 (+69%), bounce rate -6%, 0 JS errors') + '">' + esc(step.effect_summary || '') + '</textarea>'
       + '  </div>'
       + '  <div class="rm-form-grid2">'
       + '    <div class="memo-field">'
@@ -1107,7 +2003,6 @@
     var cancelBtn = document.getElementById('rmCiCancel');
     if (cancelBtn) cancelBtn.addEventListener('click', C.closeModal);
 
-    // Populate site's recent release memos asynchronously
     try {
       var r = await fetch('/api/sites/' + encodeURIComponent(C.site) + '/memos?entry_type=log&limit=25');
       if (r.ok) {
@@ -1146,6 +2041,7 @@
       var payload = {
         status: nextStatus,
         actual_result: document.getElementById('rmCiActual').value,
+        effect_summary: document.getElementById('rmCiEffect').value,
         linked_memo_id: document.getElementById('rmCiMemo').value || '',
         reason: document.getElementById('rmCiReason').value,
         actor_type: 'human',
@@ -1210,23 +2106,39 @@
 
   function init(ctx) {
     C = ctx;
-    refreshBadge();
+    state.railCollapsed = loadRailCollapsedPref();
+    syncRailBodyState();
+    var reopen = document.getElementById('roadmapRailReopen');
+    if (reopen) {
+      reopen.addEventListener('click', function () {
+        state.railCollapsed = false;
+        saveRailCollapsedPref(false);
+        syncRailBodyState();
+      });
+    }
+    fetchRoadmap(false);
   }
 
   async function load() {
     if (!C) return;
-    await fetchRoadmap(false);
+    await fetchRoadmap(state.loadedOnce);
+  }
+
+  function onSectionChange(sec) {
+    state.activeSection = sec || 'overview';
+    syncRailBodyState();
   }
 
   function rerender() {
     if (!C || !state.loadedOnce) return;
-    render();
+    renderAll();
   }
 
   window.PVRoadmap = {
     init: init,
     load: load,
     refreshBadge: refreshBadge,
+    onSectionChange: onSectionChange,
     rerender: rerender,
     buildAgentPrompt: buildAgentPrompt,
   };

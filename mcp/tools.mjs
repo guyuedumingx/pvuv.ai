@@ -509,7 +509,7 @@ export const TOOLS = [
   },
   {
     name: 'get_roadmap_overview',
-    description: 'Portfolio-wide Site Roadmaps overview across all accessible sites: North Star goals, milestone pipelines, progress stats, current step, next due target, and overdue counts.',
+    description: 'Portfolio-wide Site Roadmaps overview across all accessible sites: North Star goals, repo/deploy bindings, SEO release cadence & 7d effect comparison, horizon counts, milestone pipelines, progress stats, current step, next due target, and overdue counts.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -520,7 +520,7 @@ export const TOOLS = [
   },
   {
     name: 'get_site_roadmap',
-    description: 'Read the full Single-Source-of-Truth Roadmap for one site: profile, ordered steps (1..N), target metrics/dates, verification results, stats, and recent plan revisions.',
+    description: 'Read the full Single-Source-of-Truth Roadmap for one site: profile (with repo/deploy binding & SEO release policy), real-time cadence & 7d effect comparison, horizon_counts, ordered steps (1..N) with rationale/evidence_refs/verification/fallback/baseline/effect, stats, and recent plan revisions.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -532,7 +532,7 @@ export const TOOLS = [
   },
   {
     name: 'upsert_site_roadmap_profile',
-    description: 'Update a site roadmap North Star goal, core positioning guardrail, and owner agent (bumps plan_version and logs revision; requires annotate scope).',
+    description: 'Update a site roadmap North Star goal, core positioning guardrail, independent repo/deploy pipeline binding, SEO release cadence policy, and owner agent (bumps plan_version and logs revision; requires annotate scope).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -540,6 +540,13 @@ export const TOOLS = [
         north_star_goal: { type: 'string' },
         core_positioning: { type: 'string' },
         owner_agent: { type: 'string' },
+        repo_url: { type: 'string' },
+        default_branch: { type: 'string' },
+        deploy_pipeline: { type: 'string', enum: ['github_main_ci', 'wrangler_from_main', 'gefeisites_only', 'dual_sync_needed', 'unverified'] },
+        deploy_verify_cmd: { type: 'string' },
+        seo_policy: { type: 'string', enum: ['growth', 'cashcow_p0_only', 'sandbox_freeze', 'parked'] },
+        min_release_interval_days: { type: 'integer', minimum: 0, maximum: 365 },
+        release_policy_note: { type: 'string' },
         reason: { type: 'string' },
         actor_type: { type: 'string', enum: ['human', 'ai'] },
         actor_name: { type: 'string' },
@@ -549,7 +556,7 @@ export const TOOLS = [
   },
   {
     name: 'create_roadmap_step',
-    description: 'Append or insert a sequential milestone step into a site roadmap (normalizes 1..N, bumps plan_version, logs revision; requires annotate scope).',
+    description: 'Append or insert a sequential milestone step into a site roadmap with horizon, SEO impact, rationale, evidence_refs, verification_plan, fallback_plan, baseline_snapshot, and effect_summary (normalizes 1..N, bumps plan_version, logs revision; requires annotate scope).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -558,6 +565,26 @@ export const TOOLS = [
         description: { type: 'string' },
         phase: { type: 'string' },
         category: { type: 'string', enum: ['product', 'seo', 'content', 'monetization', 'growth', 'ops', 'tech'] },
+        horizon: { type: 'string', enum: ['now', 'next', 'later', 'hold'] },
+        seo_impact: { type: 'string', enum: ['positive', 'neutral', 'guardrail', 'caution'] },
+        rationale: { type: 'string' },
+        evidence_refs: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string' },
+              label: { type: 'string' },
+              url: { type: 'string' },
+              detail: { type: 'string' },
+            },
+            required: ['label'],
+          },
+        },
+        verification_plan: { type: 'string' },
+        fallback_plan: { type: 'string' },
+        baseline_snapshot: { type: 'string' },
+        effect_summary: { type: 'string' },
         target_metric: { type: 'string' },
         target_date: { type: 'string' },
         status: { type: 'string', enum: ['planned', 'in_progress', 'achieved', 'partial', 'missed', 'blocked', 'skipped'] },
@@ -575,7 +602,7 @@ export const TOOLS = [
   },
   {
     name: 'update_roadmap_step',
-    description: 'Update a roadmap step or record verification check-in results (actual_result, achieved_at, linked_memo_id, status, reason; requires annotate scope).',
+    description: 'Update a roadmap step (incl. horizon, seo_impact, rationale, evidence_refs, verification_plan, fallback_plan, baseline_snapshot, effect_summary) or record verification check-in results (actual_result, achieved_at, linked_memo_id, status, reason; requires annotate scope).',
     inputSchema: {
       type: 'object',
       properties: {
@@ -585,6 +612,26 @@ export const TOOLS = [
         description: { type: 'string' },
         phase: { type: 'string' },
         category: { type: 'string', enum: ['product', 'seo', 'content', 'monetization', 'growth', 'ops', 'tech'] },
+        horizon: { type: 'string', enum: ['now', 'next', 'later', 'hold'] },
+        seo_impact: { type: 'string', enum: ['positive', 'neutral', 'guardrail', 'caution'] },
+        rationale: { type: 'string' },
+        evidence_refs: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string' },
+              label: { type: 'string' },
+              url: { type: 'string' },
+              detail: { type: 'string' },
+            },
+            required: ['label'],
+          },
+        },
+        verification_plan: { type: 'string' },
+        fallback_plan: { type: 'string' },
+        baseline_snapshot: { type: 'string' },
+        effect_summary: { type: 'string' },
         target_metric: { type: 'string' },
         target_date: { type: 'string' },
         status: { type: 'string', enum: ['planned', 'in_progress', 'achieved', 'partial', 'missed', 'blocked', 'skipped'] },

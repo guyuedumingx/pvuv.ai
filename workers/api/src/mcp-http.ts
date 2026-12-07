@@ -51,6 +51,10 @@ import {
   ROADMAP_CATEGORIES,
   ROADMAP_STATUSES,
   ROADMAP_ACTOR_TYPES,
+  ROADMAP_DEPLOY_PIPELINES,
+  ROADMAP_SEO_POLICIES,
+  ROADMAP_HORIZONS,
+  ROADMAP_SEO_IMPACTS,
   getRoadmapsOverview,
   getSiteRoadmap,
   upsertSiteRoadmapProfile,
@@ -710,7 +714,7 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'get_roadmap_overview',
-    description: 'Portfolio-wide Site Roadmaps overview across all accessible sites: North Star goals, plan versions, compact ordered milestone pipelines, completion progress, current execution step, next due target, overdue counts, and lifecycle status (active | sandbox | parked).',
+    description: 'Portfolio-wide Site Roadmaps overview across all accessible sites: North Star goals, independent repo/deploy bindings, real-time SEO release cadence guardrails & 7d traffic/error effect comparison (`cadence`), horizon counts (`now`/`next`/`later`/`hold`), compact ordered milestone pipelines, progress stats, current execution step, next due target, overdue counts, and lifecycle status (active | sandbox | parked).',
     requiredScope: 'read',
     inputSchema: {
       type: 'object',
@@ -729,7 +733,7 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'get_site_roadmap',
-    description: 'Read the full Single-Source-of-Truth Roadmap for one site: strategic profile (north_star_goal, core_positioning, owner_agent, plan_version), ordered milestone steps (1..N) with target metrics/dates, overdue flags, verification actual_result & linked release memo, summary stats, and recent plan change audit revisions.',
+    description: 'Read the full Single-Source-of-Truth Roadmap for one site: strategic profile (north_star_goal, core_positioning, independent repo_url/default_branch/deploy_pipeline/deploy_verify_cmd, seo_policy, min_release_interval_days, owner_agent, plan_version), real-time SEO release cadence & 7d effect comparison (`cadence`), horizon_counts, ordered milestone steps (1..N) with horizon, seo_impact, rationale, evidence_refs[], verification_plan, fallback_plan, baseline_snapshot, effect_summary, target metrics/dates, overdue flags, verification actual_result & linked release memo, summary stats, and recent plan change audit revisions.',
     requiredScope: 'read',
     inputSchema: {
       type: 'object',
@@ -745,7 +749,7 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'upsert_site_roadmap_profile',
-    description: 'Set or update a site roadmap strategic profile (north_star_goal, core_positioning guardrail, owner_agent). Automatically increments plan_version and logs an audit revision with reason. Requires `annotate` scope.',
+    description: 'Set or update a site roadmap strategic profile: North Star goal, core positioning guardrail, independent GitHub repo & single-source deploy pipeline, SEO release cadence policy/interval, and owner agent. Automatically increments plan_version and logs an audit revision with reason. Requires `annotate` scope.',
     requiredScope: 'annotate',
     audited: true,
     inputSchema: {
@@ -755,6 +759,26 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
         north_star_goal: { type: 'string', description: 'Primary North Star goal for this site (max 600 chars)' },
         core_positioning: { type: 'string', description: 'Core positioning & strategic focus guardrail to prevent ad-hoc drift (max 1200 chars)' },
         owner_agent: { type: 'string', description: 'Coordinator / owner agent responsible for steering this site (default "云端管家")' },
+        repo_url: { type: 'string', description: 'Independent GitHub repository URL for this site (http:// or https://, pass "" to clear)' },
+        default_branch: { type: 'string', description: 'Single source-of-truth deployment branch (default "main")' },
+        deploy_pipeline: {
+          type: 'string',
+          enum: [...ROADMAP_DEPLOY_PIPELINES],
+          description: 'Unique deployment pipeline: github_main_ci | wrangler_from_main | gefeisites_only | dual_sync_needed | unverified',
+        },
+        deploy_verify_cmd: { type: 'string', description: 'Required pre-deploy verification command (e.g. "npm run typecheck && npm test")' },
+        seo_policy: {
+          type: 'string',
+          enum: [...ROADMAP_SEO_POLICIES],
+          description: 'SEO release guardrail tier: growth (default) | cashcow_p0_only | sandbox_freeze | parked',
+        },
+        min_release_interval_days: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 365,
+          description: 'Minimum cooldown days between SEO/content/code releases (default 7)',
+        },
+        release_policy_note: { type: 'string', description: 'Additional SEO & release cadence guardrail note (max 600 chars)' },
         reason: { type: 'string', description: 'Reason for updating the site roadmap strategy (recorded in audit revisions)' },
         actor_type: { type: 'string', enum: [...ROADMAP_ACTOR_TYPES], description: 'Actor type: "ai" (default via MCP) or "human"' },
         actor_name: { type: 'string', description: 'Display name of actor/agent performing the change' },
@@ -764,7 +788,7 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'create_roadmap_step',
-    description: 'Append or insert a sequential milestone step into a site roadmap (automatically normalizes step_order 1..N, bumps plan_version, and records an audit revision). Requires `annotate` scope.',
+    description: 'Append or insert a sequential milestone step into a site roadmap with horizon, SEO impact rating, rationale, structured evidence_refs, verification_plan, fallback_plan, baseline_snapshot, and target metric/date (normalizes step_order 1..N, bumps plan_version, and records an audit revision). Requires `annotate` scope.',
     requiredScope: 'annotate',
     audited: true,
     inputSchema: {
@@ -775,7 +799,28 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
         description: { type: 'string', description: 'Detailed deliverables & acceptance criteria (supports Markdown, max 40000 chars)' },
         phase: { type: 'string', description: 'Stage label, e.g. 冷启动 | 流量验证 | 转化优化 | 长尾扩张 | 矩阵复利' },
         category: { type: 'string', enum: [...ROADMAP_CATEGORIES], description: 'Step category: product (default) | seo | content | monetization | growth | ops | tech' },
-        target_metric: { type: 'string', description: 'Clear quantitative acceptance goal, e.g. "GSC 日点击 >= 50" or "完成上线且 0 报错"' },
+        horizon: { type: 'string', enum: [...ROADMAP_HORIZONS], description: 'Execution horizon: now (do immediately) | next (next phase, default) | later (long-term) | hold (observation gate)' },
+        seo_impact: { type: 'string', enum: [...ROADMAP_SEO_IMPACTS], description: 'Expected Google SEO impact: positive (default) | neutral | guardrail | caution' },
+        rationale: { type: 'string', description: 'Why do this step — strategic reasoning, data evidence summary, and origin (max 8000 chars)' },
+        evidence_refs: {
+          type: 'array',
+          description: 'Structured evidence citations supporting why this step is planned (max 20 items)',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', description: 'Citation type, e.g. pvuv | gsc | semrush | competitor | memo | url' },
+              label: { type: 'string', description: 'Short readable citation label (max 160 chars)' },
+              url: { type: 'string', description: 'Optional clickable URL (http://, https://, or /path)' },
+              detail: { type: 'string', description: 'Optional short supporting metric or finding (max 400 chars)' },
+            },
+            required: ['label'],
+          },
+        },
+        verification_plan: { type: 'string', description: 'How to verify before deploy (build/Playwright checks) and after deploy (observation window & metrics)' },
+        fallback_plan: { type: 'string', description: 'Follow-up, rollback, or pivot plan if target_metric is NOT achieved' },
+        baseline_snapshot: { type: 'string', description: 'Pre-change quantitative baseline snapshot (e.g. "7d clean UV 42, GSC clicks 12/d, 0 JS errors")' },
+        effect_summary: { type: 'string', description: 'Post-release quantified effect summary compared to baseline' },
+        target_metric: { type: 'string', description: 'Clear quantitative acceptance signal, e.g. "GSC 日点击 >= 50" or "完成上线且 0 报错"' },
         target_date: { type: 'string', description: 'Target completion date in YYYY-MM-DD format' },
         status: { type: 'string', enum: [...ROADMAP_STATUSES], description: 'Initial status: planned (default) | in_progress | achieved | partial | missed | blocked | skipped' },
         step_order: { type: 'integer', minimum: 1, description: 'Optional 1-based insertion index; omit to append at the end' },
@@ -792,7 +837,7 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: 'update_roadmap_step',
-    description: 'Edit a roadmap step, advance its status, or record verification check-in results (`actual_result`, `achieved_at`, `linked_memo_id`). Auto-sets `achieved_at` when transitioning to `achieved` or `partial`. Always bumps plan_version and logs an audit revision. Requires `annotate` scope.',
+    description: 'Edit a roadmap step (including horizon, seo_impact, rationale, evidence_refs, verification_plan, fallback_plan, baseline_snapshot, effect_summary), advance its status, or record verification check-in results (`actual_result`, `achieved_at`, `linked_memo_id`). Auto-sets `achieved_at` when transitioning to `achieved` or `partial`. Always bumps plan_version and logs an audit revision. Requires `annotate` scope.',
     requiredScope: 'annotate',
     audited: true,
     inputSchema: {
@@ -804,6 +849,27 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
         description: { type: 'string', description: 'Updated Markdown deliverables & criteria' },
         phase: { type: 'string', description: 'Updated stage label' },
         category: { type: 'string', enum: [...ROADMAP_CATEGORIES] },
+        horizon: { type: 'string', enum: [...ROADMAP_HORIZONS], description: 'Updated execution horizon: now | next | later | hold' },
+        seo_impact: { type: 'string', enum: [...ROADMAP_SEO_IMPACTS], description: 'Updated expected SEO impact: positive | neutral | guardrail | caution' },
+        rationale: { type: 'string', description: 'Updated rationale explaining why to do this step' },
+        evidence_refs: {
+          type: 'array',
+          description: 'Updated structured evidence citations array (max 20 items)',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', description: 'Citation type, e.g. pvuv | gsc | semrush | competitor | memo | url' },
+              label: { type: 'string', description: 'Short readable citation label (max 160 chars)' },
+              url: { type: 'string', description: 'Optional clickable URL (http://, https://, or /path)' },
+              detail: { type: 'string', description: 'Optional short supporting metric or finding (max 400 chars)' },
+            },
+            required: ['label'],
+          },
+        },
+        verification_plan: { type: 'string', description: 'Updated pre-deploy & post-deploy verification plan' },
+        fallback_plan: { type: 'string', description: 'Updated fallback / follow-up plan if target_metric is missed' },
+        baseline_snapshot: { type: 'string', description: 'Updated pre-change baseline snapshot' },
+        effect_summary: { type: 'string', description: 'Post-release quantified effect comparison vs baseline' },
         target_metric: { type: 'string', description: 'Updated quantitative acceptance target' },
         target_date: { type: 'string', description: 'Updated target date YYYY-MM-DD (pass empty string "" to clear)' },
         status: { type: 'string', enum: [...ROADMAP_STATUSES], description: 'Updated verification status' },

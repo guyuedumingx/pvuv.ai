@@ -1,14 +1,16 @@
 /**
- * pvuv.ai Portfolio-Wide Roadmaps Overview Module (`sites-roadmaps.js`).
+ * pvuv.ai Portfolio-Wide Roadmaps Overview v2 (`sites-roadmaps.js`).
  * Rendered inside `sites.html` when "Roadmaps" view mode is active.
  * Plain vanilla JS, zero dependencies, full Light/Dark & EN/ZH i18n support.
  *
  * Features:
- *   1. Portfolio KPI bar (active sites, roadmap coverage, in-progress, achieved, overdue)
- *   2. Quick filter chips (All / Overdue / In Progress / Needs Plan) + live search sync
+ *   1. Portfolio KPI bar (roadmap coverage, Do Now steps, cadence guarded sites,
+ *      independent repo bindings, achieved milestones, overdue alerts)
+ *   2. Quick filter chips (All / Do Now / Guarded / Overdue / Unbound Repo / Needs Plan)
  *   3. Active sites first, Sandbox & Parked in default-collapsed lifecycle bars
- *   4. Horizontal connected node-link miniature (`●━━━●━━━◉┅┅┅○┅┅┅○`) with smart
- *      viewport-clamped hover/focus tooltips and direct links to each site's roadmap
+ *   4. Per-site SEO cadence light, 7d clean UV trend pill, independent repo badge
+ *   5. Horizontal connected node-link miniature (`●━━━●━━━◉┅┅┅○┅┅┅○`) with smart
+ *      viewport-clamped tooltips showing Horizon + SEO impact + Target + Date
  */
 (function () {
   var state = {
@@ -16,7 +18,7 @@
     loadedOnce: false,
     error: '',
     data: null, // { sites, summary, generated_at }
-    filter: 'all', // all | overdue | in_progress | unplanned
+    filter: 'all', // all | now | guarded | overdue | unbound_repo | unplanned
     sandboxExpanded: false,
     parkedExpanded: false,
     searchQuery: '',
@@ -32,6 +34,20 @@
     skipped:     { icon: '–', label: 'Skipped',     zh: '已跳过',   cls: 'st-skipped' },
   };
 
+  var HORIZON_META = {
+    now:   { icon: '🔥', zh: '立即',   en: 'Now',   cls: 'hz-now' },
+    next:  { icon: '⏭️', zh: '下阶段', en: 'Next',  cls: 'hz-next' },
+    later: { icon: '🧭', zh: '远期',   en: 'Later', cls: 'hz-later' },
+    hold:  { icon: '🧊', zh: '闸门',   en: 'Hold',  cls: 'hz-hold' },
+  };
+
+  var SEO_IMPACT_META = {
+    positive:  { icon: '↗',  zh: 'SEO正向', en: 'SEO+',      cls: 'seo-positive' },
+    neutral:   { icon: '○',  zh: '零伤',    en: 'Zero-Harm', cls: 'seo-neutral' },
+    guardrail: { icon: '🛡️', zh: '护栏',    en: 'Guardrail', cls: 'seo-guardrail' },
+    caution:   { icon: '⚠️', zh: '慎改',    en: 'Caution',   cls: 'seo-caution' },
+  };
+
   function isZh() {
     return (window.PVI18N && window.PVI18N.lang === 'zh')
       || (typeof document !== 'undefined' && document.documentElement.getAttribute('lang') === 'zh');
@@ -43,9 +59,65 @@
   }
   function t(s) { return window.PVI18N ? window.PVI18N.t(s) : s; }
   function te(s) { return esc(t(s)); }
+  function fmtNum(n) { return n == null ? '–' : Number(n).toLocaleString('en-US'); }
   function statusLabel(id) {
     var m = STATUS_META[id] || STATUS_META.planned;
     return isZh() ? m.zh : m.label;
+  }
+  function isSafeHref(url) {
+    return typeof url === 'string' && /^https?:\/\/\S+$/i.test(url.trim());
+  }
+  function shortRepoName(url) {
+    if (!url) return '';
+    try {
+      var u = new URL(url);
+      var parts = u.pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '').split('/');
+      if (parts.length >= 2) return parts[parts.length - 1];
+      return u.hostname.replace(/^www\./, '');
+    } catch (e) {
+      return url.replace(/^https?:\/\//i, '').slice(0, 28);
+    }
+  }
+
+  function cadencePillHtml(cadence) {
+    var c = cadence || {};
+    var st = c.cadence_status || 'ready';
+    var r7 = Number(c.releases_7d || 0);
+    var rem = Number(c.cooldown_remaining_days || 0);
+    var cls = 'cad-ready';
+    var ico = '🟢';
+    var txt = isZh() ? ('可发版 · 7日' + r7 + '次') : ('Ready · ' + r7 + '/7d');
+    if (st === 'frozen') {
+      var isParked = c.seo_policy === 'parked';
+      cls = 'cad-frozen';
+      ico = isParked ? '💤' : '🔒';
+      txt = isParked ? (isZh() ? '挂机静默' : 'Parked') : (isZh() ? '沙盒封板' : 'Frozen');
+    } else if (st === 'p0_only') {
+      cls = 'cad-p0';
+      ico = '🛡️';
+      txt = isZh() ? '现金牛仅P0' : 'P0 Only';
+    } else if (st === 'burst_warning') {
+      cls = 'cad-burst';
+      ico = '⚠️';
+      txt = isZh() ? ('7日高频 ' + r7 + '次') : ('Burst ' + r7 + '/7d');
+    } else if (st === 'cooldown') {
+      cls = 'cad-cooldown';
+      ico = '⏳';
+      txt = isZh() ? ('冷却剩' + rem + '天') : ('Cooldown ' + rem + 'd');
+    }
+    return '<span class="rm-cad-pill sm ' + cls + '">' + ico + ' ' + esc(txt) + '</span>';
+  }
+
+  function uvDeltaPillHtml(cadence) {
+    var eff = (cadence && cadence.effect_7d) || {};
+    var uv7 = Number(eff.uv_clean_7d || 0);
+    var delta = eff.uv_delta_pct;
+    if (delta === null || delta === undefined) {
+      return '<span class="rm-delta-pill flat">7d UV ' + fmtNum(uv7) + '</span>';
+    }
+    var sign = delta > 0 ? '+' : '';
+    var cls = delta > 0 ? 'up' : (delta < 0 ? 'down' : 'flat');
+    return '<span class="rm-delta-pill ' + cls + '" title="' + esc('7d UV ' + fmtNum(uv7) + ' vs ' + fmtNum(eff.uv_clean_prev_7d || 0)) + '">UV ' + sign + delta + '%</span>';
   }
 
   function duePillHtml(step) {
@@ -68,6 +140,12 @@
     return '';
   }
 
+  function hasOpenNowStep(item) {
+    return (item.steps || []).some(function (st) {
+      return st.horizon === 'now' && st.status !== 'achieved' && st.status !== 'skipped';
+    });
+  }
+
   function matchesSearch(item) {
     var q = (state.searchQuery || '').trim().toLowerCase();
     if (!q) return true;
@@ -77,6 +155,7 @@
       (item.domains || []).join(' '),
       (item.profile && item.profile.north_star_goal) || '',
       (item.profile && item.profile.owner_agent) || '',
+      (item.profile && item.profile.repo_url) || '',
       (item.current_step && item.current_step.title) || '',
     ].join(' ').toLowerCase();
     return hay.indexOf(q) >= 0;
@@ -84,8 +163,10 @@
 
   function matchesQuickFilter(item) {
     if (state.filter === 'all') return true;
+    if (state.filter === 'now') return hasOpenNowStep(item);
+    if (state.filter === 'guarded') return item.cadence && item.cadence.cadence_status !== 'ready';
     if (state.filter === 'overdue') return (item.stats && item.stats.overdue_steps > 0);
-    if (state.filter === 'in_progress') return (item.stats && item.stats.in_progress_steps > 0);
+    if (state.filter === 'unbound_repo') return !(item.profile && item.profile.repo_url && item.profile.repo_url.trim());
     if (state.filter === 'unplanned') return !item.has_roadmap;
     return true;
   }
@@ -109,7 +190,9 @@
       var inner = st.status === 'achieved'
         ? '✓'
         : (st.status === 'missed' ? '!' : (st.status === 'blocked' ? '⊘' : (st.status === 'skipped' ? '–' : String(st.step_order))));
-      var dotCls = 'rm-mini-node ' + sm.cls + (st.is_overdue ? ' is-overdue' : '');
+      var dotCls = 'rm-mini-node ' + sm.cls
+        + (st.is_overdue ? ' is-overdue' : '')
+        + (st.horizon === 'now' && st.status !== 'achieved' && st.status !== 'skipped' ? ' is-now' : '');
 
       return '<a href="' + href + '" class="' + dotCls + '"'
         + ' data-rm-site="' + esc(item.site_id) + '"'
@@ -128,6 +211,7 @@
     var dom = (item.domains && item.domains[0]) || '';
     var stats = item.stats || {};
     var profile = item.profile || {};
+    var cadence = item.cadence || {};
     var cur = item.current_step || item.next_due_step || null;
     var lc = item.lifecycle_status || 'active';
     var lcTag = lc === 'sandbox'
@@ -142,11 +226,25 @@
         + stats.achieved_steps + '/' + stats.total_steps + ' · ' + stats.completion_pct + '%</span>'
       : '<span class="rm-ov-pct is-empty">' + te('Unplanned') + '</span>';
 
+    // SEO cadence + repo row
+    var repoPill = (profile.repo_url && isSafeHref(profile.repo_url))
+      ? '<a class="rm-ov-repo-pill" href="' + esc(profile.repo_url) + '" target="_blank" rel="noopener noreferrer" title="' + esc(profile.repo_url) + '">📦 ' + esc(shortRepoName(profile.repo_url)) + ' · <code>' + esc(profile.default_branch || 'main') + '</code></a>'
+      : '<span class="rm-ov-repo-pill is-unbind">📦 ' + te('Unbound repo') + '</span>';
+
+    var guardrailStrip = '<div class="rm-ov-guard-row">'
+      + cadencePillHtml(cadence)
+      + uvDeltaPillHtml(cadence)
+      + repoPill
+      + '</div>';
+
     var focusHtml = '';
     if (cur) {
-      var focusLabel = cur.status === 'in_progress'
-        ? te('Current Step')
-        : (cur.status === 'blocked' ? te('Blocked Step') : te('Next Milestone'));
+      var hz = HORIZON_META[cur.horizon || 'next'] || HORIZON_META.next;
+      var focusLabel = cur.horizon === 'now'
+        ? (hz.icon + ' ' + (isZh() ? '立即要做' : 'Do Now'))
+        : (cur.status === 'in_progress'
+          ? te('Current Step')
+          : (cur.status === 'blocked' ? te('Blocked Step') : te('Next Milestone')));
       focusHtml = '<div class="rm-ov-focus">'
         + '  <div class="rm-ov-focus-top">'
         + '    <span class="rm-ov-focus-k">' + focusLabel + '</span>'
@@ -185,6 +283,7 @@
       + '      <span class="rm-ver-pill sm">v' + esc(profile.plan_version || 1) + '</span>'
       + '    </div>'
       + '  </div>'
+      + '  ' + guardrailStrip
       + (profile.north_star_goal
           ? '<div class="rm-ov-goal" title="' + esc(profile.north_star_goal) + '">⭐ ' + esc(profile.north_star_goal) + '</div>'
           : '')
@@ -256,25 +355,37 @@
     var parkedAll = allSites.filter(function (x) { return x.lifecycle_status === 'parked'; });
     var parkedVisible = filtered.filter(function (x) { return x.lifecycle_status === 'parked'; });
 
+    var nowSitesCount = allSites.filter(hasOpenNowStep).length;
+    var guardedCount = allSites.filter(function (x) { return x.cadence && x.cadence.cadence_status !== 'ready'; }).length;
     var overdueCount = allSites.filter(function (x) { return x.stats && x.stats.overdue_steps > 0; }).length;
-    var inProgSites = allSites.filter(function (x) { return x.stats && x.stats.in_progress_steps > 0; }).length;
+    var unboundRepoCount = allSites.filter(function (x) { return !(x.profile && x.profile.repo_url && x.profile.repo_url.trim()); }).length;
     var unplannedSites = allSites.filter(function (x) { return !x.has_roadmap; }).length;
 
-    // 1. Portfolio Summary KPI Strip
-    var kpiHtml = '<div class="cards cards-5 rm-ov-kpis">'
-      + '  <div class="card"><div class="v">' + (s.active_sites || 0) + '</div><div class="k">' + te('Active sites') + '</div><div class="h">' + (s.total_sites || 0) + ' ' + te('total across portfolio') + '</div></div>'
-      + '  <div class="card"><div class="v">' + (s.active_sites_with_roadmap || 0) + '<span class="rm-kpi-den">/' + (s.active_sites || 0) + '</span></div><div class="k">' + te('Sites with Roadmap') + '</div><div class="h">' + (s.active_sites_without_roadmap || 0) + ' ' + te('active awaiting plan') + '</div></div>'
-      + '  <div class="card"><div class="v" style="color:var(--info)">' + (s.in_progress_steps || 0) + '</div><div class="k">' + te('In-Progress Steps') + '</div><div class="h">' + (s.total_steps || 0) + ' ' + te('total planned steps') + '</div></div>'
-      + '  <div class="card"><div class="v" style="color:var(--good-text)">' + (s.achieved_steps || 0) + '</div><div class="k">' + te('Achieved Milestones') + '</div><div class="h">' + te('Verified outcomes') + '</div></div>'
+    var guardHintParts = [];
+    if (s.burst_warning_sites) guardHintParts.push((isZh() ? '高频' : 'Burst ') + s.burst_warning_sites);
+    if (s.cooldown_sites) guardHintParts.push((isZh() ? '冷却' : 'Cool ') + s.cooldown_sites);
+    if (s.p0_only_sites) guardHintParts.push('P0 ' + s.p0_only_sites);
+    if (s.frozen_sites) guardHintParts.push((isZh() ? '封板' : 'Frozen ') + s.frozen_sites);
+    var guardHint = guardHintParts.length ? guardHintParts.join(' · ') : te('All sites clear to release');
+
+    // 1. Portfolio Summary KPI Strip (6-up responsive grid)
+    var kpiHtml = '<div class="cards rm-ov-kpis">'
+      + '  <div class="card"><div class="v">' + (s.active_sites_with_roadmap || 0) + '<span class="rm-kpi-den">/' + (s.active_sites || 0) + '</span></div><div class="k">' + te('Sites with Roadmap') + '</div><div class="h">' + (s.total_sites || 0) + ' ' + te('total across portfolio') + '</div></div>'
+      + '  <div class="card"><div class="v" style="color:var(--warn-text)">' + (s.now_steps || 0) + '</div><div class="k">🔥 ' + te('Do Now Steps') + '</div><div class="h">' + (s.in_progress_steps || 0) + ' ' + te('currently in progress') + '</div></div>'
+      + '  <div class="card' + ((s.burst_warning_sites || 0) > 0 ? ' card-warn' : '') + '"><div class="v">' + (s.guarded_sites || 0) + '</div><div class="k">🛡️ ' + te('Cadence Guarded') + '</div><div class="h">' + esc(guardHint) + '</div></div>'
+      + '  <div class="card"><div class="v">' + (s.repo_bound_sites || 0) + '<span class="rm-kpi-den">/' + (s.total_sites || 0) + '</span></div><div class="k">📦 ' + te('Repo Bound Sites') + '</div><div class="h">' + unboundRepoCount + ' ' + te('awaiting repo binding') + '</div></div>'
+      + '  <div class="card"><div class="v" style="color:var(--good-text)">' + (s.achieved_steps || 0) + '<span class="rm-kpi-den">/' + (s.total_steps || 0) + '</span></div><div class="k">' + te('Achieved Milestones') + '</div><div class="h">' + te('Verified outcomes') + '</div></div>'
       + '  <div class="card' + ((s.overdue_steps || 0) > 0 ? ' rm-kpi-alert' : '') + '"><div class="v">' + (s.overdue_steps || 0) + '</div><div class="k">' + te('Overdue Alerts') + '</div><div class="h">' + ((s.overdue_sites || 0) > 0 ? (s.overdue_sites + ' ' + te('sites need review')) : te('All schedules on track')) + '</div></div>'
       + '</div>';
 
     // 2. Quick Filter Toolbar
     var filterItems = [
-      { id: 'all',         label: te('All'),          cnt: allSites.length },
-      { id: 'overdue',     label: '⚠ ' + te('Has Overdue'), cnt: overdueCount, warn: overdueCount > 0 },
-      { id: 'in_progress', label: '◉ ' + te('In Progress'), cnt: inProgSites },
-      { id: 'unplanned',   label: '📝 ' + te('Needs Plan'),  cnt: unplannedSites },
+      { id: 'all',          label: te('All'),                 cnt: allSites.length },
+      { id: 'now',          label: '🔥 ' + te('Do Now'),      cnt: nowSitesCount },
+      { id: 'guarded',      label: '🛡️ ' + te('Guarded'),     cnt: guardedCount, warn: (s.burst_warning_sites || 0) > 0 },
+      { id: 'overdue',      label: '⚠ ' + te('Has Overdue'),  cnt: overdueCount, warn: overdueCount > 0 },
+      { id: 'unbound_repo', label: '📦 ' + te('Unbound Repo'), cnt: unboundRepoCount },
+      { id: 'unplanned',    label: '📝 ' + te('Needs Plan'),  cnt: unplannedSites },
     ];
     var toolbarHtml = '<div class="rm-ov-toolbar">'
       + '  <div class="memo-seg rm-filter-seg" role="tablist">'
@@ -363,7 +474,7 @@
       });
     });
 
-    // Smart viewport-clamped tooltip for horizontal pipeline nodes
+    // Smart viewport-clamped tooltip for horizontal pipeline nodes (with Horizon + SEO rating)
     var tip = root.querySelector('#rmOverviewTip');
     var siteMap = new Map();
     ((state.data && state.data.sites) || []).forEach(function (it) { siteMap.set(it.site_id, it); });
@@ -375,8 +486,12 @@
       if (!item || !item.steps || !item.steps[idx]) return;
       var st = item.steps[idx];
       var sm = STATUS_META[st.status] || STATUS_META.planned;
+      var hm = HORIZON_META[st.horizon || 'next'] || HORIZON_META.next;
+      var sim = SEO_IMPACT_META[st.seo_impact || 'positive'] || SEO_IMPACT_META.positive;
       tip.innerHTML = '<div class="rm-tip-head">'
         + '<span class="rm-step-num">STEP ' + String(st.step_order).padStart(2, '0') + '</span>'
+        + '<span class="rm-hz-pill ' + hm.cls + '">' + hm.icon + ' ' + esc(isZh() ? hm.zh : hm.en) + '</span>'
+        + '<span class="rm-seo-pill ' + sim.cls + '">' + sim.icon + ' ' + esc(isZh() ? sim.zh : sim.en) + '</span>'
         + '<span class="rm-status-badge ' + sm.cls + '">' + sm.icon + ' ' + esc(statusLabel(st.status)) + '</span>'
         + '</div>'
         + '<div class="rm-tip-title">' + esc(st.title) + '</div>'
@@ -387,8 +502,8 @@
       tip.hidden = false;
       var wrapRect = root.querySelector('.rm-ov-wrap').getBoundingClientRect();
       var nodeRect = nodeEl.getBoundingClientRect();
-      var tipW = tip.offsetWidth || 260;
-      var tipH = tip.offsetHeight || 86;
+      var tipW = tip.offsetWidth || 280;
+      var tipH = tip.offsetHeight || 96;
 
       var left = (nodeRect.left - wrapRect.left) + (nodeRect.width / 2) - (tipW / 2);
       var maxLeft = Math.max(8, wrapRect.width - tipW - 8);

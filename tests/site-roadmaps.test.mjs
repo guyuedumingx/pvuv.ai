@@ -644,7 +644,376 @@ test('4. Console frontend syntax, roadmap tab & overview wiring, XSS hygiene & c
     'Owner Agent', 'Add Plan Step', 'Edit Strategy', 'Revisions', 'Check-in',
     'Copy Agent Prompt', 'Target Metric', 'Target Date', 'Actual Verification',
     'Plan Revisions', 'Sites with Roadmap', 'Overdue Alerts', 'View Full Roadmap',
+    'Expand Roadmap Sidebar', 'SEO Release Guardrail', 'Release Frequency',
+    '7d Effect vs Prev 7d', 'Independent Repo & Single Deploy',
+    'Why (Rationale & Evidence)', 'Verification Plan', 'Success Signal',
+    'Fallback Follow-up', 'Baseline & Post-Release Effect',
+    'Do Now Steps', 'Cadence Guarded', 'Repo Bound Sites',
   ]) {
     assert.notEqual(ctx.window.PVI18N.t(key), key, `missing zh translation for "${key}"`);
   }
+
+  // v2 Desktop sticky right rail, mobile capsule bar & scientific loop CSS/HTML wiring
+  assert.match(siteHtml, /id="siteShell"/);
+  assert.match(siteHtml, /id="roadmapRail"/);
+  assert.match(siteHtml, /id="roadmapRailInner"/);
+  assert.match(siteHtml, /id="roadmapRailReopen"/);
+  assert.match(siteHtml, /id="rmMobileBar"/);
+  assert.match(siteHtml, /onSectionChange/);
+
+  for (const selector of [
+    /\.site-shell\b/,
+    /\.rm-side-rail\b/,
+    /\.rm-rail-reopen\b/,
+    /\.rm-mobile-bar\b/,
+    /\.rm-guardrail-card\b/,
+    /\.rm-loop-drawer\b/,
+    /\.rm-cad-pill\b/,
+    /\.rm-hz-pill\b/,
+    /\.rm-seo-pill\b/,
+  ]) {
+    assert.match(css, selector, `missing CSS rule ${selector}`);
+  }
+});
+
+test('5. Migration 0031_site_roadmap_v2.sql is strictly ALTER TABLE ADD COLUMN and 100% preserves existing rows', () => {
+  const sql0030 = fs.readFileSync(path.resolve('migrations/0030_site_roadmaps.sql'), 'utf8');
+  const sql0031 = fs.readFileSync(path.resolve('migrations/0031_site_roadmap_v2.sql'), 'utf8');
+  const noComments = sql0031.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').trim();
+
+  assert.doesNotMatch(noComments, /\bDROP\s+TABLE\b/i);
+  assert.doesNotMatch(noComments, /\bDROP\s+COLUMN\b/i);
+  assert.doesNotMatch(noComments, /\bDELETE\s+FROM\b/i);
+  assert.doesNotMatch(noComments, /\bTRUNCATE\b/i);
+
+  const stmts = noComments.split(';').map((s) => s.trim()).filter(Boolean);
+  assert.equal(stmts.length, 15, 'expected 7 profile + 8 step ALTER TABLE statements');
+  for (const st of stmts) {
+    assert.match(st, /^ALTER\s+TABLE\s+site_roadmap_(profiles|steps)\s+ADD\s+COLUMN\s+/i);
+  }
+
+  // Apply 0030, seed existing v1 data, then apply 0031 and confirm 100% data retention + defaults
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(sql0030);
+  sqlite.prepare(
+    `INSERT INTO site_roadmap_profiles (site_id, north_star_goal, core_positioning, owner_agent, plan_version, created_at, updated_at)
+     VALUES ('KRZJbS5V', 'Goal v1', 'Position v1', '云端管家', 7, 1000, 2000)`,
+  ).run();
+  sqlite.prepare(
+    `INSERT INTO site_roadmap_steps (id, site_id, step_order, phase, category, title, description, target_metric, target_date, status, actual_result, source, assigned_agent, created_by_type, created_by_name, created_at, updated_at)
+     VALUES ('rm_keep1', 'KRZJbS5V', 1, '冷启动', 'product', 'Existing Step 1', 'Keep me', 'Metric 1', '2026-12-20', 'in_progress', '', '既定主线', 'Codex', 'ai', '云端管家', 1000, 2000)`,
+  ).run();
+
+  sqlite.exec(sql0031);
+
+  const prof = sqlite.prepare("SELECT * FROM site_roadmap_profiles WHERE site_id = 'KRZJbS5V'").get();
+  assert.equal(prof.north_star_goal, 'Goal v1');
+  assert.equal(prof.plan_version, 7);
+  assert.equal(prof.repo_url, '');
+  assert.equal(prof.default_branch, 'main');
+  assert.equal(prof.deploy_pipeline, '');
+  assert.equal(prof.deploy_verify_cmd, '');
+  assert.equal(prof.seo_policy, 'growth');
+  assert.equal(prof.min_release_interval_days, 7);
+  assert.equal(prof.release_policy_note, '');
+
+  const step = sqlite.prepare("SELECT * FROM site_roadmap_steps WHERE id = 'rm_keep1'").get();
+  assert.equal(step.title, 'Existing Step 1');
+  assert.equal(step.description, 'Keep me');
+  assert.equal(step.horizon, 'next');
+  assert.equal(step.seo_impact, 'positive');
+  assert.equal(step.rationale, '');
+  assert.equal(step.evidence_refs, '[]');
+  assert.equal(step.verification_plan, '');
+  assert.equal(step.fallback_plan, '');
+  assert.equal(step.baseline_snapshot, '');
+  assert.equal(step.effect_summary, '');
+});
+
+test('6. Roadmap v2: full-field CRUD, evidence_refs parsing, cadence 5 states, effect_7d aggregation & MCP v2 roundtrip', async () => {
+  const db = createD1();
+  const HMAC_KEY = 'test-hmac-secret';
+  const auth = await seedSitesAndAuth(db, HMAC_KEY);
+  const now = auth.now; // 2026-12-07T04:00:00Z
+
+  // Add 2 more sites so we can test all 5 cadence states in ONE batched overview call!
+  db.sqlite.prepare(
+    `INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, created_at, lifecycle_status, parked)
+     VALUES (?, 'admin', ?, ?, 'UTC', ?, 'active', 0)`,
+  ).run('siteD001', 'Delta Cashcow', '["delta.example.com"]', now - 4000);
+  db.sqlite.prepare(
+    `INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, created_at, lifecycle_status, parked)
+     VALUES (?, 'admin', ?, ?, 'UTC', ?, 'active', 0)`,
+  ).run('siteE002', 'Echo Burst', '["echo.example.com"]', now - 5000);
+
+  // Create events_202612 and events_202611 partitions for JS error 7d vs prev-7d testing
+  db.sqlite.exec('CREATE TABLE events_202612 AS SELECT * FROM events_202607 WHERE 0');
+  db.sqlite.exec('CREATE TABLE events_202611 AS SELECT * FROM events_202607 WHERE 0');
+
+  const env = { DB: db, HMAC_KEY, API_TOKEN: 'master-token' };
+  const mcpCall = async (token, method, params = {}) => {
+    const resp = await mod.handleMcpHttp(
+      new Request('https://analytics.yohoyes.site/mcp', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+      }),
+      env,
+      now,
+    );
+    return resp.json();
+  };
+
+  // 1. Configure 5 distinct SEO policies & repo bindings across sites
+  // siteA123: growth + 7d interval + 1 release 2d ago -> cooldown (5d left)
+  const profA = JSON.parse((await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'upsert_site_roadmap_profile',
+    arguments: {
+      site_id: 'siteA123',
+      north_star_goal: 'Reach 300 daily organic UV',
+      core_positioning: 'Privacy-first browser converter',
+      repo_url: 'https://github.com/guyuedumingx/alpha-tool',
+      default_branch: 'main',
+      deploy_pipeline: 'wrangler_from_main',
+      deploy_verify_cmd: 'npm run typecheck && npm test',
+      seo_policy: 'growth',
+      min_release_interval_days: 7,
+      release_policy_note: 'Max 1 template change per week',
+      reason: 'Bind repo & SEO guardrail',
+    },
+  })).result.content[0].text);
+  assert.equal(profA.profile.repo_url, 'https://github.com/guyuedumingx/alpha-tool');
+  assert.equal(profA.profile.default_branch, 'main');
+  assert.equal(profA.profile.deploy_pipeline, 'wrangler_from_main');
+  assert.equal(profA.profile.seo_policy, 'growth');
+  assert.equal(profA.profile.min_release_interval_days, 7);
+
+  // Validation guards: unsafe repo_url, bad pipeline, bad policy, bad interval
+  const badRepo = await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'upsert_site_roadmap_profile',
+    arguments: { site_id: 'siteA123', repo_url: 'javascript:alert(1)' },
+  });
+  assert.equal(badRepo.result.isError, true);
+
+  // siteB456: sandbox_freeze -> frozen
+  await mod.upsertSiteRoadmapProfile(db, 'siteB456', {
+    seo_policy: 'sandbox_freeze',
+    reason: 'Hold during Google sandbox',
+  }, { actor_type: 'ai', actor_name: 'Cloud Butler' }, now);
+
+  // siteC789: parked -> frozen
+  await mod.upsertSiteRoadmapProfile(db, 'siteC789', {
+    seo_policy: 'parked',
+    reason: 'Parked site',
+  }, { actor_type: 'ai', actor_name: 'Cloud Butler' }, now);
+
+  // siteD001: cashcow_p0_only -> p0_only
+  await mod.upsertSiteRoadmapProfile(db, 'siteD001', {
+    seo_policy: 'cashcow_p0_only',
+    repo_url: 'https://github.com/guyuedumingx/delta-cashcow',
+    deploy_pipeline: 'github_main_ci',
+  }, { actor_type: 'ai', actor_name: 'Cloud Butler' }, now);
+
+  // siteE002: growth + 3 releases in 7d -> burst_warning
+  await mod.upsertSiteRoadmapProfile(db, 'siteE002', {
+    seo_policy: 'growth',
+    min_release_interval_days: 5,
+  }, { actor_type: 'ai', actor_name: 'Cloud Butler' }, now);
+
+  // 2. Seed site_memos to test release counting (only log + release/content/seo)
+  // siteA123: 1 release 2 days ago (2026-12-05), plus 1 old release 15d ago, plus 1 knowledge & 1 note (must NOT count!)
+  await mod.createSiteMemo(db, 'siteA123', {
+    title: 'Shipped v2.1 SEO pages',
+    category: 'release',
+    entry_type: 'log',
+    version: 'v2.1',
+    occurred_at: '2026-12-05T04:00:00.000Z',
+  }, { also_annotate: false }, now);
+  await mod.createSiteMemo(db, 'siteA123', {
+    title: 'Older content batch',
+    category: 'content',
+    entry_type: 'log',
+    version: 'v2.0',
+    occurred_at: '2026-11-22T04:00:00.000Z',
+  }, { also_annotate: false }, now);
+  await mod.createSiteMemo(db, 'siteA123', {
+    title: 'Competitor teardown (knowledge - must not count)',
+    category: 'competitor',
+    entry_type: 'knowledge',
+    occurred_at: '2026-12-06T04:00:00.000Z',
+  }, { also_annotate: false }, now);
+  await mod.createSiteMemo(db, 'siteA123', {
+    title: 'Manual owner note (note - must not count)',
+    category: 'note',
+    entry_type: 'log',
+    occurred_at: '2026-12-06T05:00:00.000Z',
+  }, { also_annotate: false }, now);
+
+  // siteE002: 3 qualifying releases in last 7 days -> burst_warning
+  for (const [idx, cat] of [['1', 'release'], ['2', 'seo'], ['3', 'content']]) {
+    await mod.createSiteMemo(db, 'siteE002', {
+      title: `Burst release ${idx}`,
+      category: cat,
+      entry_type: 'log',
+      occurred_at: new Date(now - Number(idx) * 86400e3).toISOString(),
+    }, { also_annotate: false }, now);
+  }
+
+  // 3. Seed rollup_site_daily & JS errors for siteA123 (7d vs prev-7d)
+  // siteA123 is Asia/Shanghai; at 2026-12-07T04:00:00Z local today = 2026-12-07
+  // Current 7d: 2026-12-01..2026-12-07 -> clean_uv = 100 (pv 200, uv 125, clean 160, bot 40 -> 125 * 160/200 = 100)
+  // Prev 7d:    2026-11-24..2026-11-30 -> clean_uv = 80  (pv 100, uv 80, clean 100, bot 0 -> 80)
+  db.sqlite.prepare(
+    `INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions, clean_count, suspect_count, bot_count, crawler_count)
+     VALUES ('siteA123', '2026-12-05', 200, 125, 130, 160, 0, 40, 0)`,
+  ).run();
+  db.sqlite.prepare(
+    `INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions, clean_count, suspect_count, bot_count, crawler_count)
+     VALUES ('siteA123', '2026-11-27', 100, 80, 85, 100, 0, 0, 0)`,
+  ).run();
+
+  // Seed clean JS errors (2 in cur 7d, 5 in prev 7d) + bot errors (must be ignored!)
+  const insEv12 = db.sqlite.prepare(
+    `INSERT INTO events_202612 (site_id, event, visitor_id, session_id, url, hostname, path, verdict, err_count, ts, created_at)
+     VALUES (?, 'page_leave', 'v1', 's1', 'https://alpha.example.com/', 'alpha.example.com', '/', ?, ?, ?, ?)`,
+  );
+  insEv12.run('siteA123', 'clean', 2, now - 2 * 86400e3, now);
+  insEv12.run('siteA123', 'bot', 99, now - 1 * 86400e3, now);
+  const insEv11 = db.sqlite.prepare(
+    `INSERT INTO events_202611 (site_id, event, visitor_id, session_id, url, hostname, path, verdict, err_count, ts, created_at)
+     VALUES (?, 'page_leave', 'v2', 's2', 'https://alpha.example.com/', 'alpha.example.com', '/', 'clean', 5, ?, ?)`,
+  );
+  insEv11.run('siteA123', now - 10 * 86400e3, now);
+
+  // 4. Create v2 steps across all 4 horizons via MCP with evidence_refs & scientific loop
+  const stepNowRes = JSON.parse((await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'create_roadmap_step',
+    arguments: {
+      site_id: 'siteA123',
+      title: 'Add 6 strike-distance long-tail pages',
+      horizon: 'now',
+      seo_impact: 'positive',
+      category: 'seo',
+      status: 'in_progress',
+      target_metric: 'GSC clicks >= 60/day with 0 JS errors',
+      target_date: '2026-12-20',
+      rationale: 'Semrush gap analysis shows 6 low-KD queries where top 3 competitors lack browser-local WASM.',
+      evidence_refs: [
+        { type: 'semrush', label: 'KD<=20 gap sheet', url: 'https://example.com/semrush-gap', detail: '6 terms, 4.2k vol' },
+        { type: 'pvuv', label: 'Current baseline', detail: '7d clean UV 100' },
+      ],
+      verification_plan: 'Pre-deploy: Playwright desktop+mobile 0 errors. Post-deploy: check GSC indexing & PVUV 7d UV after 14d.',
+      fallback_plan: 'If indexing < 50% after 14d, consolidate thin variants and strengthen hub internal links.',
+      baseline_snapshot: '7d clean UV 100, JS errors 2',
+      reason: 'Execute P1 SEO cluster',
+    },
+  })).result.content[0].text);
+  assert.equal(stepNowRes.step.horizon, 'now');
+  assert.equal(stepNowRes.step.seo_impact, 'positive');
+  assert.equal(stepNowRes.step.evidence_refs.length, 2);
+  assert.equal(stepNowRes.step.evidence_refs[0].type, 'semrush');
+  assert.equal(stepNowRes.step.verification_plan.includes('Playwright'), true);
+  assert.equal(stepNowRes.step.fallback_plan.includes('consolidate'), true);
+
+  // Unsafe evidence_refs URL must be rejected
+  const badEv = await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'create_roadmap_step',
+    arguments: {
+      site_id: 'siteA123',
+      title: 'Bad ref test',
+      evidence_refs: [{ type: 'url', label: 'XSS', url: 'javascript:alert(1)' }],
+    },
+  });
+  assert.equal(badEv.result.isError, true);
+
+  // Add next, later, hold steps so horizon_counts are non-zero across all 4 buckets
+  await mod.createRoadmapStep(db, 'siteA123', { title: 'Next step', horizon: 'next', seo_impact: 'neutral' }, {}, now);
+  await mod.createRoadmapStep(db, 'siteA123', { title: 'Later step', horizon: 'later', seo_impact: 'caution' }, {}, now);
+  await mod.createRoadmapStep(db, 'siteA123', { title: 'Hold gate', horizon: 'hold', seo_impact: 'guardrail' }, {}, now);
+
+  // Update stepNow with effect_summary via MCP
+  const updNow = JSON.parse((await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'update_roadmap_step',
+    arguments: {
+      site_id: 'siteA123',
+      step_id: stepNowRes.step.id,
+      effect_summary: '7d clean UV +25% (80 -> 100), errors down 5 -> 2',
+      reason: 'Record mid-window telemetry',
+    },
+  })).result.content[0].text);
+  assert.equal(updNow.step.effect_summary, '7d clean UV +25% (80 -> 100), errors down 5 -> 2');
+
+  // 5. Verify get_site_roadmap returns exact cadence + effect_7d + horizon_counts + evidence_refs
+  const roadA = JSON.parse((await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'get_site_roadmap',
+    arguments: { site_id: 'siteA123' },
+  })).result.content[0].text);
+  assert.deepEqual(roadA.horizon_counts, { now: 1, next: 1, later: 1, hold: 1 });
+  assert.equal(roadA.cadence.releases_7d, 1);
+  assert.equal(roadA.cadence.releases_30d, 2);
+  assert.equal(roadA.cadence.last_release_version, 'v2.1');
+  assert.equal(roadA.cadence.days_since_last_release, 2);
+  assert.equal(roadA.cadence.cadence_status, 'cooldown');
+  assert.equal(roadA.cadence.cooldown_remaining_days, 5);
+  assert.equal(roadA.cadence.next_safe_release_date, '2026-12-12');
+  assert.equal(roadA.cadence.effect_7d.uv_clean_7d, 100);
+  assert.equal(roadA.cadence.effect_7d.uv_clean_prev_7d, 80);
+  assert.equal(roadA.cadence.effect_7d.uv_delta_pct, 25);
+  assert.equal(roadA.cadence.effect_7d.pv_7d, 200);
+  assert.equal(roadA.cadence.effect_7d.pv_prev_7d, 100);
+  assert.equal(roadA.cadence.effect_7d.errors_7d, 2);
+  assert.equal(roadA.cadence.effect_7d.errors_prev_7d, 5);
+
+  // Also test ready state on a site with min_release_interval_days=7 and NO recent releases
+  // First add a fresh siteF003 with 1 old release 12d ago -> ready
+  db.sqlite.prepare(
+    `INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, created_at, lifecycle_status, parked)
+     VALUES ('siteF003', 'admin', 'Foxtrot Ready', '["foxtrot.example.com"]', 'UTC', ?, 'active', 0)`,
+  ).run(now - 6000);
+  await mod.createSiteMemo(db, 'siteF003', {
+    title: 'Old release 12d ago',
+    category: 'release',
+    entry_type: 'log',
+    occurred_at: new Date(now - 12 * 86400e3).toISOString(),
+  }, { also_annotate: false }, now);
+
+  // 6. Verify get_roadmap_overview computes all 5 cadence states & summary counters cleanly in batch
+  const ov = JSON.parse((await mcpCall(auth.opsToken, 'tools/call', {
+    name: 'get_roadmap_overview',
+    arguments: {},
+  })).result.content[0].text);
+  const byId = new Map(ov.sites.map((x) => [x.site_id, x]));
+  assert.equal(byId.get('siteA123').cadence.cadence_status, 'cooldown');
+  assert.equal(byId.get('siteB456').cadence.cadence_status, 'frozen');
+  assert.equal(byId.get('siteB456').cadence.next_safe_release_date, null);
+  assert.equal(byId.get('siteC789').cadence.cadence_status, 'frozen');
+  assert.equal(byId.get('siteD001').cadence.cadence_status, 'p0_only');
+  assert.equal(byId.get('siteE002').cadence.cadence_status, 'burst_warning');
+  assert.equal(byId.get('siteE002').cadence.releases_7d, 3);
+  assert.equal(byId.get('siteF003').cadence.cadence_status, 'ready');
+  assert.equal(byId.get('siteF003').cadence.days_since_last_release, 12);
+  assert.equal(byId.get('siteF003').cadence.cooldown_remaining_days, 0);
+
+  assert.equal(ov.summary.now_steps, 1);
+  assert.equal(ov.summary.repo_bound_sites, 2);
+  assert.equal(ov.summary.cooldown_sites, 1);
+  assert.equal(ov.summary.burst_warning_sites, 1);
+  assert.equal(ov.summary.p0_only_sites, 1);
+  assert.equal(ov.summary.frozen_sites, 2);
+  assert.equal(ov.summary.ready_sites, 1);
+  assert.equal(ov.summary.guarded_sites, 5);
+  assert.equal(byId.get('siteA123').cadence.effect_7d.uv_clean_7d, 100);
+  assert.equal(byId.get('siteA123').cadence.effect_7d.errors_7d, 2);
+
+  // 7. SQL sandbox can query new v2 columns with site isolation
+  const sqlRes = await mod.executeReadonlySql(
+    db,
+    'siteA123',
+    'SELECT horizon, seo_impact, rationale, verification_plan, fallback_plan FROM site_roadmap_steps ORDER BY step_order',
+  );
+  assert.equal(sqlRes.row_count, 4);
+  assert.equal(sqlRes.rows[0].horizon, 'now');
 });

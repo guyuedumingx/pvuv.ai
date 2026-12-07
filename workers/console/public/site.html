@@ -504,8 +504,10 @@
   </div>
 </header>
 
-<main>
+<div class="site-shell" id="siteShell">
+<main class="site-main">
   <nav class="secnav" aria-label="Sections"><ul id="secnav"></ul></nav>
+  <div class="rm-mobile-bar" id="rmMobileBar" hidden></div>
 
   <!-- first-run onboarding -->
   <section class="onboard panel" id="onboard" hidden>
@@ -863,6 +865,14 @@
     <div id="memosRoot"><div class="panel"><p class="loading" data-i18n="loading…">loading…</p></div></div>
   </section>
 </main>
+<aside class="rm-side-rail" id="roadmapRail" aria-label="Site Roadmap">
+  <div class="rm-rail-inner" id="roadmapRailInner"></div>
+</aside>
+</div>
+<button type="button" class="rm-rail-reopen" id="roadmapRailReopen" hidden title="Expand Roadmap Sidebar" data-i18n-title="Expand Roadmap Sidebar">
+  <span class="rm-reopen-ico" aria-hidden="true">‹</span>
+  <span class="rm-reopen-lbl" data-i18n="Roadmap">Roadmap</span>
+</button>
 
 <div class="modal" id="modal" hidden>
   <div class="modal-box">
@@ -2427,6 +2437,9 @@ async function showSection(sec, { push = true } = {}) {
   activeSec = sec;
   document.body.classList.toggle('viewing-memos', sec === 'memos');
   document.body.classList.toggle('viewing-roadmap', sec === 'roadmap');
+  if (window.PVRoadmap && typeof window.PVRoadmap.onSectionChange === 'function') {
+    window.PVRoadmap.onSectionChange(sec);
+  }
   document.querySelectorAll('section.sec').forEach((el) => { el.hidden = el.dataset.sec !== sec; });
   document.querySelectorAll('#secnav a').forEach((a) => a.classList.toggle('active', a.dataset.target === sec));
   const rBtn = document.getElementById('roadmapNavBtn');

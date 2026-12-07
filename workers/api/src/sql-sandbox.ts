@@ -647,14 +647,26 @@ export async function getSchemaCatalog(db: D1Database, siteId: string) {
       {
         name: 'site_roadmap_profiles',
         kind: 'table',
-        description: 'Per-site roadmap North Star goal, core positioning guardrail, owner agent, and plan version.',
-        columns: ['site_id', 'north_star_goal', 'core_positioning', 'owner_agent', 'plan_version', 'created_at', 'updated_at'],
+        description: 'Per-site roadmap North Star goal, core positioning guardrail, repo/deploy pipeline binding, SEO release policy, owner agent, and plan version.',
+        columns: [
+          'site_id', 'north_star_goal', 'core_positioning', 'owner_agent', 'plan_version',
+          'repo_url', 'default_branch', 'deploy_pipeline', 'deploy_verify_cmd',
+          'seo_policy', 'min_release_interval_days', 'release_policy_note',
+          'created_at', 'updated_at',
+        ],
       },
       {
         name: 'site_roadmap_steps',
         kind: 'table',
-        description: 'Ordered per-site iteration milestones with target metric, target date, status, actual result, and linked memo.',
-        columns: ['id', 'site_id', 'step_order', 'phase', 'category', 'title', 'description', 'target_metric', 'target_date', 'status', 'actual_result', 'achieved_at', 'linked_memo_id', 'source', 'assigned_agent', 'created_by_type', 'created_by_name', 'created_at', 'updated_at'],
+        description: 'Ordered per-site iteration milestones with horizon, SEO impact, rationale, evidence_refs JSON, verification & fallback plans, baseline/effect snapshots, target metric/date, status, actual result, and linked memo.',
+        columns: [
+          'id', 'site_id', 'step_order', 'phase', 'category', 'horizon', 'seo_impact',
+          'title', 'description', 'rationale', 'evidence_refs', 'verification_plan',
+          'fallback_plan', 'baseline_snapshot', 'effect_summary',
+          'target_metric', 'target_date', 'status', 'actual_result', 'achieved_at',
+          'linked_memo_id', 'source', 'assigned_agent', 'created_by_type', 'created_by_name',
+          'created_at', 'updated_at',
+        ],
       },
       {
         name: 'site_roadmap_revisions',
