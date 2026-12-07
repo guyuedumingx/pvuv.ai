@@ -110,16 +110,105 @@
     loadedOnce: false,
     error: '',
     data: null,
-    filter: 'all',        // all | now | next | later | hold | achieved | attention
-    railFilter: 'all',    // all | now | active | achieved
+    filter: 'all',            // used only when engineering details are shown
+    railFilter: 'all',
+    showEngineering: false,   // ALWAYS OFF by default in human mode
+    engineeringDrawerOpen: false, // bottom Agent/engineering drawer — collapsed by default
+    stepAgentDetailsOpen: {}, // per-step collapsed Agent execution details
     revisionsOpen: false,
-    expandedCardIds: {},  // full-screen card accordion state (default collapsed!)
-    expandedRailIds: {},  // desktop right-rail step accordion state (default collapsed!)
-    railCollapsed: false,
+    expandedCardIds: {},      // step accordion state (default collapsed!)
+    expandedRailIds: {},
+    railCollapsed: true,      // heavy right rail hidden by default in human mode
     activeSection: 'overview',
     dragStepId: null,
     reordering: false,
   };
+
+  function isOpenStep(st) {
+    return Boolean(st) && st.status !== 'achieved' && st.status !== 'skipped';
+  }
+  function isBackgroundAutoStep(st) {
+    if (!isOpenStep(st)) return false;
+    var ag = String(st.assigned_agent || '').trim();
+    return /linkfield/i.test(ag)
+      && !st.is_overdue
+      && !st.is_due_today
+      && st.status !== 'blocked'
+      && st.status !== 'missed';
+  }
+  function isActionRequiredStep(st) {
+    if (!isOpenStep(st)) return false;
+    if (st.status === 'blocked' || st.status === 'missed') return true;
+    return st.horizon === 'now' && !isBackgroundAutoStep(st);
+  }
+  var CHEV_SVG = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true"><path d="M4.2 6.2L8 10l3.8-3.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  var CHECK_SVG = '<svg viewBox="0 0 16 16" width="11" height="11" fill="none" aria-hidden="true"><path d="M3.5 8.3l3 3 6-6.2" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+  function stepDotInner(kind) {
+    if (kind === 'done') return CHECK_SVG;
+    if (kind === 'alert') return '!';
+    if (kind === 'warn') return '◐';
+    if (kind === 'muted') return '–';
+    return '';
+  }
+
+  function humanStepMeta(st) {
+    if (st.status === 'achieved') {
+      return { kind: 'done', label: isZh() ? '已完成' : 'Completed' };
+    }
+    if (st.status === 'skipped') {
+      return { kind: 'muted', label: isZh() ? '已跳过' : 'Skipped' };
+    }
+    if (st.status === 'blocked') {
+      return { kind: 'alert', label: isZh() ? '已受阻' : 'Blocked' };
+    }
+    if (st.status === 'missed') {
+      return { kind: 'alert', label: isZh() ? '未达成' : 'Missed' };
+    }
+    if (st.is_overdue) {
+      return {
+        kind: 'alert',
+        label: isZh() ? ('已到期 ' + st.overdue_days + ' 天') : ('Overdue ' + st.overdue_days + 'd'),
+      };
+    }
+    if (st.is_due_today) {
+      return { kind: 'warn', label: isZh() ? '今日到期' : 'Due Today' };
+    }
+    if (isBackgroundAutoStep(st)) {
+      return { kind: 'auto', label: isZh() ? '后台自动跑' : 'Running in Background' };
+    }
+    if (st.horizon === 'now') {
+      return { kind: 'focus', label: isZh() ? '当前重点' : 'Current Focus' };
+    }
+    if (st.status === 'partial') {
+      return { kind: 'warn', label: isZh() ? '部分完成' : 'Partially Done' };
+    }
+    if (st.horizon === 'hold') {
+      return { kind: 'wait', label: isZh() ? '等待复盘' : 'Waiting Review' };
+    }
+    if (st.status === 'in_progress') {
+      return { kind: 'active', label: isZh() ? '进行中' : 'In Progress' };
+    }
+    return { kind: 'next', label: isZh() ? '下一步' : 'Next Up' };
+  }
+  function defaultProgressCopy(st) {
+    if (st.status === 'achieved') return isZh() ? '已完成验收。' : 'Completed and verified.';
+    if (st.status === 'skipped') return isZh() ? '已跳过此步骤。' : 'Skipped.';
+    if (st.status === 'blocked') return isZh() ? '当前受阻，需要处理。' : 'Blocked — needs attention.';
+    if (st.status === 'missed') return isZh() ? '未达到预期目标，待复盘调整。' : 'Target missed — review needed.';
+    if (isBackgroundAutoStep(st)) {
+      return isZh()
+        ? 'Linkfield 后台自动执行中，到期自动提醒。'
+        : 'Running automatically via Linkfield — will alert when due.';
+    }
+    if (st.horizon === 'hold') {
+      return isZh() ? '等待观察期满后复盘。' : 'Waiting for observation window to finish.';
+    }
+    if (st.status === 'in_progress') {
+      return isZh() ? '正在推进中。' : 'In progress.';
+    }
+    return isZh() ? '按计划排期中。' : 'Scheduled on plan.';
+  }
 
   function isZh() {
     return (window.PVI18N && window.PVI18N.lang === 'zh')
@@ -202,9 +291,10 @@
 
   function loadRailCollapsedPref() {
     try {
-      return localStorage.getItem(RAIL_COLLAPSED_KEY) === '1';
+      // Heavy sticky right rail stays collapsed by default in human mode unless explicitly opened.
+      return localStorage.getItem(RAIL_COLLAPSED_KEY) !== '0';
     } catch (e) {
-      return false;
+      return true;
     }
   }
   function saveRailCollapsedPref(val) {
@@ -232,7 +322,7 @@
 
   function fmtShortMd(ymd) {
     if (!ymd || typeof ymd !== 'string') return '';
-    return ymd.length >= 10 ? ymd.slice(5, 10) : ymd;
+    return ymd.length >= 10 ? ymd.slice(5, 10).replace('-', '/') : ymd;
   }
 
   function fmtDateTime(ms) {
@@ -770,19 +860,19 @@
     renderFullView();
   }
 
-  // ── Surface 1: Desktop Sticky Borderless Right Rail ─────────────────────
+  // ── Surface 1: Optional Calm Desktop Right Rail (collapsed by default) ──
   function renderDesktopRail() {
     var inner = document.getElementById('roadmapRailInner');
     if (!inner) return;
 
     if (state.loading && !state.loadedOnce) {
-      inner.innerHTML = '<div class="rm-rail-head"><span class="rm-rail-title">🗺️ ' + te('Roadmap') + '</span></div>'
+      inner.innerHTML = '<div class="rm-rail-head"><span class="rm-rail-title">' + te('Roadmap') + '</span></div>'
         + '<p class="loading" style="margin:12px 0">' + te('loading…') + '</p>';
       return;
     }
 
     if (state.error && !state.data) {
-      inner.innerHTML = '<div class="rm-rail-head"><span class="rm-rail-title">🗺️ ' + te('Roadmap') + '</span></div>'
+      inner.innerHTML = '<div class="rm-rail-head"><span class="rm-rail-title">' + te('Roadmap') + '</span></div>'
         + '<div class="rm-rail-empty"><span class="muted">' + esc(state.error) + '</span>'
         + '<button type="button" class="btn sm" id="rmRailRetry">' + te('Retry') + '</button></div>';
       var rRetry = inner.querySelector('#rmRailRetry');
@@ -793,111 +883,59 @@
     var d = state.data;
     if (!d) return;
     var profile = d.profile || {};
-    var cadence = d.cadence || {};
     var stats = d.stats || {};
-    var hc = d.horizon_counts || { now: 0, next: 0, later: 0, hold: 0 };
     var steps = d.steps || [];
-    var visibleSteps = steps.filter(matchesRailFilter);
-
-    var openNowCount = steps.filter(function (s) {
-      return (s.horizon || 'next') === 'now' && s.status !== 'achieved' && s.status !== 'skipped';
-    }).length;
     var pct = Math.max(0, Math.min(100, Number(stats.completion_pct || 0)));
-
-    // Repo badge line
-    var repoHtml = '';
-    if (profile.repo_url && isSafeHref(profile.repo_url)) {
-      var repoLbl = shortRepoName(profile.repo_url);
-      var pipeShort = profile.deploy_pipeline ? deployPipelineLabel(profile.deploy_pipeline) : '';
-      repoHtml = '<div class="rm-rail-repo">'
-        + '<a class="rm-repo-link" href="' + esc(profile.repo_url) + '" target="_blank" rel="noopener noreferrer" title="' + esc(profile.repo_url) + '">'
-        + '🔗 <span>' + esc(repoLbl) + '</span> · <code>' + esc(profile.default_branch || 'main') + '</code> ↗</a>'
-        + (pipeShort ? '<span class="rm-pipe-tag" title="' + esc(pipeShort) + '">' + esc(pipeShort) + '</span>' : '')
-        + '</div>';
-    } else {
-      repoHtml = '<div class="rm-rail-repo">'
-        + '<button type="button" class="rm-repo-unbind-btn" id="rmRailBindRepo">🔗 ' + te('Bind independent GitHub repo') + ' →</button>'
-        + '</div>';
-    }
-
-    // Compact rail filter bar (only if > 0 steps)
-    var railFilterHtml = '';
-    if (steps.length > 0) {
-      var rfTabs = [
-        { id: 'all',      lbl: isZh() ? '全部' : 'All', cnt: steps.length },
-        { id: 'now',      lbl: '🔥 ' + (isZh() ? '立即' : 'Now'), cnt: hc.now || 0 },
-        { id: 'active',   lbl: isZh() ? '进行中' : 'Active', cnt: (stats.in_progress_steps || 0) + (stats.blocked_steps || 0) + (stats.partial_steps || 0) },
-        { id: 'achieved', lbl: isZh() ? '已完成' : 'Done', cnt: stats.achieved_steps || 0 },
-      ];
-      railFilterHtml = '<div class="rm-rail-tabs" role="tablist">'
-        + rfTabs.map(function (ft) {
-            return '<button type="button" role="tab" data-rail-filter="' + ft.id + '" class="' + (state.railFilter === ft.id ? 'active' : '') + '">'
-              + ft.lbl + ' <span class="cnt">' + ft.cnt + '</span></button>';
-          }).join('')
-        + '</div>';
-    }
 
     var listHtml = '';
     if (!steps.length) {
       listHtml = '<div class="rm-rail-empty">'
         + '<div class="rm-rail-empty-t">' + te('No roadmap milestones yet') + '</div>'
-        + '<p class="muted">' + te('Pin clear sequential milestones right next to your metrics.') + '</p>'
-        + '<button type="button" class="btn sm primary" id="rmRailEmptyAdd">＋ ' + te('Add First Step') + '</button>'
-        + '</div>';
-    } else if (!visibleSteps.length) {
-      listHtml = '<div class="rm-rail-empty">'
-        + '<div class="muted">' + te('No milestones match this filter') + '</div>'
-        + '<button type="button" class="btn sm" id="rmRailClearFilter">' + te('Show all steps') + '</button>'
+        + '<button type="button" class="btn sm primary" id="rmRailEmptyAdd">＋ ' + te('Add Step') + '</button>'
         + '</div>';
     } else {
       listHtml = '<ol class="rm-rail-list">'
-        + visibleSteps.map(function (step, idx) {
-            var isLast = idx === visibleSteps.length - 1;
-            var st = STATUS_MAP[step.status] || STATUS_MAP.planned;
+        + steps.map(function (step, idx) {
+            var isLast = idx === steps.length - 1;
+            var meta = humanStepMeta(step);
             var isOpen = !!state.expandedRailIds[step.id];
-            var lineCls = isLast
-              ? 'is-hidden'
-              : (step.status === 'achieved' ? 'is-achieved' : (step.status === 'in_progress' ? 'is-active' : 'is-planned'));
             var dateStr = step.target_date ? fmtShortMd(step.target_date) : '';
-            var dueCompact = buildDueBadgeHtml(step, true);
-            var targetPreview = step.target_metric
-              ? '<span class="rm-rs-target" title="' + esc(step.target_metric) + '">🎯 ' + esc(step.target_metric) + '</span>'
-              : '';
-
+            var whyText = (step.rationale && step.rationale.trim()) || (step.description && step.description.trim()) || '';
+            var progressText = (step.effect_summary && step.effect_summary.trim())
+              || (step.actual_result && step.actual_result.trim())
+              || defaultProgressCopy(step);
             var expandedBody = '';
             if (isOpen) {
               expandedBody = '<div class="rm-rs-drawer">'
-                + buildScientificDrawerHtml(step, true)
+                + '<div class="rm-hum-kv"><div class="rm-hum-kv-k">' + te('Why this step') + '</div>'
+                + (whyText ? '<div class="rm-hum-kv-v">' + esc(whyText) + '</div>' : '<div class="rm-hum-kv-v is-muted">' + te('No rationale written yet.') + '</div>')
+                + '</div>'
+                + '<div class="rm-hum-kv"><div class="rm-hum-kv-k">' + te('Success criteria') + '</div>'
+                + (step.target_metric ? '<div class="rm-hum-kv-v">' + esc(step.target_metric) + '</div>' : '<div class="rm-hum-kv-v is-muted">' + te('No success criteria set yet.') + '</div>')
+                + '</div>'
+                + '<div class="rm-hum-kv"><div class="rm-hum-kv-k">' + te('Where we are now') + '</div>'
+                + '<div class="rm-hum-kv-v">' + esc(progressText) + '</div>'
+                + '</div>'
                 + '<div class="rm-rs-acts">'
-                + '  <button type="button" class="btn sm rm-checkin-btn" data-rm-checkin="' + esc(step.id) + '">✅ ' + te('Check-in') + '</button>'
-                + '  <button type="button" class="btn sm" data-rm-edit="' + esc(step.id) + '">✏️ ' + te('Edit') + '</button>'
-                + '  <button type="button" class="btn sm rm-prompt-btn" data-rm-prompt="' + esc(step.id) + '">🤖 ' + te('Agent Prompt') + '</button>'
+                + '  <button type="button" class="btn sm" data-rm-checkin="' + esc(step.id) + '">' + te('Update Progress') + '</button>'
+                + '  <button type="button" class="btn sm" data-rm-edit="' + esc(step.id) + '">' + te('Edit') + '</button>'
                 + '</div>'
                 + '</div>';
             }
 
-            return '<li class="rm-rs-item ' + st.cls + (isOpen ? ' is-open' : '') + (step.is_overdue ? ' is-overdue' : '') + '" data-rail-step="' + esc(step.id) + '">'
+            return '<li class="rm-rs-item is-' + meta.kind + (isOpen ? ' is-open' : '') + '" data-rail-step="' + esc(step.id) + '">'
               + '  <div class="rm-rs-track" aria-hidden="true">'
-              + '    <div class="rm-rs-dot ' + st.cls + (step.is_overdue ? ' is-overdue' : '') + '">' + stepNodeIconHtml(step, true) + '</div>'
-              + '    <div class="rm-rs-line ' + lineCls + '"></div>'
+              + '    <div class="rm-hum-step-dot is-' + meta.kind + '">' + stepDotInner(meta.kind) + '</div>'
+              + '    <div class="rm-rs-line ' + (isLast ? 'is-hidden' : (step.status === 'achieved' ? 'is-achieved' : 'is-planned')) + '"></div>'
               + '  </div>'
               + '  <div class="rm-rs-body">'
               + '    <button type="button" class="rm-rs-head" data-rail-toggle="' + esc(step.id) + '" aria-expanded="' + (isOpen ? 'true' : 'false') + '">'
               + '      <div class="rm-rs-badges">'
               + '        <span class="rm-rs-num">' + String(step.step_order).padStart(2, '0') + '</span>'
-              + '        ' + buildHorizonPillHtml(step.horizon, true)
-              + '        ' + buildSeoImpactPillHtml(step.seo_impact, true)
-              + (step.status === 'in_progress' || step.status === 'blocked' || step.status === 'missed' || step.status === 'partial'
-                  ? '<span class="rm-status-badge sm ' + st.cls + '">' + esc(statusLabel(step.status)) + '</span>'
-                  : '')
+              + '        <span class="rm-hum-step-status is-' + meta.kind + '">' + esc(meta.label) + '</span>'
+              + (dateStr ? '<span class="rm-rs-date">' + esc(dateStr) + '</span>' : '')
               + '      </div>'
               + '      <div class="rm-rs-title">' + esc(step.title) + '</div>'
-              + '      <div class="rm-rs-meta">'
-              + (dateStr ? '<span class="rm-rs-date">📅 ' + esc(dateStr) + '</span>' : '')
-              + '        ' + dueCompact
-              + '        ' + targetPreview
-              + '        <span class="rm-rs-chev">' + (isOpen ? (isZh() ? '收起 ▴' : 'Less ▴') : (isZh() ? '依据 ▾' : 'Why ▾')) + '</span>'
-              + '      </div>'
               + '    </button>'
               + '    ' + expandedBody
               + '  </div>'
@@ -909,42 +947,30 @@
     inner.innerHTML = ''
       + '<div class="rm-rail-head">'
       + '  <div class="rm-rail-title-wrap">'
-      + '    <span class="rm-rail-title">🗺️ ' + te('Roadmap') + '</span>'
-      + '    <span class="rm-ver-pill sm">v' + esc(profile.plan_version || 1) + '</span>'
+      + '    <span class="rm-rail-title">' + te('Roadmap') + '</span>'
       + '  </div>'
       + '  <div class="rm-rail-head-acts">'
-      + '    <button type="button" class="rm-ghost-btn" id="rmRailAddBtn" title="' + te('Add Plan Step') + '">＋ ' + (isZh() ? '加一步' : 'Add') + '</button>'
-      + '    <button type="button" class="rm-ghost-btn" id="rmRailFullBtn" title="' + te('Open full-screen roadmap') + '">' + (isZh() ? '全屏' : 'Full') + ' ↗</button>'
+      + '    <button type="button" class="rm-ghost-btn" id="rmRailFullBtn">' + te('View full site plan') + ' →</button>'
       + '    <button type="button" class="rm-ghost-ico" id="rmRailCollapseBtn" title="' + te('Collapse sidebar') + '" aria-label="' + te('Collapse sidebar') + '">›|</button>'
       + '  </div>'
       + '</div>'
       + '<div class="rm-rail-telemetry">'
-      + '  <div class="rm-rail-cad-row">'
-      + '    ' + buildCadencePillHtml(cadence, true)
-      + '    ' + buildUvDeltaPillHtml(cadence.effect_7d)
-      + '  </div>'
-      + '  ' + repoHtml
+      + (profile.north_star_goal ? '<div class="rm-rail-goal">' + esc(profile.north_star_goal) + '</div>' : '')
       + '  <div class="rm-rail-prog">'
       + '    <div class="rm-rail-prog-track"><i style="width:' + pct + '%"></i></div>'
       + '    <div class="rm-rail-prog-txt">'
-      + '      <span>' + te('Achieved') + ' <b>' + (stats.achieved_steps || 0) + '/' + (stats.total_steps || 0) + '</b></span>'
-      + '      <span>🔥 ' + (isZh() ? '立即要做 ' : 'Do Now ') + '<b>' + openNowCount + '</b></span>'
+      + '      <span>' + te('Completed') + ' <b>' + (stats.achieved_steps || 0) + ' / ' + (stats.total_steps || 0) + '</b></span>'
       + '    </div>'
       + '  </div>'
       + '</div>'
-      + railFilterHtml
       + listHtml;
 
     bindRailEvents(inner);
   }
 
   function bindRailEvents(inner) {
-    var addBtn = inner.querySelector('#rmRailAddBtn');
-    if (addBtn) addBtn.addEventListener('click', function () { openStepModal(null); });
     var emptyAdd = inner.querySelector('#rmRailEmptyAdd');
     if (emptyAdd) emptyAdd.addEventListener('click', function () { openStepModal(null); });
-    var bindRepo = inner.querySelector('#rmRailBindRepo');
-    if (bindRepo) bindRepo.addEventListener('click', openProfileModal);
     var fullBtn = inner.querySelector('#rmRailFullBtn');
     if (fullBtn) {
       fullBtn.addEventListener('click', function () {
@@ -962,15 +988,6 @@
         syncRailBodyState();
       });
     }
-    inner.querySelectorAll('[data-rail-filter]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        state.railFilter = btn.dataset.railFilter;
-        renderDesktopRail();
-      });
-    });
-    var clearF = inner.querySelector('#rmRailClearFilter');
-    if (clearF) clearF.addEventListener('click', function () { state.railFilter = 'all'; renderDesktopRail(); });
-
     inner.querySelectorAll('[data-rail-toggle]').forEach(function (btn) {
       btn.addEventListener('click', function () {
         var id = btn.dataset.railToggle;
@@ -982,7 +999,7 @@
     bindSharedStepActions(inner);
   }
 
-  // ── Surface 2: Mobile (<1200px) Quick Roadmap Capsule Bar ───────────────
+  // ── Surface 2: Mobile (<1200px) Calm Quick Roadmap Bar ──────────────────
   function renderMobileBar() {
     var bar = document.getElementById('rmMobileBar');
     if (!bar) return;
@@ -992,19 +1009,22 @@
       return;
     }
     var steps = d.steps || [];
-    var nowStep = steps.find(function (s) {
-      return (s.horizon || 'next') === 'now' && s.status !== 'achieved' && s.status !== 'skipped';
-    }) || d.current_step || d.next_due_step || steps[0] || null;
-    var cadInfo = cadenceBadgeInfo(d.cadence);
-    var stepText = nowStep
-      ? ('#' + String(nowStep.step_order).padStart(2, '0') + ' ' + nowStep.title)
-      : te('No roadmap milestones yet');
-    var stepPrefix = nowStep && (nowStep.horizon === 'now') ? '🔥 ' : '🗺️ ';
+    var focusStep = steps.find(isActionRequiredStep)
+      || steps.find(function (s) { return isOpenStep(s) && (s.is_overdue || s.is_due_today); })
+      || steps.find(isOpenStep)
+      || steps[0]
+      || null;
+    if (!focusStep) {
+      bar.hidden = true;
+      return;
+    }
+    var meta = humanStepMeta(focusStep);
+    var stepText = String(focusStep.step_order).padStart(2, '0') + ' · ' + focusStep.title;
 
     bar.hidden = false;
     bar.innerHTML = '<button type="button" class="rm-mob-pill" id="rmMobJumpBtn">'
-      + '<span class="rm-cad-pill sm ' + cadInfo.cls + '">' + cadInfo.icon + ' ' + esc(cadInfo.short) + '</span>'
-      + '<span class="rm-mob-step" title="' + esc(stepText) + '">' + stepPrefix + esc(stepText) + '</span>'
+      + '<span class="rm-hum-step-dot is-' + meta.kind + '" aria-hidden="true">' + stepDotInner(meta.kind) + '</span>'
+      + '<span class="rm-mob-step" title="' + esc(stepText) + '">' + esc(stepText) + '</span>'
       + '<span class="rm-mob-cta">' + te('View Roadmap') + ' →</span>'
       + '</button>';
 
@@ -1019,102 +1039,125 @@
     }
   }
 
-  // ── Surface 3: Full-Screen Single-Site `#roadmap` View ──────────────────
-  function renderFullView() {
-    var root = document.getElementById('roadmapRoot');
-    if (!root) return;
+  // ── Human-First Expanded Step Detail + Collapsed Agent Execution Details ─
+  function buildStepAgentDetailsHtml(step) {
+    var hm = horizonMeta(step.horizon);
+    var si = seoImpactMeta(step.seo_impact);
+    var cat = CAT_MAP[step.category] || CAT_MAP.product;
+    var refs = Array.isArray(step.evidence_refs) ? step.evidence_refs : [];
+    var isOpen = Boolean(state.showEngineering || state.stepAgentDetailsOpen[step.id]);
 
-    if (state.loading && !state.loadedOnce) {
-      root.innerHTML = '<div class="panel"><p class="loading">' + te('loading…') + '</p></div>';
-      return;
+    var hasDesc = Boolean(step.description && step.description.trim());
+    var hasVerify = Boolean(step.verification_plan && step.verification_plan.trim());
+    var hasFallback = Boolean(step.fallback_plan && step.fallback_plan.trim());
+    var hasBaseline = Boolean(step.baseline_snapshot && step.baseline_snapshot.trim());
+
+    return '<details class="rm-step-agent-details" data-rm-step-agent="' + esc(step.id) + '"' + (isOpen ? ' open' : '') + '>'
+      + '  <summary class="rm-step-agent-sum">'
+      + '    <span>' + te('View execution details for Agent') + '</span>'
+      + '    <span class="rm-quiet-chev" aria-hidden="true">' + CHEV_SVG + '</span>'
+      + '  </summary>'
+      + '  <div class="rm-step-agent-body">'
+      + '    <div class="rm-hum-eng-tags">'
+      + '      <span class="rm-hz-pill ' + hm.cls + '">' + esc(isZh() ? hm.zh : hm.en) + '</span>'
+      + '      <span class="rm-seo-pill ' + si.cls + '">' + esc(isZh() ? si.zh : si.en) + '</span>'
+      + '      <span class="rm-cat-badge ' + cat.cls + '">' + esc(catLabel(step.category)) + '</span>'
+      + (step.phase ? '<span class="rm-phase-pill">' + esc(step.phase) + '</span>' : '')
+      + (step.assigned_agent ? '<span class="rm-agent-tag">' + te('Assigned Agent') + ': ' + esc(step.assigned_agent) + '</span>' : '')
+      + (step.source ? '<span class="rm-source-tag">' + esc(step.source) + '</span>' : '')
+      + '    </div>'
+      + (hasDesc
+          ? '<div class="rm-agent-subblock"><div class="rm-agent-subk">' + te('Deliverables & Scope') + '</div><div class="rm-loop-md memo-md">' + renderMarkdownSafe(step.description) + '</div></div>'
+          : '')
+      + (hasBaseline
+          ? '<div class="rm-agent-subblock"><div class="rm-agent-subk">' + te('Baseline Snapshot') + '</div><div class="rm-loop-txt">' + esc(step.baseline_snapshot) + '</div></div>'
+          : '')
+      + (hasVerify
+          ? '<div class="rm-agent-subblock"><div class="rm-agent-subk">' + te('Verification Plan') + '</div><div class="rm-loop-md memo-md">' + renderMarkdownSafe(step.verification_plan) + '</div></div>'
+          : '')
+      + (hasFallback
+          ? '<div class="rm-agent-subblock"><div class="rm-agent-subk">' + te('Fallback Follow-up') + '</div><div class="rm-loop-md memo-md">' + renderMarkdownSafe(step.fallback_plan) + '</div></div>'
+          : '')
+      + (refs.length
+          ? '<div class="rm-agent-subblock"><div class="rm-agent-subk">' + te('Evidence References') + '</div>' + buildEvidenceChipsHtml(refs) + '</div>'
+          : '')
+      + '    <div class="rm-agent-prompt-row">'
+      + '      <button type="button" class="btn sm rm-prompt-btn" data-rm-prompt="' + esc(step.id) + '">' + te('Copy Agent Prompt') + '</button>'
+      + '    </div>'
+      + '  </div>'
+      + '</details>';
+  }
+
+  function buildHumanStepDetailHtml(step, orderIndex, totalSteps) {
+    var hasRationale = Boolean(step.rationale && step.rationale.trim());
+    var hasDesc = Boolean(step.description && step.description.trim());
+    var whyBody = hasRationale
+      ? '<div class="rm-hum-md memo-md">' + renderMarkdownSafe(step.rationale) + '</div>'
+      : (hasDesc
+          ? '<div class="rm-hum-md memo-md">' + renderMarkdownSafe(step.description) + '</div>'
+          : '<p class="rm-hum-kv-v is-muted">' + te('No rationale written yet.') + '</p>');
+
+    var targetBody = (step.target_metric && step.target_metric.trim())
+      ? '<p class="rm-hum-kv-v">' + esc(step.target_metric) + '</p>'
+      : '<p class="rm-hum-kv-v is-muted">' + te('No success criteria set yet.') + '</p>';
+
+    var effectText = (step.effect_summary && step.effect_summary.trim()) ? step.effect_summary.trim() : '';
+    var actualText = (step.actual_result && step.actual_result.trim()) ? step.actual_result.trim() : '';
+    var progressBlocks = [];
+    if (effectText) progressBlocks.push('<p class="rm-hum-kv-v">' + esc(effectText) + '</p>');
+    if (actualText && actualText !== effectText && (!effectText || actualText.indexOf(effectText) < 0)) {
+      progressBlocks.push('<p class="rm-hum-kv-v">' + esc(actualText) + '</p>');
+    } else if (actualText && effectText && actualText.length > effectText.length && actualText.indexOf(effectText) >= 0) {
+      progressBlocks = ['<p class="rm-hum-kv-v">' + esc(actualText) + '</p>'];
     }
+    var progressBody = progressBlocks.length
+      ? progressBlocks.join('')
+      : '<p class="rm-hum-kv-v is-muted">' + esc(defaultProgressCopy(step)) + '</p>';
 
-    if (state.error && !state.data) {
-      root.innerHTML = '<div class="notice bad"><span>' + esc(state.error) + '</span>'
-        + '<button type="button" class="btn sm" id="rmRetryBtn" style="margin-left:auto">' + te('Retry') + '</button></div>';
-      var rb = document.getElementById('rmRetryBtn');
-      if (rb) rb.addEventListener('click', function () { fetchRoadmap(false); });
-      return;
-    }
+    var memoLinkHtml = step.linked_memo_id
+      ? '<div class="rm-plan-memo-wrap"><button type="button" class="rm-memo-link" data-rm-open-memo="' + esc(step.linked_memo_id) + '" title="' + te('Jump to linked release memo') + '">📝 '
+        + esc(step.linked_memo_title || step.linked_memo_id) + ' →</button></div>'
+      : '';
 
-    var d = state.data;
-    if (!d) return;
-    var site = d.site || {};
-    var profile = d.profile || {};
-    var cadence = d.cadence || {};
-    var eff = cadence.effect_7d || {};
-    var stats = d.stats || {};
-    var hc = d.horizon_counts || { now: 0, next: 0, later: 0, hold: 0 };
-    var steps = d.steps || [];
-    var revisions = d.revisions || [];
+    var canReorder = totalSteps > 1;
+    var reorderHtml = canReorder
+      ? '<span class="rm-plan-order-grp">'
+        + '<button type="button" class="rm-ico-btn" data-rm-move="up" data-step-id="' + esc(step.id) + '" title="' + te('Move up') + '"' + (orderIndex <= 0 ? ' disabled' : '') + '>↑</button>'
+        + '<button type="button" class="rm-ico-btn" data-rm-move="down" data-step-id="' + esc(step.id) + '" title="' + te('Move down') + '"' + (orderIndex >= totalSteps - 1 ? ' disabled' : '') + '>↓</button>'
+        + '</span>'
+      : '';
 
-    var lc = site.lifecycle_status || 'active';
-    var lcBadge = lc === 'sandbox'
-      ? '<span class="tag sandbox-tag">🧪 ' + te('Sandbox') + '</span>'
-      : (lc === 'parked'
-        ? '<span class="tag parked-tag">💤 ' + te('Parked') + '</span>'
-        : '<span class="tag good">● ' + te('Active') + '</span>');
-
-    var attentionCount = steps.filter(function (s) {
-      return s.is_overdue || s.status === 'missed' || s.status === 'blocked' || s.status === 'partial';
-    }).length;
-    var visibleSteps = steps.filter(matchesFilter);
-
-    // 1. North Star Strategic Hero Card
-    var heroHtml = '<section class="rm-hero">'
-      + '<div class="rm-hero-main">'
-      + '  <div class="rm-hero-head">'
-      + '    <div class="rm-hero-title-row">'
-      + '      <h2 class="rm-hero-name">🗺️ ' + esc(site.name || C.site) + '</h2>'
-      + '      ' + lcBadge
-      + '      <span class="rm-ver-pill">Plan v' + esc(profile.plan_version || 1) + '</span>'
-      + '      <span class="rm-owner-pill" title="' + te('Owner Agent') + '">🧭 ' + te('Owner Agent') + ': <b>' + esc(profile.owner_agent || '云端管家') + '</b></span>'
-      + '    </div>'
-      + '    <p class="rm-hero-sub">' + te('Single Source of Truth for this site — keep every iteration on one clear line and audit every plan change.') + '</p>'
+    return '<div class="rm-plan-detail">'
+      + '  <div class="rm-hum-kv">'
+      + '    <div class="rm-hum-kv-k">' + te('Why this step') + '</div>'
+      + '    ' + whyBody
       + '  </div>'
-      + '  <div class="rm-strategy-grid">'
-      + '    <div class="rm-strategy-box is-northstar">'
-      + '      <div class="rm-strategy-k">⭐ ' + te('North Star Goal') + '</div>'
-      + '      <div class="rm-strategy-v">'
-      + (profile.north_star_goal
-          ? esc(profile.north_star_goal)
-          : '<span class="muted">' + te('Not set yet — click "Edit Strategy" to anchor this site’s primary goal.') + '</span>')
-      + '      </div>'
+      + '  <div class="rm-hum-kv">'
+      + '    <div class="rm-hum-kv-k">' + te('Success criteria') + '</div>'
+      + '    ' + targetBody
+      + '  </div>'
+      + '  <div class="rm-hum-kv">'
+      + '    <div class="rm-hum-kv-k">' + te('Where we are now') + '</div>'
+      + '    ' + progressBody
+      + '    ' + memoLinkHtml
+      + '  </div>'
+      + '  <div class="rm-plan-acts">'
+      + '    <div class="rm-plan-acts-l">'
+      + '      <button type="button" class="btn sm" data-rm-checkin="' + esc(step.id) + '">' + te('Update Progress') + '</button>'
+      + '      <button type="button" class="btn sm" data-rm-edit="' + esc(step.id) + '">' + te('Edit') + '</button>'
       + '    </div>'
-      + '    <div class="rm-strategy-box">'
-      + '      <div class="rm-strategy-k">🧭 ' + te('Core Positioning & Guardrail') + '</div>'
-      + '      <div class="rm-strategy-v">'
-      + (profile.core_positioning
-          ? esc(profile.core_positioning)
-          : '<span class="muted">' + te('Define site positioning & playbook so ad-hoc ideas don’t derail the roadmap.') + '</span>')
-      + '      </div>'
+      + '    <div class="rm-plan-acts-r">'
+      + '      ' + reorderHtml
+      + '      <button type="button" class="rm-ico-btn danger" data-rm-delete="' + esc(step.id) + '" title="' + te('Delete') + '" aria-label="' + te('Delete') + '">🗑</button>'
       + '    </div>'
       + '  </div>'
-      + '</div>'
-      + '<aside class="rm-hero-side">'
-      + '  <div class="rm-progress-card">'
-      + '    ' + buildProgressRingSvg(stats.completion_pct || 0, (stats.overdue_steps || 0) > 0)
-      + '    <div class="rm-progress-meta">'
-      + '      <div class="rm-progress-main">' + te('Achieved') + ' <b>' + (stats.achieved_steps || 0) + '</b> / ' + (stats.total_steps || 0) + ' ' + te('steps') + '</div>'
-      + '      <div class="rm-progress-pills">'
-      + '        <span class="rm-stat-chip info">🔥 ' + (isZh() ? '立即' : 'Now') + ' <b>' + (hc.now || 0) + '</b></span>'
-      + ((stats.overdue_steps || 0) > 0
-          ? '<span class="rm-stat-chip bad">⚠ ' + te('Overdue') + ' <b>' + stats.overdue_steps + '</b></span>'
-          : '<span class="rm-stat-chip">' + te('In Progress') + ' <b>' + (stats.in_progress_steps || 0) + '</b></span>')
-      + '      </div>'
-      + '    </div>'
-      + '  </div>'
-      + '  <div class="rm-hero-acts">'
-      + '    <button type="button" class="btn primary" id="rmAddStepBtn">＋ ' + te('Add Plan Step') + '</button>'
-      + '    <div class="rm-hero-acts-row">'
-      + '      <button type="button" class="btn sm" id="rmEditProfileBtn">✏️ ' + te('Edit Strategy') + '</button>'
-      + '      <button type="button" class="btn sm' + (state.revisionsOpen ? ' active-rev' : '') + '" id="rmToggleRevBtn">🕒 ' + te('Revisions') + ' (' + revisions.length + ')</button>'
-      + '    </div>'
-      + '  </div>'
-      + '</aside>'
-      + '</section>';
+      + '  ' + buildStepAgentDetailsHtml(step)
+      + '</div>';
+  }
 
-    // 2. SEO Release Cadence & Repo Guardrail Card
+  // ── Bottom Default-Collapsed Engineering & Agent Drawer ──────────────────
+  function buildAgentDrawerHtml(profile, cadence, revisions) {
+    var eff = (cadence && cadence.effect_7d) || {};
     var polMeta = seoPolicyMeta(profile.seo_policy);
     var daysSinceTxt = cadence.days_since_last_release != null
       ? (isZh() ? (cadence.days_since_last_release + ' 天前') : (cadence.days_since_last_release + 'd ago'))
@@ -1129,7 +1172,7 @@
     var repoCellHtml = '';
     if (profile.repo_url && isSafeHref(profile.repo_url)) {
       repoCellHtml = '<div class="rm-grd-repo-row">'
-        + '<a class="rm-repo-link" href="' + esc(profile.repo_url) + '" target="_blank" rel="noopener noreferrer">🔗 '
+        + '<a class="rm-repo-link" href="' + esc(profile.repo_url) + '" target="_blank" rel="noopener noreferrer">'
         + esc(shortRepoLabel(profile.repo_url)) + ' ↗</a>'
         + '<span class="rm-branch-chip">' + esc(profile.default_branch || 'main') + '</span>'
         + '</div>'
@@ -1140,229 +1183,245 @@
     } else {
       repoCellHtml = '<div class="rm-grd-unbind">'
         + '<span class="muted">' + te('Independent GitHub repo not bound yet') + '</span>'
-        + '<button type="button" class="btn sm" id="rmGuardBindBtn">🔗 ' + te('Bind Repo & Pipeline') + '</button>'
+        + '<button type="button" class="btn sm" id="rmGuardBindBtn">' + te('Bind Repo & Pipeline') + '</button>'
         + '</div>';
     }
 
-    var guardrailHtml = '<section class="rm-guardrail-card">'
-      + '  <div class="rm-guardrail-grid">'
-      + '    <div class="rm-grd-cell">'
-      + '      <div class="rm-grd-k">🛡️ ' + te('SEO Release Guardrail') + '</div>'
-      + '      <div class="rm-grd-main">' + buildCadencePillHtml(cadence, false) + '</div>'
-      + '      <div class="rm-grd-sub">' + polMeta.icon + ' ' + esc(isZh() ? polMeta.zh : polMeta.en) + ' · ' + esc(nextSafeTxt) + '</div>'
-      + '    </div>'
-      + '    <div class="rm-grd-cell">'
-      + '      <div class="rm-grd-k">⏱️ ' + te('Release Frequency') + '</div>'
-      + '      <div class="rm-grd-main rm-grd-nums">'
-      + '        <span>' + (isZh() ? '近7天' : '7d') + ' <b>' + (cadence.releases_7d || 0) + '</b></span>'
-      + '        <span class="muted">·</span>'
-      + '        <span>' + (isZh() ? '近30天' : '30d') + ' <b>' + (cadence.releases_30d || 0) + '</b></span>'
-      + '        <span class="muted">·</span>'
-      + '        <span>' + (isZh() ? '最小间隔' : 'Min') + ' <b>' + (cadence.min_release_interval_days ?? 7) + 'd</b></span>'
+    var revListHtml = !revisions.length
+      ? '<p class="muted" style="margin:6px 0 0;font-size:12.5px">' + te('No plan change revisions recorded yet.') + '</p>'
+      : '<ol class="rm-rev-list">'
+        + revisions.map(function (rev) {
+            var am = revActionMeta(rev.action);
+            var actorBadge = rev.actor_type === 'ai'
+              ? '<span class="memo-badge memo-src-ai">' + esc(rev.actor_name || 'AI Agent') + '</span>'
+              : '<span class="memo-badge memo-src-human">' + esc(rev.actor_name || (isZh() ? '人工' : 'Human')) + '</span>';
+            return '<li class="rm-rev-item">'
+              + '  <div class="rm-rev-top">'
+              + '    <span class="rm-rev-action ' + am.cls + '">' + esc(am.label) + '</span>'
+              + '    ' + actorBadge
+              + '    <span class="rm-rev-time">' + esc(fmtDateTime(rev.created_at)) + '</span>'
+              + '  </div>'
+              + (rev.reason ? '<div class="rm-rev-reason"><b>' + te('Reason') + ':</b> ' + esc(rev.reason) + '</div>' : '')
+              + (rev.summary ? '<div class="rm-rev-summary">' + esc(rev.summary) + '</div>' : '')
+              + '</li>';
+          }).join('')
+        + '</ol>';
+
+    var metaTxt = 'v' + (profile.plan_version || 1) + ' · ' + revisions.length + (isZh() ? ' 条记录' : ' logs');
+
+    return '<details class="rm-agent-drawer" id="rmAgentDrawer"' + (state.engineeringDrawerOpen ? ' open' : '') + '>'
+      + '  <summary class="rm-agent-drawer-sum">'
+      + '    <span class="rm-agent-drawer-title">' + te('Engineering Config, SEO Guardrails & Audit Log (For Agents, Collapsed by Default)') + '</span>'
+      + '    <span class="rm-agent-drawer-meta">' + esc(metaTxt) + '</span>'
+      + '    <span class="rm-quiet-chev" aria-hidden="true">' + CHEV_SVG + '</span>'
+      + '  </summary>'
+      + '  <div class="rm-agent-drawer-body">'
+      + '    <div class="rm-agent-meta-row">'
+      + '      <div class="rm-agent-meta-pills">'
+      + '        <span class="rm-ver-pill sm">Plan v' + esc(profile.plan_version || 1) + '</span>'
+      + '        <span class="rm-owner-pill">' + te('Owner Agent') + ': <b>' + esc(profile.owner_agent || '云端管家') + '</b></span>'
       + '      </div>'
-      + '      <div class="rm-grd-sub" title="' + esc(cadence.last_release_title || '') + '">'
+      + '      <button type="button" class="btn sm" id="rmDrawerEditProfileBtn">' + te('Edit Engineering & Strategy Config') + '</button>'
+      + '    </div>'
+      + (profile.core_positioning
+          ? '<div class="rm-agent-pos-box">'
+            + '  <div class="rm-agent-subk">' + te('Core Positioning & Guardrail') + '</div>'
+            + '  <div class="rm-strategy-v">' + esc(profile.core_positioning) + '</div>'
+            + '</div>'
+          : '')
+      + '    <section class="rm-guardrail-card rm-guardrail-in-drawer">'
+      + '      <div class="rm-guardrail-grid">'
+      + '        <div class="rm-grd-cell">'
+      + '          <div class="rm-grd-k">' + te('SEO Release Guardrail') + '</div>'
+      + '          <div class="rm-grd-main">' + buildCadencePillHtml(cadence, false) + '</div>'
+      + '          <div class="rm-grd-sub">' + esc(isZh() ? polMeta.zh : polMeta.en) + ' · ' + esc(nextSafeTxt) + '</div>'
+      + '        </div>'
+      + '        <div class="rm-grd-cell">'
+      + '          <div class="rm-grd-k">' + te('Release Frequency') + '</div>'
+      + '          <div class="rm-grd-main rm-grd-nums">'
+      + '            <span>' + (isZh() ? '近7天' : '7d') + ' <b>' + (cadence.releases_7d || 0) + '</b></span>'
+      + '            <span class="muted">·</span>'
+      + '            <span>' + (isZh() ? '近30天' : '30d') + ' <b>' + (cadence.releases_30d || 0) + '</b></span>'
+      + '            <span class="muted">·</span>'
+      + '            <span>' + (isZh() ? '最小间隔' : 'Min') + ' <b>' + (cadence.min_release_interval_days ?? 7) + 'd</b></span>'
+      + '          </div>'
+      + '          <div class="rm-grd-sub" title="' + esc(cadence.last_release_title || '') + '">'
       + (isZh() ? '上次发版：' : 'Last: ') + '<b>' + esc(daysSinceTxt) + '</b>'
       + (cadence.last_release_version ? ' · <code>' + esc(cadence.last_release_version) + '</code>' : '')
       + (cadence.last_release_title ? ' · ' + esc(cadence.last_release_title.slice(0, 38)) : '')
-      + '      </div>'
-      + '    </div>'
-      + '    <div class="rm-grd-cell">'
-      + '      <div class="rm-grd-k">📊 ' + te('7d Effect vs Prev 7d') + '</div>'
-      + '      <div class="rm-grd-main rm-grd-nums">'
-      + '        <span>UV <b>' + fmtNum(eff.uv_clean_7d || 0) + '</b></span>'
-      + '        ' + buildUvDeltaPillHtml(eff)
-      + '        <span class="rm-err-pill ' + errDeltaCls + '">' + (isZh() ? '报错' : 'Err') + ' ' + fmtNum(eff.errors_7d || 0) + '</span>'
-      + '      </div>'
-      + '      <div class="rm-grd-sub">'
-      + '        PV ' + fmtNum(eff.pv_7d || 0) + ' (' + (isZh() ? '前7天 ' : 'prev ') + fmtNum(eff.pv_prev_7d || 0) + ') · '
+      + '          </div>'
+      + '        </div>'
+      + '        <div class="rm-grd-cell">'
+      + '          <div class="rm-grd-k">' + te('7d Effect vs Prev 7d') + '</div>'
+      + '          <div class="rm-grd-main rm-grd-nums">'
+      + '            <span>UV <b>' + fmtNum(eff.uv_clean_7d || 0) + '</b></span>'
+      + '            ' + buildUvDeltaPillHtml(eff)
+      + '            <span class="rm-err-pill ' + errDeltaCls + '">' + (isZh() ? '报错' : 'Err') + ' ' + fmtNum(eff.errors_7d || 0) + '</span>'
+      + '          </div>'
+      + '          <div class="rm-grd-sub">'
+      + '            PV ' + fmtNum(eff.pv_7d || 0) + ' (' + (isZh() ? '前7天 ' : 'prev ') + fmtNum(eff.pv_prev_7d || 0) + ') · '
       + (isZh() ? '前7天净UV ' : 'Prev UV ') + fmtNum(eff.uv_clean_prev_7d || 0)
+      + '          </div>'
+      + '        </div>'
+      + '        <div class="rm-grd-cell">'
+      + '          <div class="rm-grd-k">' + te('Independent Repo & Single Deploy') + '</div>'
+      + '          ' + repoCellHtml
+      + '        </div>'
       + '      </div>'
-      + '    </div>'
-      + '    <div class="rm-grd-cell">'
-      + '      <div class="rm-grd-k">📦 ' + te('Independent Repo & Single Deploy') + '</div>'
-      + '      ' + repoCellHtml
+      + (profile.release_policy_note
+          ? '<div class="rm-guardrail-note">' + esc(profile.release_policy_note) + '</div>'
+          : '')
+      + '    </section>'
+      + '    <div class="rm-agent-rev-sec">'
+      + '      <div class="rm-agent-subk">' + te('Plan Revisions') + ' (' + revisions.length + ')</div>'
+      + '      ' + revListHtml
       + '    </div>'
       + '  </div>'
-      + (profile.release_policy_note
-          ? '<div class="rm-guardrail-note">📌 ' + esc(profile.release_policy_note) + '</div>'
-          : '')
+      + '</details>';
+  }
+
+  // ── Surface 3: Serene Single-Column Single-Site Roadmap View ────────────
+  function renderFullView() {
+    var root = document.getElementById('roadmapRoot');
+    if (!root) return;
+
+    if (state.loading && !state.loadedOnce) {
+      root.innerHTML = '<div class="rm-single-wrap"><div class="panel"><p class="loading">' + te('loading…') + '</p></div></div>';
+      return;
+    }
+
+    if (state.error && !state.data) {
+      root.innerHTML = '<div class="rm-single-wrap"><div class="notice bad"><span>' + esc(state.error) + '</span>'
+        + '<button type="button" class="btn sm" id="rmRetryBtn" style="margin-left:auto">' + te('Retry') + '</button></div></div>';
+      var rb = document.getElementById('rmRetryBtn');
+      if (rb) rb.addEventListener('click', function () { fetchRoadmap(false); });
+      return;
+    }
+
+    var d = state.data;
+    if (!d) return;
+    var site = d.site || {};
+    var profile = d.profile || {};
+    var cadence = d.cadence || {};
+    var stats = d.stats || {};
+    var steps = d.steps || [];
+    var revisions = d.revisions || [];
+
+    var lc = site.lifecycle_status || 'active';
+    var lcBadge = lc === 'sandbox'
+      ? '<span class="rm-hum-lc-tag">' + te('Sandbox') + '</span>'
+      : (lc === 'parked' ? '<span class="rm-hum-lc-tag">' + te('Parked') + '</span>' : '');
+
+    var totalSteps = Number(stats.total_steps || steps.length || 0);
+    var achievedSteps = Number(stats.achieved_steps || 0);
+    var pct = totalSteps > 0 ? Math.max(0, Math.min(100, Math.round((achievedSteps / totalSteps) * 100))) : 0;
+    var progressLabel = isZh()
+      ? ('已完成 ' + achievedSteps + ' / ' + totalSteps + ' 步')
+      : ('Completed ' + achievedSteps + ' / ' + totalSteps);
+
+    // Single quiet callout ONLY if there is an overdue/due-today step OR urgent non-background action step
+    var urgentStep = steps.find(function (s) { return isOpenStep(s) && (s.is_overdue || s.is_due_today); })
+      || steps.find(isActionRequiredStep)
+      || null;
+    var calloutHtml = '';
+    if (urgentStep) {
+      var isOverdueCallout = Boolean(urgentStep.is_overdue || urgentStep.is_due_today || urgentStep.status === 'blocked' || urgentStep.status === 'missed');
+      var calloutTag = urgentStep.is_overdue
+        ? (isZh() ? ('已超期 ' + urgentStep.overdue_days + ' 天') : ('Overdue ' + urgentStep.overdue_days + 'd'))
+        : (urgentStep.is_due_today
+          ? (isZh() ? '今日到期' : 'Due Today')
+          : (urgentStep.status === 'blocked'
+            ? (isZh() ? '已受阻' : 'Blocked')
+            : (isZh() ? '当前重点' : 'Current Focus')));
+      var stepIndexTxt = isZh()
+        ? ('第 ' + urgentStep.step_order + ' 步')
+        : ('Step ' + String(urgentStep.step_order).padStart(2, '0'));
+      calloutHtml = '<button type="button" class="rm-hum-callout' + (isOverdueCallout ? ' is-alert' : '') + '" data-rm-jump-step="' + esc(urgentStep.id) + '">'
+        + '  <span class="rm-hum-callout-tag">' + esc(calloutTag) + '</span>'
+        + '  <span class="rm-hum-callout-txt">' + esc(stepIndexTxt) + '：' + esc(urgentStep.title) + '</span>'
+        + (urgentStep.target_date ? '<span class="rm-hum-callout-date">' + esc(fmtShortMd(urgentStep.target_date)) + '</span>' : '')
+        + '</button>';
+    }
+
+    // 1. Clean Top Summary Card
+    var summaryHtml = '<section class="rm-hum-summary">'
+      + '  <div class="rm-hum-summary-top">'
+      + '    <div class="rm-hum-summary-title">'
+      + '      <h2 class="rm-hum-site-title">' + esc(site.name || C.site) + '</h2>'
+      + '      ' + lcBadge
+      + '    </div>'
+      + '    <div class="rm-hum-summary-acts">'
+      + '      <button type="button" class="btn sm primary" id="rmAddStepBtn">＋ ' + te('Add Step') + '</button>'
+      + '      <button type="button" class="btn sm" id="rmEditProfileBtn">' + te('Edit Goal') + '</button>'
+      + '      <label class="rm-eng-switch">'
+      + '        <input type="checkbox" id="rmSiteEngToggle"' + (state.showEngineering ? ' checked' : '') + '>'
+      + '        <span class="rm-eng-track" aria-hidden="true"></span>'
+      + '        <span class="rm-eng-lbl">' + te('Show Engineering & Agent Details') + '</span>'
+      + '      </label>'
+      + '    </div>'
+      + '  </div>'
+      + '  <div class="rm-hum-goal-block">'
+      + '    <div class="rm-hum-eyebrow">' + te('Overall Goal') + '</div>'
+      + '    <p class="rm-hum-goal-lead">'
+      + (profile.north_star_goal
+          ? esc(profile.north_star_goal)
+          : '<span class="muted">' + te('Not set yet — click "Edit Strategy" to anchor this site’s primary goal.') + '</span>')
+      + '    </p>'
+      + '  </div>'
+      + '  <div class="rm-hum-prog-row">'
+      + '    <div class="rm-hum-prog-track" role="progressbar" aria-valuenow="' + pct + '" aria-valuemin="0" aria-valuemax="100">'
+      + '      <span class="rm-hum-prog-fill" style="width:' + pct + '%"></span>'
+      + '    </div>'
+      + '    <span class="rm-hum-prog-txt">' + esc(progressLabel) + '</span>'
+      + '  </div>'
+      + '  ' + calloutHtml
       + '</section>';
 
-    // 3. Horizon-First Filter Bar
-    var filterTabs = [
-      { id: 'all',       label: te('All'),                 cnt: steps.length },
-      { id: 'now',       label: '🔥 ' + (isZh() ? '立即要做' : 'Do Now'),      cnt: hc.now || 0 },
-      { id: 'next',      label: '⏭️ ' + (isZh() ? '下一阶段' : 'Next Phase'),  cnt: hc.next || 0 },
-      { id: 'later',     label: '🧭 ' + (isZh() ? '远期规划' : 'Later'),       cnt: hc.later || 0 },
-      { id: 'hold',      label: '🧊 ' + (isZh() ? '观察闸门' : 'Hold'),        cnt: hc.hold || 0 },
-      { id: 'achieved',  label: '✅ ' + te('Achieved'),                        cnt: stats.achieved_steps || 0 },
-      { id: 'attention', label: '⚠ ' + te('Overdue / Attention'),              cnt: attentionCount, warn: attentionCount > 0 },
-    ];
-    var filterBarHtml = '<div class="rm-filter-bar">'
-      + '  <div class="memo-seg rm-filter-seg" role="tablist">'
-      + filterTabs.map(function (ft) {
-          return '<button type="button" role="tab" data-rm-filter="' + ft.id + '" class="'
-            + (state.filter === ft.id ? 'active' : '') + (ft.warn ? ' has-warn' : '') + '" aria-selected="' + (state.filter === ft.id ? 'true' : 'false') + '">'
-            + ft.label + ' <span class="cnt">' + ft.cnt + '</span></button>';
-        }).join('')
-      + '  </div>'
-      + '  <div class="rm-filter-hint muted">'
-      + te('Click any milestone to expand rationale, evidence, verification & fallback plan.')
-      + '  </div>'
-      + '</div>';
-
-    // 4. Connected Linear Milestone Pipeline (Minimalist by Default, Click-to-Expand!)
-    var pipelineHtml = '';
+    // 2. Step-by-Step Vertical Plan (All steps collapsed by default!)
+    var planHtml = '';
     if (!steps.length) {
-      pipelineHtml = '<div class="panel rm-empty">'
-        + '<div class="rm-empty-ico">🗺️</div>'
+      planHtml = '<div class="rm-hum-calm-empty">'
         + '<b>' + te('No roadmap milestones yet') + '</b>'
         + '<p class="muted">' + te('Break this site’s iteration plan into clear sequential milestones with quantitative target metrics and dates — one clean line from cold start to compounding growth.') + '</p>'
         + '<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">'
         + '  <button type="button" class="btn primary" id="rmEmptyAddBtn">＋ ' + te('Add First Step') + '</button>'
-        + '  <button type="button" class="btn" id="rmEmptyStrategyBtn">🧭 ' + te('Set North Star & Positioning') + '</button>'
+        + '  <button type="button" class="btn" id="rmEmptyStrategyBtn">' + te('Edit Goal') + '</button>'
         + '</div>'
         + '</div>';
-    } else if (!visibleSteps.length) {
-      pipelineHtml = '<div class="panel rm-empty">'
-        + '<b>' + te('No milestones match this filter') + '</b>'
-        + '<p class="muted">' + te('Switch back to All to inspect the complete linear roadmap.') + '</p>'
-        + '<button type="button" class="btn sm" id="rmClearFilterBtn">' + te('Show all steps') + '</button>'
-        + '</div>';
     } else {
-      var canReorder = state.filter === 'all' && steps.length > 1;
-      pipelineHtml = '<div class="rm-pipeline" id="rmPipeline">'
-        + visibleSteps.map(function (step, idx) {
-            var isLast = idx === visibleSteps.length - 1;
-            var prevStep = idx > 0 ? visibleSteps[idx - 1] : null;
-            var topLineCls = prevStep
-              ? (prevStep.status === 'achieved' ? 'line-achieved' : (prevStep.status === 'in_progress' ? 'line-active' : (prevStep.status === 'partial' ? 'line-partial' : 'line-planned')))
-              : 'line-hidden';
-            var downLineCls = isLast
-              ? 'line-hidden'
-              : (step.status === 'achieved' ? 'line-achieved' : (step.status === 'in_progress' ? 'line-active' : (step.status === 'partial' ? 'line-partial' : 'line-planned')));
-            var cat = CAT_MAP[step.category] || CAT_MAP.product;
-            var st = STATUS_MAP[step.status] || STATUS_MAP.planned;
+      planHtml = '<ol class="rm-plan-list" id="rmPipeline">'
+        + steps.map(function (step, idx) {
+            var meta = humanStepMeta(step);
             var isOpen = !!state.expandedCardIds[step.id];
-            var hintTags = stepDrawerHintTags(step);
-
-            var memoLinkHtml = step.linked_memo_id
-              ? '<button type="button" class="rm-memo-link" data-rm-open-memo="' + esc(step.linked_memo_id) + '" title="' + te('Jump to linked release memo') + '">📝 '
-                + esc(step.linked_memo_title || step.linked_memo_id) + ' →</button>'
-              : '';
-
-            var cardCls = 'rm-card ' + st.cls + (step.is_overdue ? ' is-overdue' : '') + (isOpen ? ' is-open' : '');
-            var orderIndex = steps.findIndex(function (x) { return x.id === step.id; });
-            var actualPreview = step.effect_summary || step.actual_result || '';
-
-            return '<article class="rm-item" data-step-id="' + esc(step.id) + '" draggable="' + (canReorder ? 'true' : 'false') + '">'
-              + '  <div class="rm-rail" aria-hidden="true">'
-              + '    <div class="rm-line rm-line-up ' + topLineCls + '"></div>'
-              + '    <div class="rm-node ' + st.cls + (step.is_overdue ? ' is-overdue' : '') + '">' + stepNodeIconHtml(step, false) + '</div>'
-              + '    <div class="rm-line rm-line-down ' + downLineCls + '"></div>'
-              + '  </div>'
-              + '  <div class="' + cardCls + '">'
-              + '    <div class="rm-card-hit" data-rm-toggle-card="' + esc(step.id) + '" role="button" tabindex="0" aria-expanded="' + (isOpen ? 'true' : 'false') + '">'
-              + '      <div class="rm-card-top">'
-              + '        <div class="rm-badges">'
-              + '          <span class="rm-step-num">STEP ' + String(step.step_order).padStart(2, '0') + '</span>'
-              + '          ' + buildHorizonPillHtml(step.horizon, false)
-              + '          ' + buildSeoImpactPillHtml(step.seo_impact, false)
-              + '          <span class="rm-status-badge ' + st.cls + '">' + st.icon + ' ' + esc(statusLabel(step.status)) + '</span>'
-              + '          <span class="rm-cat-badge ' + cat.cls + '">' + cat.icon + ' ' + esc(catLabel(step.category)) + '</span>'
-              + (step.phase ? '<span class="rm-phase-pill">' + esc(step.phase) + '</span>' : '')
-              + '        </div>'
-              + '      </div>'
-              + '      <h3 class="rm-card-title">' + esc(step.title) + '</h3>'
-              + '      <div class="rm-tv-bar rm-tv-compact ' + st.cls + (step.is_overdue ? ' is-overdue' : '') + '">'
-              + '        <div class="rm-tv-cell">'
-              + '          <div class="rm-tv-k">🎯 ' + te('Success Signal') + '</div>'
-              + '          <div class="rm-tv-v rm-clamp-1" title="' + esc(step.target_metric || '') + '">'
-              + (step.target_metric ? esc(step.target_metric) : '<span class="muted">' + te('Not specified') + '</span>')
-              + '          </div>'
-              + '        </div>'
-              + '        <div class="rm-tv-cell">'
-              + '          <div class="rm-tv-k">📅 ' + te('Target Date') + '</div>'
-              + '          <div class="rm-tv-v rm-tv-date-row">'
-              + (step.target_date ? '<span class="rm-date-mono">' + esc(step.target_date) + '</span>' : '')
-              + '            ' + buildDueBadgeHtml(step, false)
-              + '          </div>'
-              + '        </div>'
-              + '        <div class="rm-tv-cell">'
-              + '          <div class="rm-tv-k">✅ ' + te('Actual Verification') + '</div>'
-              + '          <div class="rm-tv-v">'
-              + (actualPreview
-                  ? '<div class="rm-actual-txt rm-clamp-1" title="' + esc(actualPreview) + '">' + esc(actualPreview) + '</div>'
-                  : '<span class="muted">' + te('Pending verification check-in') + '</span>')
-              + memoLinkHtml
-              + '          </div>'
-              + '        </div>'
-              + '      </div>'
-              + '      <div class="rm-card-expand-row">'
-              + '        <span class="rm-expand-lbl">'
-              + (isOpen ? te('Hide rationale, verification & fallback') + ' ▴' : te('View rationale, verification & fallback plan') + ' ▾')
-              + '        </span>'
-              + (hintTags.length ? '<span class="rm-expand-tags">' + hintTags.map(function (tg) { return '<span>' + esc(tg) + '</span>'; }).join('') + '</span>' : '')
-              + '      </div>'
-              + '    </div>'
-              + (isOpen ? buildScientificDrawerHtml(step, false) : '')
-              + '    <div class="rm-card-foot">'
-              + '      <div class="rm-card-order">'
-              + (canReorder
-                  ? '<span class="rm-drag-handle" title="' + te('Drag to reorder') + '" aria-hidden="true">⋮⋮</span>'
-                    + '<button type="button" class="rm-ico-btn" data-rm-move="up" data-step-id="' + esc(step.id) + '" title="' + te('Move up') + '"' + (orderIndex <= 0 ? ' disabled' : '') + '>↑</button>'
-                    + '<button type="button" class="rm-ico-btn" data-rm-move="down" data-step-id="' + esc(step.id) + '" title="' + te('Move down') + '"' + (orderIndex >= steps.length - 1 ? ' disabled' : '') + '>↓</button>'
-                  : '')
-              + '      </div>'
-              + '      <div class="rm-card-acts">'
-              + '        <button type="button" class="btn sm rm-checkin-btn" data-rm-checkin="' + esc(step.id) + '">✅ ' + te('Check-in') + '</button>'
-              + '        <button type="button" class="btn sm" data-rm-edit="' + esc(step.id) + '">✏️ ' + te('Edit') + '</button>'
-              + '        <button type="button" class="btn sm rm-prompt-btn" data-rm-prompt="' + esc(step.id) + '">🤖 ' + te('Copy Agent Prompt') + '</button>'
-              + '        <button type="button" class="rm-ico-btn danger" data-rm-delete="' + esc(step.id) + '" title="' + te('Delete') + '" aria-label="' + te('Delete') + '">🗑</button>'
-              + '      </div>'
-              + '    </div>'
-              + '  </div>'
-              + '</article>';
+            var dateStr = step.target_date ? fmtShortMd(step.target_date) : '';
+            var itemCls = 'rm-plan-item is-' + meta.kind + (isOpen ? ' is-open' : '');
+            return '<li class="' + itemCls + '" data-step-id="' + esc(step.id) + '">'
+              + '  <button type="button" class="rm-plan-row" data-rm-toggle-card="' + esc(step.id) + '" aria-expanded="' + (isOpen ? 'true' : 'false') + '">'
+              + '    <span class="rm-plan-row-l">'
+              + '      <span class="rm-plan-idx">' + String(step.step_order).padStart(2, '0') + '</span>'
+              + '      <span class="rm-hum-step-dot is-' + meta.kind + '" aria-hidden="true">' + stepDotInner(meta.kind) + '</span>'
+              + '      <span class="rm-hum-step-status is-' + meta.kind + '">' + esc(meta.label) + '</span>'
+              + '    </span>'
+              + '    <span class="rm-plan-title">' + esc(step.title) + '</span>'
+              + '    <span class="rm-plan-row-r">'
+              + (dateStr ? '<span class="rm-hum-step-date">' + esc(dateStr) + '</span>' : '')
+              + '      <span class="rm-hum-step-chev' + (isOpen ? ' is-open' : '') + '" aria-hidden="true">' + CHEV_SVG + '</span>'
+              + '    </span>'
+              + '  </button>'
+              + (isOpen ? buildHumanStepDetailHtml(step, idx, steps.length) : '')
+              + '</li>';
           }).join('')
-        + '</div>';
+        + '</ol>';
     }
 
-    // 5. Expandable Plan Revisions Audit Section
-    var revBodyHtml = '';
-    if (state.revisionsOpen) {
-      if (!revisions.length) {
-        revBodyHtml = '<p class="muted" style="margin:6px 0 0">' + te('No plan change revisions recorded yet.') + '</p>';
-      } else {
-        revBodyHtml = '<ol class="rm-rev-list">'
-          + revisions.map(function (rev) {
-              var am = revActionMeta(rev.action);
-              var actorBadge = rev.actor_type === 'ai'
-                ? '<span class="memo-badge memo-src-ai">🤖 ' + esc(rev.actor_name || 'AI Agent') + '</span>'
-                : '<span class="memo-badge memo-src-human">👤 ' + esc(rev.actor_name || (isZh() ? '人工' : 'Human')) + '</span>';
-              return '<li class="rm-rev-item">'
-                + '  <div class="rm-rev-top">'
-                + '    <span class="rm-rev-action ' + am.cls + '">' + am.icon + ' ' + esc(am.label) + '</span>'
-                + '    ' + actorBadge
-                + '    <span class="rm-rev-time">' + esc(fmtDateTime(rev.created_at)) + '</span>'
-                + '  </div>'
-                + (rev.reason ? '<div class="rm-rev-reason"><b>' + te('Reason') + ':</b> ' + esc(rev.reason) + '</div>' : '')
-                + (rev.summary ? '<div class="rm-rev-summary">' + esc(rev.summary) + '</div>' : '')
-                + '</li>';
-            }).join('')
-          + '</ol>';
-      }
-    }
+    // 3. Default-Collapsed Engineering Drawer at Bottom
+    var drawerHtml = buildAgentDrawerHtml(profile, cadence, revisions);
 
-    var revisionsHtml = '<section class="panel rm-rev-panel" id="rmRevisionsPanel">'
-      + '  <button type="button" class="rm-rev-toggle-bar" id="rmRevBarToggle" aria-expanded="' + (state.revisionsOpen ? 'true' : 'false') + '">'
-      + '    <span class="rm-rev-bar-title">🕒 ' + te('Plan Revisions') + ' <span class="rm-rev-cnt">' + revisions.length + '</span></span>'
-      + '    <span class="rm-rev-bar-sub muted">' + te('Audit trail of every roadmap addition, edit, reorder, and check-in') + '</span>'
-      + '    <span class="rm-rev-caret">' + (state.revisionsOpen ? (te('Collapse') + ' ▴') : (te('Expand') + ' ▾')) + '</span>'
-      + '  </button>'
-      + (state.revisionsOpen ? '<div class="rm-rev-body">' + revBodyHtml + '</div>' : '')
-      + '</section>';
-
-    root.innerHTML = heroHtml + guardrailHtml + filterBarHtml + pipelineHtml + revisionsHtml;
+    root.innerHTML = '<div class="rm-single-wrap">'
+      + summaryHtml
+      + planHtml
+      + drawerHtml
+      + '</div>';
     bindFullViewEvents(root);
   }
 
@@ -1438,95 +1497,62 @@
     if (editProfBtn) editProfBtn.addEventListener('click', openProfileModal);
     var emptyProfBtn = root.querySelector('#rmEmptyStrategyBtn');
     if (emptyProfBtn) emptyProfBtn.addEventListener('click', openProfileModal);
+    var drawerProfBtn = root.querySelector('#rmDrawerEditProfileBtn');
+    if (drawerProfBtn) drawerProfBtn.addEventListener('click', openProfileModal);
     var guardBindBtn = root.querySelector('#rmGuardBindBtn');
     if (guardBindBtn) guardBindBtn.addEventListener('click', openProfileModal);
 
-    var toggleRev = function (scrollInto) {
-      state.revisionsOpen = !state.revisionsOpen;
-      renderFullView();
-      if (state.revisionsOpen && scrollInto) {
-        var p = document.getElementById('rmRevisionsPanel');
-        if (p) p.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-      }
-    };
-    var revTopBtn = root.querySelector('#rmToggleRevBtn');
-    if (revTopBtn) revTopBtn.addEventListener('click', function () { toggleRev(true); });
-    var revBarBtn = root.querySelector('#rmRevBarToggle');
-    if (revBarBtn) revBarBtn.addEventListener('click', function () { toggleRev(false); });
-
-    root.querySelectorAll('[data-rm-filter]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        state.filter = btn.dataset.rmFilter;
+    var engToggle = root.querySelector('#rmSiteEngToggle');
+    if (engToggle) {
+      engToggle.addEventListener('change', function () {
+        state.showEngineering = Boolean(engToggle.checked);
+        state.engineeringDrawerOpen = state.showEngineering;
         renderFullView();
       });
-    });
-    var clearF = root.querySelector('#rmClearFilterBtn');
-    if (clearF) clearF.addEventListener('click', function () { state.filter = 'all'; renderFullView(); });
+    }
 
-    // Click-to-expand scientific loop drawer on each card
+    var agentDrawer = root.querySelector('#rmAgentDrawer');
+    if (agentDrawer) {
+      agentDrawer.addEventListener('toggle', function () {
+        state.engineeringDrawerOpen = Boolean(agentDrawer.open);
+      });
+    }
+
+    root.querySelectorAll('[data-rm-step-agent]').forEach(function (det) {
+      det.addEventListener('toggle', function () {
+        state.stepAgentDetailsOpen[det.dataset.rmStepAgent] = Boolean(det.open);
+      });
+    });
+
+    var jumpBtn = root.querySelector('[data-rm-jump-step]');
+    if (jumpBtn) {
+      jumpBtn.addEventListener('click', function () {
+        var id = jumpBtn.dataset.rmJumpStep;
+        if (!id) return;
+        state.expandedCardIds[id] = true;
+        renderFullView();
+        var target = root.querySelector('[data-step-id="' + id.replace(/"/g, '') + '"]');
+        if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      });
+    }
+
     root.querySelectorAll('[data-rm-toggle-card]').forEach(function (el) {
-      var toggle = function (e) {
-        if (e && e.target && e.target.closest('button, a')) return;
+      el.addEventListener('click', function () {
         var id = el.dataset.rmToggleCard;
         state.expandedCardIds[id] = !state.expandedCardIds[id];
         renderFullView();
-      };
-      el.addEventListener('click', toggle);
-      el.addEventListener('keydown', function (e) {
-        if (e.key === 'Enter' || e.key === ' ') {
-          e.preventDefault();
-          toggle(null);
-        }
       });
     });
 
     bindSharedStepActions(root);
 
     root.querySelectorAll('[data-rm-move]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
+      btn.addEventListener('click', function (e) {
+        e.stopPropagation();
         var dir = btn.dataset.rmMove === 'up' ? -1 : 1;
         moveStepByOffset(btn.dataset.stepId, dir);
       });
     });
-
-    if (state.filter === 'all' && state.data && state.data.steps && state.data.steps.length > 1) {
-      root.querySelectorAll('.rm-item').forEach(function (item) {
-        item.addEventListener('dragstart', function (e) {
-          state.dragStepId = item.dataset.stepId;
-          item.classList.add('is-dragging');
-          if (e.dataTransfer) {
-            e.dataTransfer.effectAllowed = 'move';
-            e.dataTransfer.setData('text/plain', state.dragStepId);
-          }
-        });
-        item.addEventListener('dragend', function () {
-          state.dragStepId = null;
-          root.querySelectorAll('.rm-item').forEach(function (el) {
-            el.classList.remove('is-dragging', 'is-drop-before', 'is-drop-after');
-          });
-        });
-        item.addEventListener('dragover', function (e) {
-          if (!state.dragStepId || state.dragStepId === item.dataset.stepId) return;
-          e.preventDefault();
-          var rect = item.getBoundingClientRect();
-          var before = (e.clientY - rect.top) < rect.height / 2;
-          item.classList.toggle('is-drop-before', before);
-          item.classList.toggle('is-drop-after', !before);
-        });
-        item.addEventListener('dragleave', function () {
-          item.classList.remove('is-drop-before', 'is-drop-after');
-        });
-        item.addEventListener('drop', function (e) {
-          e.preventDefault();
-          var draggedId = state.dragStepId;
-          var targetId = item.dataset.stepId;
-          var before = item.classList.contains('is-drop-before');
-          item.classList.remove('is-drop-before', 'is-drop-after');
-          if (!draggedId || !targetId || draggedId === targetId) return;
-          reorderDrag(draggedId, targetId, before);
-        });
-      });
-    }
   }
 
   function findStep(stepId) {
