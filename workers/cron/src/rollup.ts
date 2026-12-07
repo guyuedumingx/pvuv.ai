@@ -62,7 +62,8 @@ export function selectRollupDaysForSite(
 export async function runHourlyRollup(env: Env, now = Date.now()): Promise<void> {
   const existing = await existingEventTables(env.DB);
   await ensurePartitionSchema(env, existing); // cheap + idempotent, every run
-  await backfillHotColumnsOnce(env);          // one-time; no-op after the first run
+  await backfillHotColumnsOnce(env);          // one-time (0012); no-op after first run
+  await backfillPerfColumnsOnce(env);         // one-time (0032); no-op after first run
   // A session is "closed" (no further interaction/leave can arrive) once it has
   // been idle past the session window — only then is "no page_leave" final.
   const idleCutoff = now - SESSION_IDLE_MS;
@@ -124,6 +125,8 @@ export async function backfillRollups(
   const now = opts?.now ?? Date.now();
   const idleCutoff = now - SESSION_IDLE_MS;
   const existing = await existingEventTables(db);
+  // Ensure existing partitions carry latest columns & covering partial indexes (0032)
+  await ensurePartitionSchema({ DB: db } as Env, existing);
 
   const validDays: Array<{ y: number; m0: number; d: number }> = [];
   if (opts?.days && opts.days.length > 0) {
@@ -279,6 +282,81 @@ async function backfillHotColumnsOnce(env: Env): Promise<void> {
   }
 }
 
+const PERF_BACKFILL_FLAG = 'rollup_perfcols_backfilled_v32';
+const PERF_BACKFILL_CURSOR = 'rollup_perfcols_cursor_v32';
+const PERF_BACKFILL_DAYS_PER_RUN = 25;
+
+/** One-time, resumable backfill for migration 0032: populates the additive
+ *  per-verdict UV, friction, 404, vitals columns on rollup_site_daily (marking
+ *  rollup_version = 2) and fills rollup_site_hourly for already-rolled-up days. */
+async function backfillPerfColumnsOnce(env: Env): Promise<void> {
+  let cursor: string;
+  try {
+    if (await readSetting(env.DB, PERF_BACKFILL_FLAG) === '1') return;
+    cursor = await readSetting(env.DB, PERF_BACKFILL_CURSOR) ?? '';
+  } catch { return; }
+
+  const existing = await existingEventTables(env.DB);
+  let rows: { results: Array<{ site_id: string; day: string; timezone: string }> };
+  try {
+    rows = await env.DB.prepare(`
+      SELECT r.site_id AS site_id, r.day AS day, COALESCE(s.timezone, 'UTC') AS timezone
+      FROM rollup_site_daily r LEFT JOIN sites s ON s.site_id = r.site_id
+      WHERE COALESCE(r.rollup_version, 0) < 2 AND r.site_id || '|' || r.day > ?
+      ORDER BY r.site_id, r.day LIMIT ?
+    `).bind(cursor, PERF_BACKFILL_DAYS_PER_RUN).all<{ site_id: string; day: string; timezone: string }>();
+  } catch {
+    return; // pre-0032 schema
+  }
+
+  for (const row of rows.results) {
+    const [y, m, d] = row.day.split('-').map(Number);
+    if (y && m && d) {
+      const span = localDaySpan(row.timezone || 'UTC', y, m - 1, d);
+      const tables = tablesForSpan(span.startTs, span.endTs, existing);
+      if (tables.length > 0) {
+        try {
+          const ev = eventSpan(
+            tables,
+            'site_id, ts, event, visitor_id, verdict, rage_count, dead_count, err_count, quick_back_count, http_status, lcp_ms, cls, inp_ms',
+            row.site_id,
+            span.startTs,
+            span.endTs,
+          );
+          await env.DB.batch([
+            env.DB.prepare(`
+              UPDATE rollup_site_daily SET
+                (uv_clean, uv_suspect, uv_bot, uv_crawler,
+                 rage_count, dead_count, err_count, quick_back_count, hits_404,
+                 lcp_sum, lcp_n, cls_sum, cls_n, inp_sum, inp_n, rollup_version) = (
+                  SELECT
+                    ${PERF_COLS_SQL}, 2
+                  FROM ${ev.sql}
+                )
+              WHERE site_id = ? AND day = ?
+            `).bind(...ev.binds, row.site_id, row.day),
+            ...hourlyRollupStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs),
+          ]);
+        } catch (err) {
+          console.error(`rollup: 0032 backfill failed for ${row.site_id} ${row.day}`, err);
+        }
+      } else {
+        await env.DB.prepare('UPDATE rollup_site_daily SET rollup_version = 2 WHERE site_id = ? AND day = ?')
+          .bind(row.site_id, row.day).run().catch(() => {});
+      }
+    }
+    cursor = `${row.site_id}|${row.day}`;
+  }
+
+  if (rows.results.length < PERF_BACKFILL_DAYS_PER_RUN) {
+    await writeSetting(env.DB, PERF_BACKFILL_FLAG, '1');
+    console.log('rollup: 0032 perf-column backfill complete');
+  } else {
+    await writeSetting(env.DB, PERF_BACKFILL_CURSOR, cursor);
+    console.log(`rollup: 0032 backfill progress → ${cursor}`);
+  }
+}
+
 /** All existing events_YYYYMM partitions. */
 export async function existingEventTables(db: D1Database): Promise<Set<string>> {
   const rows = await db
@@ -310,6 +388,54 @@ const HOT_TALLY_SQL =
    COALESCE(SUM(CASE WHEN event = 'pageview' AND (bot_flags & ${FLAG.ZERO_INTERACTION_NO_LEAVE}) != 0 THEN 1 ELSE 0 END), 0),
    COALESCE(SUM(CASE WHEN event = 'pageview' AND (bot_flags & ${FAKE_SEARCH_MASK}) != 0 THEN 1 ELSE 0 END), 0),
    COALESCE(SUM(CASE WHEN event = 'pageview' AND ${searchRefDomainSql('ref_domain')} THEN 1 ELSE 0 END), 0)`;
+
+/** Additive 0032 per-verdict UV, friction, 404, and Core Web Vitals sums —
+ *  shared between rollupSiteDay() and backfillPerfColumnsOnce(). */
+const PERF_COLS_SQL =
+  `COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'clean' THEN visitor_id END),
+   COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'suspect' THEN visitor_id END),
+   COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'bot' THEN visitor_id END),
+   COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'crawler' THEN visitor_id END),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(rage_count, 0) ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(dead_count, 0) ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(err_count, 0) ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(quick_back_count, 0) ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND (event = '404' OR http_status = 404) THEN 1 ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND lcp_ms > 0 AND lcp_ms < 60000 THEN lcp_ms ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND lcp_ms > 0 AND lcp_ms < 60000 THEN 1 ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND cls >= 0 AND cls < 10 THEN cls ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND cls >= 0 AND cls < 10 THEN 1 ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND inp_ms > 0 AND inp_ms < 60000 THEN inp_ms ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND inp_ms > 0 AND inp_ms < 60000 THEN 1 ELSE 0 END), 0)`;
+
+function hourlyRollupStmts(
+  db: D1Database,
+  tables: string[],
+  siteId: string,
+  day: string,
+  startTs: number,
+  endTs: number,
+): D1PreparedStatement[] {
+  const parts = tables.map(
+    (tb) => `SELECT site_id, ts, event, visitor_id, verdict FROM ${tb} WHERE site_id = ? AND ts >= ? AND ts < ?`,
+  );
+  const binds = tables.flatMap(() => [siteId, startTs, endTs]);
+  return [
+    db.prepare('DELETE FROM rollup_site_hourly WHERE site_id = ? AND day = ?').bind(siteId, day),
+    db.prepare(`
+      INSERT OR REPLACE INTO rollup_site_hourly
+        (site_id, day, hour, visitors, pageviews, conversions, bots)
+      SELECT site_id, ?,
+        MIN(23, MAX(0, CAST(((ts - ?) / 3600000) AS INTEGER))) AS hour,
+        COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict NOT IN ('bot','crawler') THEN visitor_id END),
+        COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0),
+        COALESCE(SUM(CASE WHEN event NOT IN (${RESERVED_EVENTS_SQL}) AND verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0),
+        COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict IN ('bot','crawler') THEN 1 ELSE 0 END), 0)
+      FROM (${parts.join(' UNION ALL ')})
+      GROUP BY site_id, hour
+    `).bind(day, startTs, ...binds),
+  ];
+}
 
 /** Row-value UPDATE that fills rollup_site_daily's four per-verdict engaged-
  *  pageview columns for one (site, day) in a single events↔sessions scan. Used
@@ -394,7 +520,10 @@ export async function rollupSiteDay(
   );
 
   // --- rollup_page_daily ---------------------------------------------------
-  const pageEv = eventSpan(tables, 'site_id, event, visitor_id, session_id, verdict, hostname, path, duration_ms', siteId, startTs, endTs);
+  const pageParts = tables.map(
+    (t) => `SELECT site_id, event, visitor_id, session_id, verdict, hostname, path, duration_ms FROM ${t} WHERE site_id = ? AND event IN ('pageview','page_leave','page_pulse') AND ts >= ? AND ts < ?`,
+  );
+  const pageBinds = tables.flatMap(() => [siteId, startTs, endTs]);
   stmts.push(db.prepare(`
     INSERT OR REPLACE INTO rollup_page_daily
       (site_id, day, hostname, path, pv, uv, sessions, bounces, total_duration_ms, pv_clean, uv_clean)
@@ -406,9 +535,9 @@ export async function rollupSiteDay(
       SUM(CASE WHEN event IN ('page_leave','page_pulse') THEN COALESCE(duration_ms, 0) ELSE 0 END),
       SUM(event = 'pageview' AND verdict NOT IN ('bot','crawler')),
       COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict NOT IN ('bot','crawler') THEN visitor_id END)
-    FROM ${pageEv.sql}
+    FROM (${pageParts.join(' UNION ALL ')})
     GROUP BY site_id, hostname, path
-  `).bind(day, ...pageEv.binds));
+  `).bind(day, ...pageBinds));
 
   // bounces: session-level, attributed to (hostname, entry_page); scoped to
   // this site + local day. Match hostname strictly — a NULL entry_host (only
@@ -456,12 +585,21 @@ export async function rollupSiteDay(
   `).bind(day, siteId, startTs, endTs));
 
   // --- rollup_site_daily ---------------------------------------------------
-  const siteEv = eventSpan(tables, 'site_id, event, visitor_id, session_id, verdict, revenue_usd, bot_flags, ref_domain', siteId, startTs, endTs);
+  const siteEv = eventSpan(
+    tables,
+    'site_id, event, visitor_id, session_id, verdict, revenue_usd, bot_flags, ref_domain, rage_count, dead_count, err_count, quick_back_count, http_status, lcp_ms, cls, inp_ms',
+    siteId,
+    startTs,
+    endTs,
+  );
   stmts.push(db.prepare(`
     INSERT OR REPLACE INTO rollup_site_daily
       (site_id, day, pv, uv, sessions, bounce_rate, avg_duration_ms, visit_duration_ms,
        bot_count, suspect_count, crawler_count, clean_count, conversions, revenue_usd,
-       dc_pv, zero_pv, fake_pv, search_ref_pv)
+       dc_pv, zero_pv, fake_pv, search_ref_pv,
+       uv_clean, uv_suspect, uv_bot, uv_crawler,
+       rage_count, dead_count, err_count, quick_back_count, hits_404,
+       lcp_sum, lcp_n, cls_sum, cls_n, inp_sum, inp_n, rollup_version)
     SELECT site_id, ?,
       SUM(event = 'pageview'),
       COUNT(DISTINCT CASE WHEN event = 'pageview' THEN visitor_id END),
@@ -476,7 +614,9 @@ export async function rollupSiteDay(
       COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN revenue_usd ELSE 0 END), 0),
       -- hot flag tallies (shared HOT_TALLY_SQL — mirrors the alerts scan). bot_flags
       -- already carries the zero-interaction bit set earlier in this same batch.
-      ${HOT_TALLY_SQL}
+      ${HOT_TALLY_SQL},
+      ${PERF_COLS_SQL},
+      2
     FROM ${siteEv.sql}
     GROUP BY site_id
   `).bind(day, ...siteEv.binds));
@@ -531,6 +671,11 @@ export async function rollupSiteDay(
     `).bind(startTs, endTs, siteId, day);
     await db.batch(stmts);
   }
+
+  // --- rollup_site_hourly (migration 0032): hourly buckets for fast street-summary ---
+  try {
+    await db.batch(hourlyRollupStmts(db, tables, siteId, day, startTs, endTs));
+  } catch { /* table optional prior to migration 0032 */ }
 
   // --- visitor_daily (migration 0023): clean daily visitor activity for fast retention ---
   try {

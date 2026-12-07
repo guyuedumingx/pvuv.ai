@@ -18,7 +18,7 @@ import { sitesStreetSummary, siteBriefing } from './street-queries';
 import { handleRevenueWebhook } from '../../../shared/revenue-webhook';
 import {
   authenticateRequest, assertScope, authorizeSiteCaller, callerSiteSqlFilter,
-  recordAgentAudit,
+  recordAgentAudit, isTransientDbError,
 } from './auth';
 import { handleMcpHttp } from './mcp-http';
 import { handleAgentRoutes } from './agent-routes';
@@ -43,7 +43,14 @@ export default {
     try {
       return await route(request, env);
     } catch (err) {
-      if (err instanceof ApiError) return json({ error: err.message }, err.status);
+      if (err instanceof ApiError) {
+        const extra: Record<string, string> | undefined = err.status === 503 ? { 'retry-after': '2' } : undefined;
+        return json({ error: err.message, ...(err.status === 503 ? { retryable: true } : {}) }, err.status, extra);
+      }
+      if (isTransientDbError(err)) {
+        console.error('api d1 overload', err);
+        return json({ error: 'database temporarily overloaded, retry shortly', retryable: true }, 503, { 'retry-after': '2' });
+      }
       console.error('api error', err);
       return json({ error: 'internal error' }, 500);
     }
@@ -131,9 +138,10 @@ async function route(request: Request, env: Env): Promise<Response> {
   // cross-site ranking (§14) — not site-scoped; server-side token only.
   if (url.pathname === '/v1/ranking') {
     await authorizeToken(request, env);
-    const period = parsePeriod(url.searchParams.get('period'), 'UTC');
+    const periodParam = url.searchParams.get('period');
+    const period = parsePeriod(periodParam, 'UTC');
     const limit = parseInt(url.searchParams.get('limit') ?? '100', 10);
-    return json(await ranking(env.DB, period, limit));
+    return json(await ranking(env.DB, period, limit, undefined, periodParam));
   }
 
   // site discovery — every programmatic client (MCP, CLI, integrations) needs
@@ -388,9 +396,9 @@ function parseFunnelSteps(raw: string | null): FunnelStep[] {
   } catch { return []; }
 }
 
-function json(data: unknown, status = 200): Response {
+function json(data: unknown, status = 200, extraHeaders?: Record<string, string>): Response {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...(extraHeaders ?? {}) },
   });
 }

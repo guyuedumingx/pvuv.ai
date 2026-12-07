@@ -15,7 +15,7 @@
 
 import {
   authenticateRequest, assertScope, authorizeSiteCaller, callerSiteSqlFilter,
-  recordAgentAudit, type AuthEnv, type CallerIdentity,
+  recordAgentAudit, isTransientDbError, type AuthEnv, type CallerIdentity,
 } from './auth';
 import {
   parsePeriod, siteTimezone, overview, realtime, timeseries, breakdown, quality,
@@ -1706,6 +1706,14 @@ export async function handleMcpHttp(
   try {
     caller = await authenticateRequest(request, env, now);
   } catch (err) {
+    if ((err instanceof ApiError && err.status >= 500) || isTransientDbError(err)) {
+      const msg = err instanceof ApiError ? err.message : 'database temporarily overloaded, retry shortly';
+      return mcpJsonResponse(
+        { jsonrpc: '2.0', id: null, error: { code: -32003, message: msg } },
+        503,
+        { 'retry-after': '2' },
+      );
+    }
     const msg = err instanceof ApiError ? err.message : 'auth required';
     return mcpJsonResponse(
       { jsonrpc: '2.0', id: null, error: { code: -32001, message: msg } },

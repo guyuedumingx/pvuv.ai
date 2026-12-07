@@ -22,6 +22,22 @@ import { ApiError } from './queries';
 /** Console session cookie name. */
 export const SESSION_COOKIE = '_pvc_s';
 
+/** Debounce interval for `last_used_at` telemetry writes on auth lookups so
+ *  bursty console / MCP requests do not generate write contention on D1. */
+export const LAST_USED_DEBOUNCE_MS = 5 * 60_000;
+
+/** True when an error reflects transient D1 overload/busy/network failure
+ *  rather than an invalid credential or missing optional schema. */
+export function isTransientDbError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /D1_ERROR|D1_RESET|D1_TIMEOUT|overloaded|too many resources|database is locked|SQLITE_BUSY|timed?\s*out|temporarily unavailable/i.test(msg);
+}
+
+function isMissingSchemaError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /no such table|no such column/i.test(msg);
+}
+
 export interface AuthEnv {
   DB: D1Database;
   HMAC_KEY: string;
@@ -69,26 +85,32 @@ async function resolveScopedAgentKey(
     name: string;
     scopes_json: string;
     site_ids_json: string | null;
+    last_used_at: number | null;
     expires_at: number | null;
     revoked_at: number | null;
   } | null = null;
   try {
     row = await db
       .prepare(
-        'SELECT id, owner_id, name, scopes_json, site_ids_json, expires_at, revoked_at FROM agent_api_keys WHERE key_hash = ?',
+        'SELECT id, owner_id, name, scopes_json, site_ids_json, last_used_at, expires_at, revoked_at FROM agent_api_keys WHERE key_hash = ?',
       )
       .bind(keyHash)
       .first();
-  } catch {
-    return null;
+  } catch (err) {
+    if (isMissingSchemaError(err)) return null;
+    // Never mask D1 overload / transient DB errors as 401 Unauthorized —
+    // doing so causes MCP clients to invalidate valid bearer tokens.
+    throw new ApiError(503, 'database temporarily overloaded, retry shortly');
   }
   if (!row) return null;
   if (row.revoked_at != null) return null;
   if (row.expires_at != null && row.expires_at <= now) return null;
 
-  try {
-    await db.prepare('UPDATE agent_api_keys SET last_used_at = ? WHERE id = ?').bind(now, row.id).run();
-  } catch { /* telemetry only */ }
+  if (row.last_used_at == null || now - row.last_used_at >= LAST_USED_DEBOUNCE_MS) {
+    try {
+      await db.prepare('UPDATE agent_api_keys SET last_used_at = ? WHERE id = ?').bind(now, row.id).run();
+    } catch { /* telemetry only */ }
+  }
 
   return {
     kind: 'agent_key',
@@ -111,20 +133,24 @@ async function resolveLegacyApiToken(
     owner_id: string;
     name: string;
     site_id: string | null;
+    last_used_at: number | null;
     revoked_at: number | null;
   } | null = null;
   try {
     row = await env.DB
-      .prepare('SELECT token_id, owner_id, name, site_id, revoked_at FROM api_tokens WHERE token_hash = ?')
+      .prepare('SELECT token_id, owner_id, name, site_id, last_used_at, revoked_at FROM api_tokens WHERE token_hash = ?')
       .bind(hash)
       .first();
-  } catch {
-    return null;
+  } catch (err) {
+    if (isMissingSchemaError(err)) return null;
+    throw new ApiError(503, 'database temporarily overloaded, retry shortly');
   }
   if (!row || row.revoked_at) return null;
-  try {
-    await env.DB.prepare('UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?').bind(now, row.token_id).run();
-  } catch { /* telemetry only */ }
+  if (row.last_used_at == null || now - row.last_used_at >= LAST_USED_DEBOUNCE_MS) {
+    try {
+      await env.DB.prepare('UPDATE api_tokens SET last_used_at = ? WHERE token_id = ?').bind(now, row.token_id).run();
+    } catch { /* telemetry only */ }
+  }
   return {
     kind: 'legacy_token',
     ownerId: row.owner_id,

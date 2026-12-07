@@ -784,10 +784,12 @@
       var s = d.summary || {};
       var apiBase = location.origin.replace(/^(https?:\/\/)(?:www|console|analytics)\./, '$1in.');
       var whUrl = d.webhook_url || (apiBase + '/v1/webhooks/revenue/' + C.site);
+      var fmtRpv = C.moneyCompact || C.money;
+      var fmtConv = C.pctCompact || function (x) { return ((x || 0) * 100).toFixed(2) + '%'; };
       var kpis = '<div class="cards cards-4" style="margin-bottom:14px">'
         + '<div class="card"><div class="v">' + C.money(s.revenue || 0) + '</div><div class="k">' + C.te('Revenue') + '</div></div>'
-        + '<div class="card"><div class="v">' + C.money(s.rpv || 0) + '</div><div class="k">' + C.te('RPV') + '</div><div class="h">' + C.te('Revenue per visitor') + '</div></div>'
-        + '<div class="card"><div class="v">' + C.fmt(s.paying_visitors || 0) + '</div><div class="k">' + C.te('Paying visitors') + '</div><div class="h">' + ((s.conversion_rate || 0) * 100).toFixed(2) + '% ' + C.te('conv.') + '</div></div>'
+        + '<div class="card"><div class="v">' + fmtRpv(s.rpv || 0) + '</div><div class="k">' + C.te('RPV') + '</div><div class="h">' + C.te('Revenue per visitor') + '</div></div>'
+        + '<div class="card"><div class="v">' + C.fmt(s.paying_visitors || 0) + '</div><div class="k">' + C.te('Paying visitors') + '</div><div class="h">' + fmtConv(s.conversion_rate || 0) + ' ' + C.te('conv.') + '</div></div>'
         + '<div class="card"><div class="v">' + C.fmt(s.orders || 0) + '</div><div class="k">' + C.te('Orders') + '</div><div class="h">AOV ' + C.money(s.aov || 0) + '</div></div>'
         + '</div>';
 

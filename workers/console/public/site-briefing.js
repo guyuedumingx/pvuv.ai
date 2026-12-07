@@ -206,16 +206,24 @@
   async function refresh() {
     if (!C) return;
     var seq = ++reqSeq;
-    try {
-      var res = await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/briefing?period=' + encodeURIComponent(C.getPeriod())));
-      if (!res.ok) return;
-      var data = await res.json();
-      if (seq !== reqSeq) return;
-      cachedBriefing = data;
-      updatePill(data);
-      var pop = document.getElementById('briefPop');
-      if (pop && !pop.hidden) renderDrawerBody(data);
-    } catch (e) { /* non-fatal */ }
+    var url = '/api/sites/' + encodeURIComponent(C.site) + '/briefing?period=' + encodeURIComponent(C.getPeriod());
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        var res = await C.guard(await fetch(url));
+        if (res.status === 503 && attempt === 0) {
+          await new Promise(function (r) { setTimeout(r, 900); });
+          continue;
+        }
+        if (!res.ok) return;
+        var data = await res.json();
+        if (seq !== reqSeq) return;
+        cachedBriefing = data;
+        updatePill(data);
+        var pop = document.getElementById('briefPop');
+        if (pop && !pop.hidden) renderDrawerBody(data);
+        return;
+      } catch (e) { return; }
+    }
   }
 
   function init(ctx) {

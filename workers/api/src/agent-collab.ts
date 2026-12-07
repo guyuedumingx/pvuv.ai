@@ -115,9 +115,10 @@ export async function getSiteDiagnosisBundle(
   const period = parsePeriod(periodToken || '7d', tz, now);
   const domains = parseDomainsSafe(meta.allowed_domains);
 
-  const [ov, brief, fr, vt, th, p404, anns, savedFunnels, activeOpts] = await Promise.all([
+  // Compute core diagnostics ONCE, then synthesize briefing reusing ov/fr/vt/p404
+  // (eliminates duplicating overview + friction + vitals + 404 scans in parallel!).
+  const [ov, fr, vt, th, p404, anns, savedFunnels, activeOpts] = await Promise.all([
     overview(db, siteId, period, [], true),
-    siteBriefing(db, { site_id: siteId, name: meta.name, allowed_domains: meta.allowed_domains }, period),
     frictionDiagnostics(db, siteId, period, []),
     vitals(db, siteId, period, []),
     trackingHealth(db, siteId, period),
@@ -130,6 +131,12 @@ export async function getSiteDiagnosisBundle(
       .catch(() => [] as Array<{ funnel_id: string; name: string; steps: string }>),
     listOptimizationItems(db, siteId, { activeOnly: true, limit: 20 }),
   ]);
+  const brief = await siteBriefing(
+    db,
+    { site_id: siteId, name: meta.name, allowed_domains: meta.allowed_domains },
+    period,
+    { ov, fr, vt, p404Bd: p404 },
+  );
 
   // Evaluate primary saved funnel to surface the biggest drop-off step
   let biggestFunnelDropoff: Record<string, unknown> | null = null;
