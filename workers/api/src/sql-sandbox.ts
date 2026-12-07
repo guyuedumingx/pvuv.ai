@@ -70,6 +70,9 @@ const ALLOWED_REAL_TABLES = new Set([
   'saved_segments',
   'backup_snapshots',
   'site_memos',
+  'site_roadmap_profiles',
+  'site_roadmap_steps',
+  'site_roadmap_revisions',
 ]);
 
 /** Friendly aliases mapped to canonical real tables (or virtual `events`). */
@@ -640,6 +643,24 @@ export async function getSchemaCatalog(db: D1Database, siteId: string) {
         kind: 'table',
         description: 'Per-site change logs (entry_type="log") and reusable site knowledge cards (entry_type="knowledge").',
         columns: ['id', 'entry_type', 'title', 'body', 'category', 'author_type', 'author_name', 'version', 'url', 'tags (JSON)', 'occurred_at', 'pinned', 'annotation_id', 'created_at', 'updated_at'],
+      },
+      {
+        name: 'site_roadmap_profiles',
+        kind: 'table',
+        description: 'Per-site roadmap North Star goal, core positioning guardrail, owner agent, and plan version.',
+        columns: ['site_id', 'north_star_goal', 'core_positioning', 'owner_agent', 'plan_version', 'created_at', 'updated_at'],
+      },
+      {
+        name: 'site_roadmap_steps',
+        kind: 'table',
+        description: 'Ordered per-site iteration milestones with target metric, target date, status, actual result, and linked memo.',
+        columns: ['id', 'site_id', 'step_order', 'phase', 'category', 'title', 'description', 'target_metric', 'target_date', 'status', 'actual_result', 'achieved_at', 'linked_memo_id', 'source', 'assigned_agent', 'created_by_type', 'created_by_name', 'created_at', 'updated_at'],
+      },
+      {
+        name: 'site_roadmap_revisions',
+        kind: 'table',
+        description: 'Audit trail of all roadmap plan changes (who, when, action, reason, summary).',
+        columns: ['id', 'site_id', 'step_id', 'action', 'actor_type', 'actor_name', 'reason', 'summary', 'created_at'],
       },
       {
         name: 'funnels',

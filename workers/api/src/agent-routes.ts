@@ -40,6 +40,15 @@ import {
   parseLifecycleTarget,
   setSiteLifecycleStatus,
 } from './site-lifecycle';
+import {
+  getRoadmapsOverview,
+  getSiteRoadmap,
+  upsertSiteRoadmapProfile,
+  createRoadmapStep,
+  updateRoadmapStep,
+  reorderRoadmapSteps,
+  deleteRoadmapStep,
+} from './site-roadmaps';
 import { ApiError } from './queries';
 
 export interface AgentRouteEnv extends AuthEnv {
@@ -578,6 +587,132 @@ export async function handleAgentRoutes(
       const deleted = await deleteSiteMemo(db, siteId, memoId);
       await recordAgentAudit(db, caller, 'api:delete_site_memo', siteId, `deleted ${memoId}`, 'ok', now);
       return json(deleted);
+    }
+
+    return json({ error: 'method not allowed' }, 405);
+  }
+
+  // 6g. Site Roadmaps (portfolio overview + single-site strategy, milestone steps, reorder & revisions)
+  if (sub === '/roadmaps/overview') {
+    if (request.method !== 'GET') return json({ error: 'method not allowed' }, 405);
+    const caller = await authenticateRequest(request, env, now);
+    assertScope(caller, 'read');
+    return json(
+      await getRoadmapsOverview(
+        db,
+        caller,
+        {
+          lifecycle_status: url.searchParams.get('lifecycle_status'),
+          only_overdue: url.searchParams.get('only_overdue'),
+        },
+        now,
+      ),
+    );
+  }
+
+  const roadmapMatch = sub.match(
+    /^\/sites\/([A-Za-z0-9_-]{3,24})\/roadmap(?:\/(profile|steps|reorder)(?:\/([A-Za-z0-9_-]{4,48}))?)?$/,
+  );
+  if (roadmapMatch) {
+    const [, siteId, subRes, stepId] = roadmapMatch;
+    const caller = await authenticateRequest(request, env, now);
+    const isHumanCaller = caller.kind === 'session';
+    const actorDefaults = {
+      actor_type: (isHumanCaller ? 'human' : 'ai') as 'human' | 'ai',
+      actor_name: isHumanCaller ? 'Owner' : caller.keyName || 'AI Agent',
+    };
+
+    if (!subRes && request.method === 'GET') {
+      await authorizeSiteCaller(db, caller, siteId, 'read');
+      const incRevRaw = url.searchParams.get('include_revisions');
+      const includeRevisions = incRevRaw === null ? true : !(incRevRaw === '0' || incRevRaw.toLowerCase() === 'false');
+      return json(await getSiteRoadmap(db, siteId, { include_revisions: includeRevisions }, now));
+    }
+
+    if (subRes === 'profile' && !stepId && (request.method === 'PUT' || request.method === 'PATCH')) {
+      await authorizeSiteCaller(db, caller, siteId, 'annotate');
+      const body = await readJsonBody(request);
+      const res = await upsertSiteRoadmapProfile(db, siteId, body, actorDefaults, now);
+      await recordAgentAudit(
+        db,
+        caller,
+        'api:upsert_roadmap_profile',
+        siteId,
+        `Plan v${res.profile.plan_version} ${res.revision.reason || res.revision.summary}`.slice(0, 240),
+        'ok',
+        now,
+      );
+      return json(res);
+    }
+
+    if (subRes === 'steps' && !stepId && request.method === 'POST') {
+      await authorizeSiteCaller(db, caller, siteId, 'annotate');
+      const body = await readJsonBody(request);
+      const res = await createRoadmapStep(db, siteId, body, actorDefaults, now);
+      await recordAgentAudit(
+        db,
+        caller,
+        'api:create_roadmap_step',
+        siteId,
+        `${res.step.id} #${res.step.step_order} ${res.step.title}`.slice(0, 240),
+        'ok',
+        now,
+      );
+      return json(res, 201);
+    }
+
+    if (subRes === 'steps' && stepId && (request.method === 'PATCH' || request.method === 'PUT')) {
+      await authorizeSiteCaller(db, caller, siteId, 'annotate');
+      const body = await readJsonBody(request);
+      const res = await updateRoadmapStep(db, siteId, stepId, body, actorDefaults, now);
+      await recordAgentAudit(
+        db,
+        caller,
+        'api:update_roadmap_step',
+        siteId,
+        `${stepId} [${res.step.status}] ${res.revision.summary}`.slice(0, 240),
+        'ok',
+        now,
+      );
+      return json(res);
+    }
+
+    if (subRes === 'steps' && stepId && request.method === 'DELETE') {
+      await authorizeSiteCaller(db, caller, siteId, 'annotate');
+      const body = await readJsonBody(request).catch(() => ({} as Record<string, unknown>));
+      const input: Record<string, unknown> = {
+        ...body,
+        ...(body.reason === undefined && url.searchParams.has('reason') ? { reason: url.searchParams.get('reason') } : {}),
+        ...(body.actor_type === undefined && url.searchParams.has('actor_type') ? { actor_type: url.searchParams.get('actor_type') } : {}),
+        ...(body.actor_name === undefined && url.searchParams.has('actor_name') ? { actor_name: url.searchParams.get('actor_name') } : {}),
+      };
+      const res = await deleteRoadmapStep(db, siteId, stepId, input, actorDefaults, now);
+      await recordAgentAudit(
+        db,
+        caller,
+        'api:delete_roadmap_step',
+        siteId,
+        `deleted ${stepId}: ${res.revision.reason || res.revision.summary}`.slice(0, 240),
+        'ok',
+        now,
+      );
+      return json(res);
+    }
+
+    if (subRes === 'reorder' && !stepId && request.method === 'POST') {
+      await authorizeSiteCaller(db, caller, siteId, 'annotate');
+      const body = await readJsonBody(request);
+      const res = await reorderRoadmapSteps(db, siteId, body, actorDefaults, now);
+      await recordAgentAudit(
+        db,
+        caller,
+        'api:reorder_roadmap_steps',
+        siteId,
+        res.revision.summary.slice(0, 240),
+        'ok',
+        now,
+      );
+      return json(res);
     }
 
     return json({ error: 'method not allowed' }, 405);

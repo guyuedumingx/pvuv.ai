@@ -104,6 +104,10 @@
           <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="2" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="2" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/><rect x="9" y="9" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.5"/></svg>
           <span data-i18n="Card View">Card View</span>
         </button>
+        <button type="button" role="tab" id="btnViewRoadmaps" data-view="roadmaps" aria-selected="false">
+          <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="3.2" cy="8" r="1.9" stroke="currentColor" stroke-width="1.5"/><circle cx="8" cy="8" r="1.9" fill="currentColor"/><circle cx="12.8" cy="8" r="1.9" stroke="currentColor" stroke-width="1.5"/><path d="M5.1 8h1M9.9 8h1" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+          <span data-i18n="Roadmaps">Roadmaps</span>
+        </button>
       </div>
     </div>
     <div class="toolbar">
@@ -158,6 +162,7 @@
 
   <div id="sites"><p class="loading" data-i18n="loading…">loading…</p></div>
   <div id="streetRoot" hidden></div>
+  <div id="roadmapsRoot" hidden></div>
   <section id="sandboxSection" class="lifecycle-section is-sandbox" hidden></section>
   <section id="parkedSection" class="lifecycle-section is-parked" hidden></section>
 
@@ -319,6 +324,7 @@
 
 <script src="/town-core.js?v=2.1"></script>
 <script src="/street-view.js?v=2.3"></script>
+<script src="/sites-roadmaps.js"></script>
 <script src="/agent-collab.js"></script>
 <script>
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -397,27 +403,41 @@ const demoSitesTarget = (() => {
   } catch { return 0; }
 })();
 
-// Dual-mode view state: 'street' (Site Town 2.0 default) | 'reports' (Card View)
+// Tri-mode view state: 'street' (Site Town 2.0 default) | 'reports' (Card View) | 'roadmaps' (Portfolio Roadmaps)
 let activeView = (() => {
   const h = (location.hash || '').replace(/^#/, '').toLowerCase();
-  if (h === 'street' || h === 'reports') return h;
+  if (h === 'street' || h === 'reports' || h === 'roadmaps') return h;
   if (demoSitesTarget > 0) return 'street';
   try {
     const saved = localStorage.getItem('pvuv.sitesView');
-    if (saved === 'street' || saved === 'reports') return saved;
+    if (saved === 'street' || saved === 'reports' || saved === 'roadmaps') return saved;
   } catch { /* ignore */ }
   return 'street';
 })();
 
 function syncViewUI() {
   const isStreet = activeView === 'street';
-  document.getElementById('btnViewReports').classList.toggle('active', !isStreet);
-  document.getElementById('btnViewReports').setAttribute('aria-selected', String(!isStreet));
+  const isReports = activeView === 'reports';
+  const isRoadmaps = activeView === 'roadmaps';
+  document.getElementById('btnViewReports').classList.toggle('active', isReports);
+  document.getElementById('btnViewReports').setAttribute('aria-selected', String(isReports));
   document.getElementById('btnViewStreet').classList.toggle('active', isStreet);
   document.getElementById('btnViewStreet').setAttribute('aria-selected', String(isStreet));
-  document.getElementById('sites').hidden = isStreet;
+  const rmBtn = document.getElementById('btnViewRoadmaps');
+  if (rmBtn) {
+    rmBtn.classList.toggle('active', isRoadmaps);
+    rmBtn.setAttribute('aria-selected', String(isRoadmaps));
+  }
+  document.getElementById('sites').hidden = !isReports;
   document.getElementById('streetRoot').hidden = !isStreet;
-  document.getElementById('sortSites').hidden = isStreet;
+  const rmRoot = document.getElementById('roadmapsRoot');
+  if (rmRoot) rmRoot.hidden = !isRoadmaps;
+  document.getElementById('sortSites').hidden = !isReports;
+  if (isRoadmaps) {
+    document.getElementById('sandboxSection').hidden = true;
+    document.getElementById('parkedSection').hidden = true;
+    document.getElementById('rankingSection').hidden = true;
+  }
   const mainEl = document.querySelector('main');
   if (mainEl) mainEl.classList.toggle('town-wide', isStreet);
   const flyPop = document.getElementById('searchFlyPop');
@@ -426,11 +446,19 @@ function syncViewUI() {
 }
 
 function setViewMode(mode) {
-  if (mode !== 'reports' && mode !== 'street') return;
+  if (mode !== 'reports' && mode !== 'street' && mode !== 'roadmaps') return;
   activeView = mode;
   try { localStorage.setItem('pvuv.sitesView', mode); } catch { /* ignore */ }
   syncViewUI();
+  if (mode === 'roadmaps') {
+    if (window.PVSitesRoadmaps) {
+      window.PVSitesRoadmaps.setSearchQuery(document.getElementById('searchSites').value || '');
+      window.PVSitesRoadmaps.load(false);
+    }
+    return;
+  }
   renderSites();
+  renderRanking();
   if (mode === 'street' && cachedSites.length && streetDataPeriod !== activePeriod) {
     loadStreetSummary();
   }
@@ -441,7 +469,7 @@ document.querySelectorAll('#viewSwitcher button[data-view]').forEach((btn) => {
 });
 window.addEventListener('hashchange', () => {
   const h = (location.hash || '').replace(/^#/, '').toLowerCase();
-  if (h === 'street' || h === 'reports') setViewMode(h);
+  if (h === 'street' || h === 'reports' || h === 'roadmaps') setViewMode(h);
 });
 syncViewUI();
 
@@ -601,6 +629,11 @@ document.getElementById('searchSites').addEventListener('input', (e) => {
     const q = (e.target.value || '').trim();
     const matched = window.PVStreet.setSearchQuery(q);
     updateTownSearchDropdown(q, matched);
+    return;
+  }
+  if (activeView === 'roadmaps' && window.PVSitesRoadmaps) {
+    closeSearchFlyPop();
+    window.PVSitesRoadmaps.setSearchQuery(e.target.value || '');
     return;
   }
   closeSearchFlyPop();
@@ -899,6 +932,7 @@ function siteCardHtml(s, now) {
           ${lc === 'sandbox' ? `<button type="button" class="menu-item" data-act="park" data-id="${esc(s.site_id)}">💤 <span>${te('Switch to parked')}</span></button>` : ''}
           ${lc === 'parked' ? `<button type="button" class="menu-item" data-act="sandbox" data-id="${esc(s.site_id)}">🧪 <span>${te('Switch to sandbox')}</span></button>` : ''}
           ${lc !== 'active' ? '<div class="menu-sep"></div>' : ''}
+          <a class="menu-item" href="/site.html?id=${encodeURIComponent(s.site_id)}#roadmap">🗺️ <span>${te('Roadmap')}</span></a>
           <a class="menu-item" href="/site.html?id=${encodeURIComponent(s.site_id)}#memos">📝 <span>${te('Memos')}</span></a>
           <button type="button" class="menu-item" data-act="embed" data-id="${esc(s.site_id)}">&lt;/&gt; <span>${te('Embed code')}</span></button>
           <button type="button" class="menu-item" data-act="share" data-id="${esc(s.site_id)}">🔗 <span>${te('Share link')}</span></button>
@@ -1052,6 +1086,12 @@ function renderLifecycleSections() {
 }
 
 function renderSites() {
+  if (activeView === 'roadmaps') {
+    document.getElementById('sandboxSection').hidden = true;
+    document.getElementById('parkedSection').hidden = true;
+    if (window.PVSitesRoadmaps) window.PVSitesRoadmaps.load(false);
+    return;
+  }
   if (activeView === 'street') {
     renderStreetView();
     return;
@@ -1280,6 +1320,7 @@ async function loadSites() {
 
 function renderRanking() {
   const sec = document.getElementById('rankingSection');
+  if (activeView === 'roadmaps') { sec.hidden = true; return; }
   const sWrap = document.getElementById('rankingSandboxWrap');
   const sCnt = document.getElementById('rankingSandboxCount');
   const sChk = document.getElementById('rankingShowSandbox');
@@ -1694,6 +1735,7 @@ window.PVI18N.applyStatic();
 document.addEventListener('pvuv:lang', () => {
   window.PVI18N.applyStatic();
   renderSites();
+  if (window.PVSitesRoadmaps) window.PVSitesRoadmaps.rerender();
   loadRanking();
   loadAiSettings();
   loadCfSettings();
@@ -1701,6 +1743,7 @@ document.addEventListener('pvuv:lang', () => {
 
 loadUserTz();
 loadSites();
+if (activeView === 'roadmaps' && window.PVSitesRoadmaps) window.PVSitesRoadmaps.load(false);
 loadRanking();
 loadHomeSettings();
 loadAiSettings();

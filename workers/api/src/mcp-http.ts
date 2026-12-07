@@ -47,6 +47,18 @@ import {
   SITE_LIFECYCLE_STATUSES,
   buildLifecycleWhereClause, normalizeSiteLifecycle, parseLifecycleTarget, setSiteLifecycleStatus,
 } from './site-lifecycle';
+import {
+  ROADMAP_CATEGORIES,
+  ROADMAP_STATUSES,
+  ROADMAP_ACTOR_TYPES,
+  getRoadmapsOverview,
+  getSiteRoadmap,
+  upsertSiteRoadmapProfile,
+  createRoadmapStep,
+  updateRoadmapStep,
+  reorderRoadmapSteps,
+  deleteRoadmapStep,
+} from './site-roadmaps';
 import type { AgentScope } from '../../../shared/agent-keys';
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
@@ -696,6 +708,157 @@ export const REMOTE_MCP_TOOLS: McpToolDef[] = [
       required: ['site_id', 'memo_id'],
     },
   },
+  {
+    name: 'get_roadmap_overview',
+    description: 'Portfolio-wide Site Roadmaps overview across all accessible sites: North Star goals, plan versions, compact ordered milestone pipelines, completion progress, current execution step, next due target, overdue counts, and lifecycle status (active | sandbox | parked).',
+    requiredScope: 'read',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lifecycle_status: {
+          type: 'string',
+          enum: ['all', ...SITE_LIFECYCLE_STATUSES],
+          description: 'Filter sites by lifecycle_status: "all" (default) | "active" | "sandbox" | "parked"',
+        },
+        only_overdue: {
+          type: 'boolean',
+          description: 'When true, return only sites that currently have at least one overdue roadmap step (default false)',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_site_roadmap',
+    description: 'Read the full Single-Source-of-Truth Roadmap for one site: strategic profile (north_star_goal, core_positioning, owner_agent, plan_version), ordered milestone steps (1..N) with target metrics/dates, overdue flags, verification actual_result & linked release memo, summary stats, and recent plan change audit revisions.',
+    requiredScope: 'read',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        include_revisions: {
+          type: 'boolean',
+          description: 'Include latest 30 change-audit revisions (default true)',
+        },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'upsert_site_roadmap_profile',
+    description: 'Set or update a site roadmap strategic profile (north_star_goal, core_positioning guardrail, owner_agent). Automatically increments plan_version and logs an audit revision with reason. Requires `annotate` scope.',
+    requiredScope: 'annotate',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        north_star_goal: { type: 'string', description: 'Primary North Star goal for this site (max 600 chars)' },
+        core_positioning: { type: 'string', description: 'Core positioning & strategic focus guardrail to prevent ad-hoc drift (max 1200 chars)' },
+        owner_agent: { type: 'string', description: 'Coordinator / owner agent responsible for steering this site (default "云端管家")' },
+        reason: { type: 'string', description: 'Reason for updating the site roadmap strategy (recorded in audit revisions)' },
+        actor_type: { type: 'string', enum: [...ROADMAP_ACTOR_TYPES], description: 'Actor type: "ai" (default via MCP) or "human"' },
+        actor_name: { type: 'string', description: 'Display name of actor/agent performing the change' },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'create_roadmap_step',
+    description: 'Append or insert a sequential milestone step into a site roadmap (automatically normalizes step_order 1..N, bumps plan_version, and records an audit revision). Requires `annotate` scope.',
+    requiredScope: 'annotate',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        title: { type: 'string', description: 'Concise milestone title (required, max 200 chars)' },
+        description: { type: 'string', description: 'Detailed deliverables & acceptance criteria (supports Markdown, max 40000 chars)' },
+        phase: { type: 'string', description: 'Stage label, e.g. 冷启动 | 流量验证 | 转化优化 | 长尾扩张 | 矩阵复利' },
+        category: { type: 'string', enum: [...ROADMAP_CATEGORIES], description: 'Step category: product (default) | seo | content | monetization | growth | ops | tech' },
+        target_metric: { type: 'string', description: 'Clear quantitative acceptance goal, e.g. "GSC 日点击 >= 50" or "完成上线且 0 报错"' },
+        target_date: { type: 'string', description: 'Target completion date in YYYY-MM-DD format' },
+        status: { type: 'string', enum: [...ROADMAP_STATUSES], description: 'Initial status: planned (default) | in_progress | achieved | partial | missed | blocked | skipped' },
+        step_order: { type: 'integer', minimum: 1, description: 'Optional 1-based insertion index; omit to append at the end' },
+        source: { type: 'string', description: 'Origin of this step, e.g. "既定主线" | "竞品拆解调整: xxx" | "主人调整"' },
+        assigned_agent: { type: 'string', description: 'Execution agent assigned to this step' },
+        actual_result: { type: 'string', description: 'Optional actual verification outcome if already evaluated' },
+        linked_memo_id: { type: 'string', description: 'Optional site_memos.id linked to this step' },
+        reason: { type: 'string', description: 'Reason for adding/inserting this plan step (recorded in audit revisions)' },
+        actor_type: { type: 'string', enum: [...ROADMAP_ACTOR_TYPES], description: 'Actor type: "ai" (default via MCP) or "human"' },
+        actor_name: { type: 'string', description: 'Display name of actor/agent adding this step' },
+      },
+      required: ['site_id', 'title'],
+    },
+  },
+  {
+    name: 'update_roadmap_step',
+    description: 'Edit a roadmap step, advance its status, or record verification check-in results (`actual_result`, `achieved_at`, `linked_memo_id`). Auto-sets `achieved_at` when transitioning to `achieved` or `partial`. Always bumps plan_version and logs an audit revision. Requires `annotate` scope.',
+    requiredScope: 'annotate',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        step_id: { type: 'string', description: 'Roadmap step ID (rm_...) to update' },
+        title: { type: 'string', description: 'Updated step title' },
+        description: { type: 'string', description: 'Updated Markdown deliverables & criteria' },
+        phase: { type: 'string', description: 'Updated stage label' },
+        category: { type: 'string', enum: [...ROADMAP_CATEGORIES] },
+        target_metric: { type: 'string', description: 'Updated quantitative acceptance target' },
+        target_date: { type: 'string', description: 'Updated target date YYYY-MM-DD (pass empty string "" to clear)' },
+        status: { type: 'string', enum: [...ROADMAP_STATUSES], description: 'Updated verification status' },
+        actual_result: { type: 'string', description: 'Actual verification outcome and measured metrics' },
+        achieved_at: { type: 'number', description: 'Optional verification timestamp (epoch ms); auto-populated on achieved/partial if omitted' },
+        linked_memo_id: { type: 'string', description: 'Linked site_memos.id release memo (pass empty string "" to unlink)' },
+        source: { type: 'string', description: 'Updated plan source label' },
+        assigned_agent: { type: 'string', description: 'Updated execution agent' },
+        step_order: { type: 'integer', minimum: 1, description: 'Optional new 1-based position (re-normalizes 1..N)' },
+        reason: { type: 'string', description: 'Reason for editing or checking in this step (recorded in audit revisions)' },
+        actor_type: { type: 'string', enum: [...ROADMAP_ACTOR_TYPES], description: 'Actor type: "ai" (default via MCP) or "human"' },
+        actor_name: { type: 'string', description: 'Display name of actor/agent making this update' },
+      },
+      required: ['site_id', 'step_id'],
+    },
+  },
+  {
+    name: 'reorder_roadmap_steps',
+    description: 'Atomically reorder all roadmap steps for a site into contiguous 1..N sequence by providing the complete ordered `step_ids` array. Automatically bumps plan_version and records a `steps_reordered` audit revision. Requires `annotate` scope.',
+    requiredScope: 'annotate',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        step_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          description: 'Complete ordered list of all roadmap step IDs for this site',
+        },
+        reason: { type: 'string', description: 'Reason for reordering the roadmap steps' },
+        actor_type: { type: 'string', enum: [...ROADMAP_ACTOR_TYPES], description: 'Actor type: "ai" (default via MCP) or "human"' },
+        actor_name: { type: 'string', description: 'Display name of actor/agent performing the reorder' },
+      },
+      required: ['site_id', 'step_ids'],
+    },
+  },
+  {
+    name: 'delete_roadmap_step',
+    description: 'Delete a roadmap step by step_id, re-compress remaining step_order to 1..N, bump plan_version, and record a `step_deleted` audit revision with reason. Requires `annotate` scope.',
+    requiredScope: 'annotate',
+    audited: true,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...SITE_PROP,
+        step_id: { type: 'string', description: 'Roadmap step ID (rm_...) to delete' },
+        reason: { type: 'string', description: 'Reason for deleting this step (recorded in audit revisions)' },
+        actor_type: { type: 'string', enum: [...ROADMAP_ACTOR_TYPES], description: 'Actor type: "ai" (default via MCP) or "human"' },
+        actor_name: { type: 'string', description: 'Display name of actor/agent deleting this step' },
+      },
+      required: ['site_id', 'step_id'],
+    },
+  },
 ];
 
 const TOOL_MAP = new Map(REMOTE_MCP_TOOLS.map((t) => [t.name, t]));
@@ -1219,6 +1382,96 @@ export async function executeMcpTool(
         const memoId = String(args.memo_id ?? '').trim();
         if (!memoId) throw new ApiError(400, 'memo_id is required');
         result = await deleteSiteMemo(db, siteId, memoId);
+        break;
+      }
+
+      case 'get_roadmap_overview': {
+        result = await getRoadmapsOverview(
+          db,
+          caller,
+          {
+            lifecycle_status: args.lifecycle_status,
+            only_overdue: args.only_overdue,
+          },
+          now,
+        );
+        break;
+      }
+
+      case 'get_site_roadmap': {
+        const { siteId } = await authSite();
+        result = await getSiteRoadmap(
+          db,
+          siteId,
+          { include_revisions: args.include_revisions !== false },
+          now,
+        );
+        break;
+      }
+
+      case 'upsert_site_roadmap_profile': {
+        const { siteId } = await authSite();
+        result = await upsertSiteRoadmapProfile(
+          db,
+          siteId,
+          args,
+          { actor_type: 'ai', actor_name: caller.keyName || 'AI Agent' },
+          now,
+        );
+        break;
+      }
+
+      case 'create_roadmap_step': {
+        const { siteId } = await authSite();
+        result = await createRoadmapStep(
+          db,
+          siteId,
+          args,
+          { actor_type: 'ai', actor_name: caller.keyName || 'AI Agent' },
+          now,
+        );
+        break;
+      }
+
+      case 'update_roadmap_step': {
+        const { siteId } = await authSite();
+        const stepId = String(args.step_id ?? '').trim();
+        if (!stepId) throw new ApiError(400, 'step_id is required');
+        result = await updateRoadmapStep(
+          db,
+          siteId,
+          stepId,
+          args,
+          { actor_type: 'ai', actor_name: caller.keyName || 'AI Agent' },
+          now,
+        );
+        break;
+      }
+
+      case 'reorder_roadmap_steps': {
+        const { siteId } = await authSite();
+        result = await reorderRoadmapSteps(
+          db,
+          siteId,
+          args,
+          { actor_type: 'ai', actor_name: caller.keyName || 'AI Agent' },
+          now,
+        );
+        break;
+      }
+
+      case 'delete_roadmap_step': {
+        const { siteId } = await authSite();
+        const stepId = String(args.step_id ?? '').trim();
+        if (!stepId) throw new ApiError(400, 'step_id is required');
+        result = await deleteRoadmapStep(
+          db,
+          siteId,
+          stepId,
+          args,
+          { actor_type: 'ai', actor_name: caller.keyName || 'AI Agent' },
+          now,
+        );
         break;
       }
 

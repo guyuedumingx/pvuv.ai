@@ -507,6 +507,130 @@ export const TOOLS = [
       required: ['site_id', 'memo_id'],
     },
   },
+  {
+    name: 'get_roadmap_overview',
+    description: 'Portfolio-wide Site Roadmaps overview across all accessible sites: North Star goals, milestone pipelines, progress stats, current step, next due target, and overdue counts.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        lifecycle_status: { type: 'string', enum: ['all', 'active', 'sandbox', 'parked'], description: 'Filter by site lifecycle status (default "all")' },
+        only_overdue: { type: 'boolean', description: 'Return only sites with overdue roadmap steps (default false)' },
+      },
+    },
+  },
+  {
+    name: 'get_site_roadmap',
+    description: 'Read the full Single-Source-of-Truth Roadmap for one site: profile, ordered steps (1..N), target metrics/dates, verification results, stats, and recent plan revisions.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg,
+        include_revisions: { type: 'boolean', description: 'Include latest 30 plan change revisions (default true)' },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'upsert_site_roadmap_profile',
+    description: 'Update a site roadmap North Star goal, core positioning guardrail, and owner agent (bumps plan_version and logs revision; requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg,
+        north_star_goal: { type: 'string' },
+        core_positioning: { type: 'string' },
+        owner_agent: { type: 'string' },
+        reason: { type: 'string' },
+        actor_type: { type: 'string', enum: ['human', 'ai'] },
+        actor_name: { type: 'string' },
+      },
+      required: ['site_id'],
+    },
+  },
+  {
+    name: 'create_roadmap_step',
+    description: 'Append or insert a sequential milestone step into a site roadmap (normalizes 1..N, bumps plan_version, logs revision; requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg,
+        title: { type: 'string' },
+        description: { type: 'string' },
+        phase: { type: 'string' },
+        category: { type: 'string', enum: ['product', 'seo', 'content', 'monetization', 'growth', 'ops', 'tech'] },
+        target_metric: { type: 'string' },
+        target_date: { type: 'string' },
+        status: { type: 'string', enum: ['planned', 'in_progress', 'achieved', 'partial', 'missed', 'blocked', 'skipped'] },
+        step_order: { type: 'integer', minimum: 1 },
+        source: { type: 'string' },
+        assigned_agent: { type: 'string' },
+        actual_result: { type: 'string' },
+        linked_memo_id: { type: 'string' },
+        reason: { type: 'string' },
+        actor_type: { type: 'string', enum: ['human', 'ai'] },
+        actor_name: { type: 'string' },
+      },
+      required: ['site_id', 'title'],
+    },
+  },
+  {
+    name: 'update_roadmap_step',
+    description: 'Update a roadmap step or record verification check-in results (actual_result, achieved_at, linked_memo_id, status, reason; requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg,
+        step_id: { type: 'string' },
+        title: { type: 'string' },
+        description: { type: 'string' },
+        phase: { type: 'string' },
+        category: { type: 'string', enum: ['product', 'seo', 'content', 'monetization', 'growth', 'ops', 'tech'] },
+        target_metric: { type: 'string' },
+        target_date: { type: 'string' },
+        status: { type: 'string', enum: ['planned', 'in_progress', 'achieved', 'partial', 'missed', 'blocked', 'skipped'] },
+        actual_result: { type: 'string' },
+        achieved_at: { type: 'number' },
+        linked_memo_id: { type: 'string' },
+        source: { type: 'string' },
+        assigned_agent: { type: 'string' },
+        step_order: { type: 'integer', minimum: 1 },
+        reason: { type: 'string' },
+        actor_type: { type: 'string', enum: ['human', 'ai'] },
+        actor_name: { type: 'string' },
+      },
+      required: ['site_id', 'step_id'],
+    },
+  },
+  {
+    name: 'reorder_roadmap_steps',
+    description: 'Atomically reorder all roadmap steps of a site into 1..N sequence (logs revision; requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg,
+        step_ids: { type: 'array', items: { type: 'string' }, minItems: 1 },
+        reason: { type: 'string' },
+        actor_type: { type: 'string', enum: ['human', 'ai'] },
+        actor_name: { type: 'string' },
+      },
+      required: ['site_id', 'step_ids'],
+    },
+  },
+  {
+    name: 'delete_roadmap_step',
+    description: 'Delete a roadmap step, compress remaining order 1..N, and log revision (requires annotate scope).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ...siteArg,
+        step_id: { type: 'string' },
+        reason: { type: 'string' },
+        actor_type: { type: 'string', enum: ['human', 'ai'] },
+        actor_name: { type: 'string' },
+      },
+      required: ['site_id', 'step_id'],
+    },
+  },
 ];
 
 const P = (a) => a.period || '7d';
@@ -696,6 +820,46 @@ export async function callTool(name, a = {}) {
     case 'delete_site_memo': {
       if (!a.memo_id) throw new Error('memo_id is required');
       return fmt(await api(`/v1/sites/${sid(a)}/memos/${encodeURIComponent(a.memo_id)}`, {}, { method: 'DELETE' }));
+    }
+    case 'get_roadmap_overview':
+      return fmt(await api('/v1/roadmaps/overview', {
+        lifecycle_status: a.lifecycle_status,
+        only_overdue: a.only_overdue ? 'true' : undefined,
+      }));
+    case 'get_site_roadmap':
+      return fmt(await api(`/v1/sites/${sid(a)}/roadmap`, {
+        include_revisions: a.include_revisions === false ? 'false' : undefined,
+      }));
+    case 'upsert_site_roadmap_profile': {
+      const payload = { ...a, actor_type: a.actor_type ?? 'ai', actor_name: a.actor_name ?? 'AI Agent' };
+      delete payload.site_id;
+      return fmt(await api(`/v1/sites/${sid(a)}/roadmap/profile`, {}, { method: 'PUT', body: payload }));
+    }
+    case 'create_roadmap_step': {
+      const payload = { ...a, actor_type: a.actor_type ?? 'ai', actor_name: a.actor_name ?? 'AI Agent' };
+      delete payload.site_id;
+      return fmt(await api(`/v1/sites/${sid(a)}/roadmap/steps`, {}, { method: 'POST', body: payload }));
+    }
+    case 'update_roadmap_step': {
+      if (!a.step_id) throw new Error('step_id is required');
+      const payload = { ...a, actor_type: a.actor_type ?? 'ai', actor_name: a.actor_name ?? 'AI Agent' };
+      delete payload.site_id;
+      delete payload.step_id;
+      return fmt(await api(`/v1/sites/${sid(a)}/roadmap/steps/${encodeURIComponent(a.step_id)}`, {}, { method: 'PATCH', body: payload }));
+    }
+    case 'reorder_roadmap_steps': {
+      const payload = { ...a, actor_type: a.actor_type ?? 'ai', actor_name: a.actor_name ?? 'AI Agent' };
+      delete payload.site_id;
+      return fmt(await api(`/v1/sites/${sid(a)}/roadmap/reorder`, {}, { method: 'POST', body: payload }));
+    }
+    case 'delete_roadmap_step': {
+      if (!a.step_id) throw new Error('step_id is required');
+      const payload = {
+        reason: a.reason,
+        actor_type: a.actor_type ?? 'ai',
+        actor_name: a.actor_name ?? 'AI Agent',
+      };
+      return fmt(await api(`/v1/sites/${sid(a)}/roadmap/steps/${encodeURIComponent(a.step_id)}`, {}, { method: 'DELETE', body: payload }));
     }
     default:
       throw new Error(`unknown tool: ${name}`);

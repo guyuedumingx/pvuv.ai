@@ -8,6 +8,8 @@
 <link rel="stylesheet" href="/console.css">
 <style>
   /* topbar compact elements */
+  header { gap: 8px; padding: 8px 18px; }
+  .hdr-right { gap: 6px; }
   .back-btn {
     display: inline-flex; align-items: center; justify-content: center;
     width: 30px; height: 30px; border-radius: 7px; color: var(--text-2);
@@ -201,9 +203,10 @@
 
   /* first-run */
   .onboard { margin: 0 0 18px; border-color: var(--info-border); background: var(--surface); }
-  body.onboarding:not(.viewing-memos) main > :not(#onboard):not(.secnav) { display: none; }
-  body.onboarding:not(.viewing-memos) .secnav { visibility: hidden; }
-  body.onboarding.viewing-memos #onboard { display: none; }
+  body.onboarding:not(.viewing-memos):not(.viewing-roadmap) main > :not(#onboard):not(.secnav) { display: none; }
+  body.onboarding:not(.viewing-memos):not(.viewing-roadmap) .secnav { visibility: hidden; }
+  body.onboarding.viewing-memos #onboard,
+  body.onboarding.viewing-roadmap #onboard { display: none; }
 
   /* mobile */
   .mcards { display: none; }
@@ -444,6 +447,7 @@
     <div class="seg-pop" id="segPop" hidden></div>
   </div>
   <button type="button" class="btn sm" id="segCompareBtn" title="Compare two segments side by side" data-i18n-title="Compare two segments side by side">⚖ <span data-i18n="Compare segments">Compare segments</span></button>
+  <button type="button" class="btn sm rm-hdr-btn" id="roadmapNavBtn" title="Site roadmap & iteration plan (shortcut: p)" data-i18n-title="Site roadmap & iteration plan">🗺️ <span data-i18n="Roadmap">Roadmap</span><span class="rm-nav-cnt" id="roadmapNavBadge" hidden></span></button>
   <button type="button" class="btn sm memos-hdr-btn" id="memosNavBtn" title="Site memos & changelog (shortcut: m)" data-i18n-title="Site memos & changelog">📝 <span data-i18n="Memos">Memos</span><span class="memo-nav-cnt" id="memosNavBadge" hidden>0</span></button>
   <div class="hdr-right">
     <button type="button" class="anom-btn" id="anomBadge" hidden title="Anomalies & alerts" data-i18n-title="Anomalies & alerts">⚠ <span id="anomCount">0</span></button>
@@ -849,7 +853,12 @@
     <div id="aiOptLedger" style="margin-top:16px"></div>
   </section>
 
-  <!-- ══ 9. SITE MEMOS (standalone per-site changelog & owner notes) ═════ -->
+  <!-- ══ 9. SITE ROADMAP (single-site unified iteration plan) ════════════ -->
+  <section class="sec" data-sec="roadmap" hidden>
+    <div id="roadmapRoot"><div class="panel"><p class="loading" data-i18n="loading…">loading…</p></div></div>
+  </section>
+
+  <!-- ══ 10. SITE MEMOS (standalone per-site changelog & owner notes) ════ -->
   <section class="sec" data-sec="memos" hidden>
     <div id="memosRoot"><div class="panel"><p class="loading" data-i18n="loading…">loading…</p></div></div>
   </section>
@@ -870,6 +879,7 @@
 <script src="/agent-collab.js"></script>
 <script src="/site-pro.js"></script>
 <script src="/site-memos.js"></script>
+<script src="/site-roadmap.js"></script>
 <script>
 const site = new URLSearchParams(location.search).get('id');
 if (!site) location.href = '/sites.html';
@@ -1427,6 +1437,7 @@ function openShortcutsModal() {
   closePopovers();
   const rows = [
     ['1 – 9', 'Switch dashboard tabs'],
+    ['p', 'Open Site Roadmap'],
     ['m', 'Open Site Memos'],
     ['/', 'Open site switcher & search'],
     ['f', 'Open Filter builder'],
@@ -1452,6 +1463,7 @@ document.addEventListener('keydown', (e) => {
     const pop = document.getElementById('filterPop');
     pop.hidden = false; populateFilterSuggestions(); document.getElementById('fbVal').focus();
   } else if (e.key === 'r' || e.key === 'R') { e.preventDefault(); load(); pollRealtime(); }
+  else if (e.key === 'p' || e.key === 'P') { e.preventDefault(); showSection('roadmap'); }
   else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); showSection('memos'); }
   else if (/^[1-9]$/.test(e.key)) {
     const idx = Number(e.key) - 1;
@@ -2323,11 +2335,11 @@ document.getElementById('dlCsvBtn').addEventListener('click', async () => {
   saveBlob(lines.join('\n'), 'text/csv;charset=utf-8', `pvuv-${site}-${activePeriod}-${stamp}.csv`);
 });
 
-// ── 10-tab navigation (9 analytics tabs + standalone Site Memos) ───────────
-const SECTION_ORDER = ['overview', 'behavior', 'growth', 'funnel', 'experiments', 'suspicious', 'adguard', 'vitals', 'ai', 'memos'];
+// ── 11-tab navigation (9 analytics tabs + Site Roadmap + Site Memos) ───────
+const SECTION_ORDER = ['overview', 'behavior', 'growth', 'funnel', 'experiments', 'suspicious', 'adguard', 'vitals', 'ai', 'roadmap', 'memos'];
 const SEC_LABEL = {
   overview: 'Overview', behavior: 'Behavior', growth: 'Growth', funnel: 'Funnel', experiments: 'Experiments',
-  suspicious: 'Suspicious', adguard: 'Ad protection', vitals: 'Web Vitals', ai: 'AI report', memos: 'Memos',
+  suspicious: 'Suspicious', adguard: 'Ad protection', vitals: 'Web Vitals', ai: 'AI report', roadmap: 'Roadmap', memos: 'Memos',
 };
 const LEGACY_HASH_ANCHOR = {
   sources: 'ov-sources-pages', audience: 'ov-geo-devices',
@@ -2366,6 +2378,9 @@ const SECTION_LOADERS = {
     await loadAiReport();
     if (window.PVAgent) window.PVAgent.renderOptimizationLedger(document.getElementById('aiOptLedger'), site, false);
   },
+  roadmap: async () => {
+    if (window.PVRoadmap) await window.PVRoadmap.load();
+  },
   memos: async () => {
     if (window.PVMemos) await window.PVMemos.load();
   },
@@ -2379,8 +2394,11 @@ function renderSecNav() {
   const ul = document.getElementById('secnav');
   ul.innerHTML = SECTION_ORDER
     .map((sec) => {
+      if (sec === 'roadmap') {
+        return `<li class="secnav-sep"><a href="#roadmap" data-target="roadmap" class="secnav-roadmap${sec === activeSec ? ' active' : ''}">🗺️ ${te(SEC_LABEL[sec] || sec)}<span class="rm-nav-cnt" hidden></span></a></li>`;
+      }
       if (sec === 'memos') {
-        return `<li class="secnav-sep"><a href="#memos" data-target="memos" class="secnav-memos${sec === activeSec ? ' active' : ''}">📝 ${te(SEC_LABEL[sec] || sec)}<span class="memo-nav-cnt" hidden>0</span></a></li>`;
+        return `<li><a href="#memos" data-target="memos" class="secnav-memos${sec === activeSec ? ' active' : ''}">📝 ${te(SEC_LABEL[sec] || sec)}<span class="memo-nav-cnt" hidden>0</span></a></li>`;
       }
       return `<li><a href="#${sec}" data-target="${sec}"${sec === activeSec ? ' class="active"' : ''}>${te(SEC_LABEL[sec] || sec)}</a></li>`;
     })
@@ -2390,8 +2408,11 @@ function renderSecNav() {
     showSection(a.dataset.target);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   }));
+  const rBtn = document.getElementById('roadmapNavBtn');
+  if (rBtn) rBtn.classList.toggle('active', activeSec === 'roadmap');
   const mBtn = document.getElementById('memosNavBtn');
   if (mBtn) mBtn.classList.toggle('active', activeSec === 'memos');
+  if (window.PVRoadmap) window.PVRoadmap.refreshBadge();
   if (window.PVMemos) window.PVMemos.refreshBadge();
 }
 
@@ -2405,8 +2426,11 @@ async function showSection(sec, { push = true } = {}) {
   if (!SECTION_LOADERS[sec]) sec = 'overview';
   activeSec = sec;
   document.body.classList.toggle('viewing-memos', sec === 'memos');
+  document.body.classList.toggle('viewing-roadmap', sec === 'roadmap');
   document.querySelectorAll('section.sec').forEach((el) => { el.hidden = el.dataset.sec !== sec; });
   document.querySelectorAll('#secnav a').forEach((a) => a.classList.toggle('active', a.dataset.target === sec));
+  const rBtn = document.getElementById('roadmapNavBtn');
+  if (rBtn) rBtn.classList.toggle('active', sec === 'roadmap');
   const mBtn = document.getElementById('memosNavBtn');
   if (mBtn) mBtn.classList.toggle('active', sec === 'memos');
   if (push) history.replaceState(null, '', '#' + (growthSeo ? 'seo' : sec));
@@ -2897,6 +2921,11 @@ document.addEventListener('pvuv:theme', () => {
   if (window.PVModules && window.PVModules.rerenderTheme) window.PVModules.rerenderTheme();
 });
 
+document.getElementById('roadmapNavBtn').addEventListener('click', () => {
+  closePopovers();
+  showSection('roadmap');
+  window.scrollTo({ top: 0, behavior: 'smooth' });
+});
 document.getElementById('memosNavBtn').addEventListener('click', () => {
   closePopovers();
   showSection('memos');
@@ -2912,6 +2941,7 @@ window.PVDeep.init(window.PVSiteCtx);
 if (window.PVBriefing) window.PVBriefing.init(window.PVSiteCtx);
 if (window.PVPro) window.PVPro.init(window.PVSiteCtx);
 if (window.PVMemos) window.PVMemos.init(window.PVSiteCtx);
+if (window.PVRoadmap) window.PVRoadmap.init(window.PVSiteCtx);
 
 loadBrand();
 window.PVI18N.mountSelect(document.getElementById('lang'));
@@ -2921,6 +2951,7 @@ document.addEventListener('pvuv:lang', () => {
   buildTabs(); populateControls(); renderFilters(); setTitle(); syncSiteLifecycleUI();
   if (window.PVBriefing) window.PVBriefing.rerender();
   if (window.PVMemos) window.PVMemos.rerender();
+  if (window.PVRoadmap) window.PVRoadmap.rerender();
   load(); pollRealtime(); loadAnomalies();
 });
 
