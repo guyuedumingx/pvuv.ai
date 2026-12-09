@@ -906,9 +906,30 @@ const t = (s) => window.PVI18N.t(s);
 const te = (s) => esc(t(s));
 const fmt = (n) => n == null ? '–' : Number(n).toLocaleString('en-US');
 const pctf = (x) => (Number(x || 0) * 100).toFixed(1) + '%';
+const pctCompact = (x) => {
+  const n = Number(x || 0);
+  if (!Number.isFinite(n) || n <= 0) return '0.0%';
+  const pctVal = n * 100;
+  if (pctVal < 0.1) return Number(pctVal.toPrecision(2)) + '%';
+  return pctVal.toFixed(1) + '%';
+};
 const dur = (ms) => ms == null ? '–' : ms >= 60000 ? `${Math.floor(ms/60000)}m ${Math.round(ms%60000/1000)}s` : `${Math.round(ms/1000)}s`;
 const money = (v) => '$' + Number(v || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const moneyCompact = (v) => {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n <= 0) return '$0.00';
+  if (n < 0.01) return '$' + Number(n.toPrecision(2));
+  return money(n);
+};
 async function guard(r) { if (r.status === 401) { location.href = '/login.html'; throw new Error('auth'); } return r; }
+function renderRetryNotice(el, onRetry) {
+  if (!el) return;
+  el.innerHTML = `<p class="muted" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">`
+    + `<span>⚠️ ${te('Temporarily busy — click Retry')}</span>`
+    + `<button type="button" class="btn sm" data-retry-btn="1">${te('Retry')}</button></p>`;
+  const b = el.querySelector('[data-retry-btn]');
+  if (b && onRetry) b.addEventListener('click', onRetry);
+}
 
 // ── period + custom date range ─────────────────────────────────────────────
 let activePeriod = 'today';
@@ -987,8 +1008,23 @@ function renderFilters() {
   if (c) c.addEventListener('click', clearFilters);
 }
 
-const get = async (p, qs = '') =>
-  (await guard(await fetch(`/api/sites/${site}/${p}?period=${encodeURIComponent(activePeriod)}${qs}${filterQS()}`))).json();
+const get = async (p, qs = '') => {
+  const url = `/api/sites/${site}/${p}?period=${encodeURIComponent(activePeriod)}${qs}${filterQS()}`;
+  let lastErr;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const r = await guard(await fetch(url));
+    if (r.ok) return r.json();
+    let msg = `HTTP ${r.status}`;
+    try { const body = await r.json(); if (body && body.error) msg = body.error; } catch { /* ignore */ }
+    lastErr = Object.assign(new Error(msg), { status: r.status });
+    if ((r.status === 503 || r.status === 429) && attempt < 2) {
+      await new Promise((res) => setTimeout(res, (attempt + 1) * 850 + Math.floor(Math.random() * 250)));
+      continue;
+    }
+    throw lastErr;
+  }
+  throw lastErr || new Error('request failed');
+};
 
 // ── filter builder popover ─────────────────────────────────────────────────
 const dimValueCache = {};
@@ -1214,7 +1250,7 @@ function breakdownTableHTML(dim, rows) {
     + rows.map((r, idx) => {
         const baseCells = cfg.cells(r);
         const cells = showRev
-          ? [...baseCells, r.revenue ? money(r.revenue) : '<span class="muted">–</span>', r.rpv ? money(r.rpv) : '<span class="muted">–</span>']
+          ? [...baseCells, r.revenue ? money(r.revenue) : '<span class="muted">–</span>', r.rpv ? moneyCompact(r.rpv) : '<span class="muted">–</span>']
           : baseCells;
         const pct = Math.max(2, (Number(cfg.bar(r)) || 0) / max * 100);
         const icon = cfg.icon ? cfg.icon(r) : '';
@@ -1244,7 +1280,11 @@ function mergeSources(rows) {
     for (const k of ['sessions', 'pv', 'pv_clean', 'uv', 'revenue', 'paying_visitors']) {
       if (r[k] != null) m[k] = (Number(m[k]) || 0) + Number(r[k]);
     }
-    if (m.revenue != null) m.rpv = m.uv > 0 ? Math.round((m.revenue / m.uv) * 100) / 100 : 0;
+    if (m.revenue != null) {
+      const rawRpv = m.uv > 0 ? m.revenue / m.uv : 0;
+      const r2 = Math.round(rawRpv * 100) / 100;
+      m.rpv = r2 > 0 ? r2 : (rawRpv > 0 ? Number(rawRpv.toPrecision(2)) : 0);
+    }
   }
   return [...out.values()].sort((a, b) => (Number(b.pv) || 0) - (Number(a.pv) || 0));
 }
@@ -1330,7 +1370,10 @@ async function loadPanel(mount) {
   try {
     const d = await get('breakdown', `&dim=${dim}`);
     renderBreakdown(mount, dim, d.rows || []);
-  } catch { el.innerHTML = `<p class="muted">${te('no data yet')}</p>`; }
+  } catch (err) {
+    if (err && err.message === 'auth') return;
+    renderRetryNotice(el, () => loadPanel(mount));
+  }
 }
 
 async function openAll(mount) {
@@ -1349,11 +1392,14 @@ document.querySelectorAll('.all-btn[data-panel]').forEach((b) => b.addEventListe
 
 // ── Goals / CTIT sub-tabs ──────────────────────────────────────────────────
 let activeGoalTab = 'goals';
+let ctitLoadedGen = -1;
+let lastGoalsCount = 0;
 document.querySelectorAll('#goalsTabs button').forEach((b) => b.addEventListener('click', () => {
   activeGoalTab = b.dataset.gtab;
   document.querySelectorAll('#goalsTabs button').forEach((x) => x.classList.toggle('active', x === b));
   document.getElementById('goals').hidden = activeGoalTab !== 'goals';
   document.getElementById('ctit').hidden = activeGoalTab !== 'ctit';
+  if (activeGoalTab === 'ctit' && ctitLoadedGen !== dataGen) loadCtit();
 }));
 
 async function loadUtm() {
@@ -1361,18 +1407,24 @@ async function loadUtm() {
   try {
     const d = await get('breakdown', `&dim=${dim}`);
     renderBreakdown('utm', dim, d.rows || []);
-  } catch { document.getElementById('utm').innerHTML = `<p class="muted">${te('no data yet')}</p>`; }
+  } catch (err) {
+    if (err && err.message === 'auth') return;
+    renderRetryNotice(document.getElementById('utm'), loadUtm);
+  }
 }
-async function loadGoalsAndCtit() {
+async function loadCtit() {
+  const gen = dataGen;
+  const ctitEl = document.getElementById('ctit');
+  if (!lastGoalsCount) {
+    ctitLoadedGen = gen;
+    ctitEl.innerHTML = `<p class="muted">${te('no data yet')}</p>`;
+    return;
+  }
+  ctitEl.innerHTML = `<p class="loading">${te('loading…')}</p>`;
   try {
-    const rows = (await get('breakdown', '&dim=goal')).rows || [];
-    renderBreakdown('goals', 'goal', rows);
-    const ctitEl = document.getElementById('ctit');
-    if (!rows.length) {
-      ctitEl.innerHTML = `<p class="muted">${te('no data yet')}</p>`;
-      return;
-    }
     const d = await get('ctit');
+    if (gen !== dataGen) return;
+    ctitLoadedGen = gen;
     if (!d || !d.n) { ctitEl.innerHTML = `<p class="muted">${te('no data yet')}</p>`; return; }
     const max = Math.max(1, ...d.buckets.map((b) => b.n));
     const bars = d.buckets.map((b) => `
@@ -1389,8 +1441,25 @@ async function loadGoalsAndCtit() {
       + `<p class="muted" style="margin:10px 0 0;font-size:12.5px">${fmt(d.n)} ${te('conversions')} · ${te('median')} ${dur(d.median_ms)}`
       + (d.flag === 'fast_spike' ? ` · <span style="color:var(--bad-text)">${te('⚠ suspicious: ')}${pctf(d.fast_share)} ${te('convert within 10s of arriving')}</span>` : '')
       + '</p>';
-  } catch {
-    document.getElementById('goals').innerHTML = `<p class="muted">${te('no data yet')}</p>`;
+  } catch (err) {
+    if (gen !== dataGen || (err && err.message === 'auth')) return;
+    renderRetryNotice(ctitEl, loadCtit);
+  }
+}
+async function loadGoalsAndCtit() {
+  try {
+    const rows = (await get('breakdown', '&dim=goal')).rows || [];
+    lastGoalsCount = rows.length;
+    renderBreakdown('goals', 'goal', rows);
+    if (activeGoalTab === 'ctit') {
+      await loadCtit();
+    } else if (!rows.length) {
+      ctitLoadedGen = dataGen;
+      document.getElementById('ctit').innerHTML = `<p class="muted">${te('no data yet')}</p>`;
+    }
+  } catch (err) {
+    if (err && err.message === 'auth') return;
+    renderRetryNotice(document.getElementById('goals'), loadGoalsAndCtit);
   }
 }
 
@@ -1571,7 +1640,7 @@ document.getElementById('shareBtn').addEventListener('click', renderShareModal);
 
 // ── KPI cards + main chart + red Invalid heatmap strip ─────────────────────
 const METRICS = [
-  ['pv', 'Pageviews'], ['uv', 'Visitors'], ['sessions', 'Sessions'],
+  ['pv', 'Pageviews'], ['uv_clean', 'Clean visitors'], ['uv', 'Total visitors'], ['sessions', 'Sessions'],
   ['bounce_rate', 'Bounce rate'], ['visit_duration_ms', 'Visit duration'],
   ['human_share', 'Human share'], ['avg_duration_ms', 'Engaged time'],
   ['bounce_rate_single', 'Bounce rate (1-page)'], ['pv_per_visitor', 'Pages / visitor'],
@@ -1855,8 +1924,8 @@ function renderRevenueStrip(o) {
     strip.innerHTML = `
       <div class="rev-item"><span class="rl">💰 ${te('Revenue')}</span><span class="rv">${money(rev)}${revDelta}</span></div>
       <div class="rev-item"><span class="rl">${te('Paying visitors')}</span><span class="rv">${fmt(o.paying_visitors || 0)}</span></div>
-      <div class="rev-item"><span class="rl">${te('RPV')}</span><span class="rv">${money(o.rpv || 0)}${rpvDelta}</span></div>
-      <div class="rev-item"><span class="rl">${te('Pay conv.')}</span><span class="rv">${pctf(o.revenue_conversion_rate || 0)}</span></div>
+      <div class="rev-item"><span class="rl">${te('RPV')}</span><span class="rv">${moneyCompact(o.rpv || 0)}${rpvDelta}</span></div>
+      <div class="rev-item"><span class="rl">${te('Pay conv.')}</span><span class="rv">${pctCompact(o.revenue_conversion_rate || 0)}</span></div>
       <button type="button" class="btn sm" id="revSetupBtn" style="margin-left:auto">${te('Attribution & webhooks')} →</button>`;
   } else {
     strip.className = 'rev-strip compact';
@@ -1885,8 +1954,8 @@ function renderCards(o) {
   const dl = o.deltas || {};
 
   const kpis = [
-    { metric: 'uv', label: 'Visitors', val: fmt(humanVisitors || o.uv), extra: visitorSub, delta: dl.uv, invert: false,
-      help: `Clean visitors: ${fmt(o.uv_clean ?? o.uv)} · Suspect: ${fmt(o.uv_suspect ?? 0)} · Bots: ${fmt(o.uv_bot ?? 0)} · Crawlers: ${fmt(o.uv_crawler ?? 0)}` },
+    { metric: 'uv_clean', label: 'Visitors', val: fmt(humanVisitors || o.uv), extra: visitorSub, delta: dl.uv, invert: false,
+      help: `Clean visitors: ${fmt(o.uv_clean ?? o.uv)} · Suspect: ${fmt(o.uv_suspect ?? 0)} · Bots: ${fmt(o.uv_bot ?? 0)} · Crawlers: ${fmt(o.uv_crawler ?? 0)} · Total: ${fmt(o.uv)}` },
     { metric: 'sessions', label: 'Sessions', val: fmt(o.sessions), extra: '', delta: dl.sessions, invert: false,
       help: 'Visits — a new session starts after 30 minutes idle or at midnight' },
     { metric: 'pv', label: 'Pageviews', val: fmt(o.pv), extra: '', delta: dl.pv, invert: false,
@@ -1924,8 +1993,13 @@ async function loadChart() {
   const interval = document.getElementById('interval').value;
   document.getElementById('chartTitle').textContent = t(METRIC_LABEL[metric] || metric);
   setTitle();
-  const ts = await get('timeseries', `&metric=${metric}&interval=${interval}${compareMode ? '&compare=1' : ''}`);
-  lineChart(ts.points || [], metric, ts.previous || null);
+  try {
+    const ts = await get('timeseries', `&metric=${metric}&interval=${interval}${compareMode ? '&compare=1' : ''}`);
+    lineChart(ts.points || [], metric, ts.previous || null);
+  } catch (err) {
+    if (err && err.message === 'auth') return;
+    renderRetryNotice(document.getElementById('chart'), loadChart);
+  }
 }
 
 // ── quality / health / crawlers / edge ─────────────────────────────────────
@@ -1958,8 +2032,10 @@ function donut(tot) {
 }
 
 async function loadQuality() {
+  const gen = dataGen;
   try {
     const qy = await get('quality');
+    if (gen !== dataGen) return;
     donut(qy.totals);
     const firedFlags = Object.entries(qy.flags || {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
     document.getElementById('flags').innerHTML = firedFlags.length
@@ -1967,7 +2043,11 @@ async function loadQuality() {
         + `<table><tr><th>${te('Signal')}</th><th class="num">${te('Events')}</th></tr>`
         + firedFlags.map(([k, n]) => `<tr><td title="${esc(signalHelp(k))}">${esc(signalLabel(k))}</td><td class="num">${fmt(n)}</td></tr>`).join('') + '</table>'
       : `<p class="muted">${te('no signals fired — traffic looks clean')}</p>`;
-  } catch { /* ignore */ }
+  } catch (err) {
+    if (gen !== dataGen || (err && err.message === 'auth')) return;
+    renderRetryNotice(document.getElementById('quality'), loadQuality);
+    renderRetryNotice(document.getElementById('flags'), loadQuality);
+  }
 }
 
 async function loadCrawlers() {
@@ -2360,11 +2440,14 @@ const BEHAVIOR_SUB_HASH = {
 };
 const SECTION_LOADERS = {
   overview: async () => {
-    await loadChart();
+    const gen = dataGen;
+    // Stage overview panels in small waves so a single page load never fires
+    // 15+ concurrent D1 queries on high-volume sites.
+    await Promise.all([loadChart(), loadPanel('sources'), loadPanel('pages')]);
+    if (gen !== dataGen) return;
+    await Promise.all([loadPanel('countries'), loadPanel('devices'), loadUtm(), loadGoalsAndCtit()]);
+    if (gen !== dataGen) return;
     await Promise.all([
-      loadPanel('sources'), loadPanel('pages'),
-      loadPanel('countries'), loadPanel('devices'),
-      loadUtm(), loadGoalsAndCtit(),
       window.PVPro ? window.PVPro.loadAutoEventsPanel() : Promise.resolve(),
       loadPanel('aiTraffic'), loadQuality(), loadCrawlers(), loadEdge(),
     ]);
@@ -2464,19 +2547,39 @@ async function showSection(sec, { push = true } = {}) {
 }
 
 async function load() {
-  dataGen += 1;
+  const gen = ++dataGen;
   secLoadedAt.clear();
-  const [ov] = await Promise.all([
-    get('overview', compareMode ? '&compare=1' : ''),
-    window.PVDeep ? window.PVDeep.loadAnnotations().catch(() => []) : Promise.resolve([]),
-  ]);
+  ctitLoadedGen = -1;
+  let ov;
+  try {
+    const [ovRes] = await Promise.all([
+      get('overview', compareMode ? '&compare=1' : ''),
+      window.PVDeep ? window.PVDeep.loadAnnotations().catch(() => []) : Promise.resolve([]),
+    ]);
+    ov = ovRes;
+  } catch (err) {
+    if (err && err.message === 'auth') return;
+    const host = document.getElementById('cards');
+    if (host) {
+      host.innerHTML = `<div class="card" style="grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:12px">`
+        + `<span>⚠️ ${te('Temporarily busy — click Retry')}</span>`
+        + `<button type="button" class="btn sm" id="ovRetryBtn">${te('Retry')}</button></div>`;
+      const rb = document.getElementById('ovRetryBtn');
+      if (rb) rb.addEventListener('click', load);
+    }
+    return;
+  }
+  if (gen !== dataGen) return;
   renderCards(ov);
   renderShadowBanner(ov);
   renderSecNav();
-  if (window.PVBriefing) window.PVBriefing.refresh();
-  const section = showSection(activeSec, { push: false });
-  await loadAlerts();
-  await section;
+  await showSection(activeSec, { push: false });
+  if (gen !== dataGen) return;
+  // Load secondary briefing & alerts after above-the-fold panels settle
+  await Promise.all([
+    loadAlerts(),
+    window.PVBriefing ? window.PVBriefing.refresh() : Promise.resolve(),
+  ]);
 }
 
 // ── realtime 5-min online badge ────────────────────────────────────────────
@@ -2912,7 +3015,7 @@ window.addEventListener('hashchange', () => showSection(location.hash.slice(1), 
 
 // Expose shared helpers for site-modules.js, site-deep.js & site-briefing.js
 window.PVSiteCtx = {
-  site, get, guard, esc, t, te, fmt, pctf, dur, money,
+  site, get, guard, esc, t, te, fmt, pctf, pctCompact, dur, money, moneyCompact,
   sourceLabel, canonicalSource, flagEmoji, openModal, closeModal,
   closePopovers, showSection,
   getPeriod: () => activePeriod,

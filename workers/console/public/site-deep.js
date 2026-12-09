@@ -377,8 +377,12 @@
           : '<p class="muted">' + C.te('No UX friction recorded in this period — looking smooth!') + '</p>')
         + '</div>';
 
+      var sampleNote = d.sampled_details
+        ? '<span class="muted" style="font-size:11.5px;font-weight:400">' + C.te('Sampled from latest 4,000 friction events (KPI totals above are exact)') + '</span>'
+        : '';
+
       var errs = d.errors || [];
-      var errHtml = '<div class="panel" style="margin-bottom:14px"><div class="sec-head" style="margin-top:0"><h2>' + C.te('Frontend JS errors') + '</h2></div>'
+      var errHtml = '<div class="panel" style="margin-bottom:14px"><div class="sec-head" style="margin-top:0"><h2>' + C.te('Frontend JS errors') + '</h2>' + sampleNote + '</div>'
         + (errs.length
           ? '<table><tr><th>' + C.te('Error message') + '</th><th class="num">' + C.te('Count') + '</th><th class="num">' + C.te('Visitors') + '</th><th>' + C.te('Pages') + '</th><th>' + C.te('Environment') + '</th><th>' + C.te('Last seen') + '</th><th></th></tr>'
             + errs.map(function (e, eIdx) {
@@ -395,7 +399,7 @@
 
       var els = d.elements || [];
       var elHtml = els.length
-        ? '<div class="panel"><div class="sec-head" style="margin-top:0"><h2>' + C.te('Top friction elements') + '</h2></div>'
+        ? '<div class="panel"><div class="sec-head" style="margin-top:0"><h2>' + C.te('Top friction elements') + '</h2>' + sampleNote + '</div>'
           + '<table><tr><th>' + C.te('Element / Zone') + '</th><th>' + C.te('Page') + '</th><th class="num">' + C.te('Clicks') + '</th><th class="num">' + C.te('Dead clicks') + '</th><th class="num">' + C.te('Rage clicks') + '</th><th class="num">' + C.te('Dead ratio') + '</th></tr>'
           + els.map(function (el) {
             return '<tr><td><code>' + C.esc(el.target) + '</code></td><td>' + C.esc(el.path) + '</td><td class="num">' + C.fmt(el.clicks) + '</td>'
@@ -784,10 +788,12 @@
       var s = d.summary || {};
       var apiBase = location.origin.replace(/^(https?:\/\/)(?:www|console|analytics)\./, '$1in.');
       var whUrl = d.webhook_url || (apiBase + '/v1/webhooks/revenue/' + C.site);
+      var fmtRpv = C.moneyCompact || C.money;
+      var fmtConv = C.pctCompact || function (x) { return ((x || 0) * 100).toFixed(2) + '%'; };
       var kpis = '<div class="cards cards-4" style="margin-bottom:14px">'
         + '<div class="card"><div class="v">' + C.money(s.revenue || 0) + '</div><div class="k">' + C.te('Revenue') + '</div></div>'
-        + '<div class="card"><div class="v">' + C.money(s.rpv || 0) + '</div><div class="k">' + C.te('RPV') + '</div><div class="h">' + C.te('Revenue per visitor') + '</div></div>'
-        + '<div class="card"><div class="v">' + C.fmt(s.paying_visitors || 0) + '</div><div class="k">' + C.te('Paying visitors') + '</div><div class="h">' + ((s.conversion_rate || 0) * 100).toFixed(2) + '% ' + C.te('conv.') + '</div></div>'
+        + '<div class="card"><div class="v">' + fmtRpv(s.rpv || 0) + '</div><div class="k">' + C.te('RPV') + '</div><div class="h">' + C.te('Revenue per visitor') + '</div></div>'
+        + '<div class="card"><div class="v">' + C.fmt(s.paying_visitors || 0) + '</div><div class="k">' + C.te('Paying visitors') + '</div><div class="h">' + fmtConv(s.conversion_rate || 0) + ' ' + C.te('conv.') + '</div></div>'
         + '<div class="card"><div class="v">' + C.fmt(s.orders || 0) + '</div><div class="k">' + C.te('Orders') + '</div><div class="h">AOV ' + C.money(s.aov || 0) + '</div></div>'
         + '</div>';
 

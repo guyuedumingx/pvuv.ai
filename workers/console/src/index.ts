@@ -29,7 +29,7 @@ import { sitesStreetSummary, siteBriefing } from '../../api/src/street-queries';
 import { parseBotDirectory } from '../../../shared/botdir';
 import { createToken, bearerFrom, looksLikeApiToken } from '../../../shared/tokens';
 import { looksLikeAgentKey } from '../../../shared/agent-keys';
-import { verifySession, SESSION_COOKIE, authenticateRequest, authorizeSiteCaller, recordAgentAudit } from '../../api/src/auth';
+import { verifySession, SESSION_COOKIE, authenticateRequest, authorizeSiteCaller, recordAgentAudit, isTransientDbError } from '../../api/src/auth';
 import { handleMcpHttp } from '../../api/src/mcp-http';
 import { handleAgentRoutes } from '../../api/src/agent-routes';
 import { handleProRoutes } from '../../api/src/pro-routes';
@@ -128,7 +128,14 @@ export default {
       try {
         resp = await api(request, env, url);
       } catch (err) {
-        if (err instanceof ApiError) return json({ error: err.message }, err.status);
+        if (err instanceof ApiError) {
+          const extra: Record<string, string> | undefined = err.status === 503 ? { 'retry-after': '2' } : undefined;
+          return json({ error: err.message, ...(err.status === 503 ? { retryable: true } : {}) }, err.status, extra);
+        }
+        if (isTransientDbError(err)) {
+          console.error('console api d1 overload', err);
+          return json({ error: 'database temporarily overloaded, retry shortly', retryable: true }, 503, { 'retry-after': '2' });
+        }
         console.error('console api error', err);
         return json({ error: 'internal error' }, 500);
       }
@@ -466,8 +473,9 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
 
   // cross-site clean-traffic ranking (§14), scoped to this owner's sites.
   if (request.method === 'GET' && path === '/api/ranking') {
-    const period = parsePeriod(url.searchParams.get('period'), 'UTC');
-    return json(await ranking(env.DB, period, 200, user));
+    const periodParam = url.searchParams.get('period');
+    const period = parsePeriod(periodParam, 'UTC');
+    return json(await ranking(env.DB, period, 200, user, periodParam));
   }
 
   // user default timezone for new sites (users.timezone)
@@ -740,8 +748,8 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   // to fire one /overview per site, each a whole-period raw scan
   if (path === '/api/sites/summary' && request.method === 'GET') {
     const rows = await env.DB.prepare(
-      "SELECT site_id, timezone FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest'",
-    ).bind(user).all<{ site_id: string; timezone: string | null }>();
+      "SELECT site_id, timezone, created_at FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest'",
+    ).bind(user).all<{ site_id: string; timezone: string | null; created_at: number | null }>();
     return json(await sitesSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
   }
 
@@ -753,9 +761,9 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     });
     const where = ['owner_id = ?', 'deleted_at IS NULL', "status != 'deleted'", "name != '__pvuv_selftest'", ...lc.clauses];
     const rows = await env.DB.prepare(
-      `SELECT site_id, name, allowed_domains, timezone, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
+      `SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
     ).bind(user, ...lc.binds).all<{
-      site_id: string; name: string; allowed_domains: string | null; timezone: string | null;
+      site_id: string; name: string; allowed_domains: string | null; timezone: string | null; created_at: number | null;
       lifecycle_status: string | null; status_changed_at: number | null;
       parked: number | null; parked_at: number | null;
     }>();
@@ -1365,9 +1373,10 @@ async function userTimezone(env: Env, userId: string): Promise<string> {
   return row?.timezone || 'UTC';
 }
 
-function json(data: unknown, status = 200, setCookie?: string): Response {
+function json(data: unknown, status = 200, setCookieOrHeaders?: string | Record<string, string>): Response {
   const headers: Record<string, string> = { 'content-type': 'application/json' };
-  if (setCookie) headers['set-cookie'] = setCookie;
+  if (typeof setCookieOrHeaders === 'string') headers['set-cookie'] = setCookieOrHeaders;
+  else if (setCookieOrHeaders) Object.assign(headers, setCookieOrHeaders);
   return new Response(JSON.stringify(data), { status, headers });
 }
 

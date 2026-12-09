@@ -26,6 +26,8 @@
 
   var C = null;
   var cachedBriefing = null;
+  var cachedPeriod = null;
+  var lastFailed = false;
   var reqSeq = 0;
 
   function isZh() {
@@ -68,6 +70,17 @@
     if (!pop || !C) return;
 
     if (!d) {
+      if (lastFailed) {
+        pop.innerHTML = '<div class="brief-head"><b>' + C.te('Daily business briefing') + '</b>'
+          + '<button type="button" class="brief-x" id="briefClose" aria-label="Close">×</button></div>'
+          + '<p class="muted" style="margin:12px 0;display:flex;align-items:center;gap:8px;flex-wrap:wrap">'
+          + '<span>⚠️ ' + C.te('Temporarily busy — click Retry') + '</span>'
+          + '<button type="button" class="btn sm" id="briefRetry">' + C.te('Retry') + '</button></p>';
+        bindClose();
+        var rb = document.getElementById('briefRetry');
+        if (rb) rb.addEventListener('click', function () { refresh(); });
+        return;
+      }
       pop.innerHTML = '<div class="brief-head"><b>' + C.te('Daily business briefing') + '</b>'
         + '<button type="button" class="brief-x" id="briefClose" aria-label="Close">×</button></div>'
         + '<p class="loading" style="margin:12px 0">' + C.te('loading…') + '</p>';
@@ -206,16 +219,42 @@
   async function refresh() {
     if (!C) return;
     var seq = ++reqSeq;
-    try {
-      var res = await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/briefing?period=' + encodeURIComponent(C.getPeriod())));
-      if (!res.ok) return;
-      var data = await res.json();
-      if (seq !== reqSeq) return;
-      cachedBriefing = data;
-      updatePill(data);
-      var pop = document.getElementById('briefPop');
-      if (pop && !pop.hidden) renderDrawerBody(data);
-    } catch (e) { /* non-fatal */ }
+    var period = C.getPeriod();
+    var pop = document.getElementById('briefPop');
+    lastFailed = false;
+    if (period !== cachedPeriod) {
+      cachedPeriod = period;
+      cachedBriefing = null;
+      updatePill(null);
+    }
+    if (pop && !pop.hidden && !cachedBriefing) renderDrawerBody(null);
+
+    var url = '/api/sites/' + encodeURIComponent(C.site) + '/briefing?period=' + encodeURIComponent(period);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        var res = await C.guard(await fetch(url));
+        if (res.status === 503 && attempt === 0) {
+          await new Promise(function (r) { setTimeout(r, 900); });
+          continue;
+        }
+        if (!res.ok) break;
+        var data = await res.json();
+        if (seq !== reqSeq) return;
+        cachedBriefing = data;
+        cachedPeriod = period;
+        lastFailed = false;
+        updatePill(data);
+        if (pop && !pop.hidden) renderDrawerBody(data);
+        return;
+      } catch (e) {
+        if (e && e.message === 'auth') return;
+        break;
+      }
+    }
+    if (seq !== reqSeq) return;
+    lastFailed = true;
+    if (!cachedBriefing) updatePill(null);
+    if (pop && !pop.hidden && !cachedBriefing) renderDrawerBody(null);
   }
 
   function init(ctx) {

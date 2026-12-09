@@ -21,7 +21,7 @@
  */
 
 import {
-  monthSuffix, eventsTableDDL, ensureEventColumns, eventInsertSQL, eventRowValues, isConversion,
+  monthSuffix, eventsTableName, eventsTableDDL, ensureEventColumns, eventInsertSQL, eventRowValues, isConversion,
   type EventRow,
 } from '../../../shared/events';
 import { classifyChannel } from '../../../shared/channel';
@@ -58,6 +58,28 @@ async function ensureThresholds(db: D1Database, siteIds: string[]): Promise<void
   for (const id of missing) if (!seen.has(id)) siteEngagedMs.set(id, DEFAULT_ENGAGED_MS);
 }
 
+/**
+ * Ensure a monthly partition exists and has all required columns for inserts.
+ *
+ * For a brand-new empty month partition, runs the full `eventsTableDDL`
+ * (table + indexes) in one batch. For an ALREADY-EXISTING partition, skips the
+ * `CREATE INDEX` batch — building newly added indexes across a 500k+ row table
+ * inside the consumer's queue handler would stall ingestion and trigger
+ * queue retry loops. Cron's sequential `ensurePartitionSchema()` builds any
+ * missing indexes one-by-one outside the ingest hot path.
+ */
+export async function ensureConsumerPartition(db: D1Database, suffix: string): Promise<void> {
+  const table = eventsTableName(suffix);
+  const exists = await db
+    .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?")
+    .bind(table)
+    .first<{ ok: number }>();
+  if (!exists) {
+    await db.batch(eventsTableDDL(suffix).map((sql) => db.prepare(sql)));
+  }
+  await ensureEventColumns(db, suffix);
+}
+
 export default {
   async queue(batch: MessageBatch<unknown>, env: Env): Promise<void> {
     const rows = batch.messages.map((m) => m.body).filter(isPlausibleRow);
@@ -67,17 +89,11 @@ export default {
     }
 
     try {
-      // 1. ensure monthly partitions exist
+      // 1. ensure monthly partitions exist (and carry latest columns)
       const months = [...new Set(rows.map((r) => monthSuffix(r.ts)))];
       for (const suffix of months) {
         if (ensuredMonths.has(suffix)) continue;
-        await env.DB.batch(eventsTableDDL(suffix).map((sql) => env.DB.prepare(sql)));
-        // A table that already existed is NOT recreated by the IF NOT EXISTS
-        // above, so a month created before a later migration would still be
-        // missing that migration's columns and every insert would fail. Repair
-        // before writing — this runs once per isolate per month, so a deploy
-        // self-heals on its first batch instead of waiting for the hourly cron.
-        await ensureEventColumns(env.DB, suffix);
+        await ensureConsumerPartition(env.DB, suffix);
         ensuredMonths.add(suffix);
       }
 

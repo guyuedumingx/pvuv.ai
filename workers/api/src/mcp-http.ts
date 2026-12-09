@@ -15,7 +15,7 @@
 
 import {
   authenticateRequest, assertScope, authorizeSiteCaller, callerSiteSqlFilter,
-  recordAgentAudit, type AuthEnv, type CallerIdentity,
+  recordAgentAudit, isTransientDbError, type AuthEnv, type CallerIdentity,
 } from './auth';
 import {
   parsePeriod, siteTimezone, overview, realtime, timeseries, breakdown, quality,
@@ -1034,10 +1034,10 @@ export async function executeMcpTool(
         const f = callerSiteSqlFilter(caller);
         const where = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses, ...lc.clauses];
         const rows = await db
-          .prepare(`SELECT site_id, name, allowed_domains, timezone, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
+          .prepare(`SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
           .bind(...f.binds, ...lc.binds)
           .all<{
-            site_id: string; name: string; allowed_domains: string | null; timezone: string | null;
+            site_id: string; name: string; allowed_domains: string | null; timezone: string | null; created_at: number | null;
             lifecycle_status: string | null; status_changed_at: number | null;
             parked: number | null; parked_at: number | null;
           }>();
@@ -1706,6 +1706,14 @@ export async function handleMcpHttp(
   try {
     caller = await authenticateRequest(request, env, now);
   } catch (err) {
+    if ((err instanceof ApiError && err.status >= 500) || isTransientDbError(err)) {
+      const msg = err instanceof ApiError ? err.message : 'database temporarily overloaded, retry shortly';
+      return mcpJsonResponse(
+        { jsonrpc: '2.0', id: null, error: { code: -32003, message: msg } },
+        503,
+        { 'retry-after': '2' },
+      );
+    }
     const msg = err instanceof ApiError ? err.message : 'auth required';
     return mcpJsonResponse(
       { jsonrpc: '2.0', id: null, error: { code: -32001, message: msg } },

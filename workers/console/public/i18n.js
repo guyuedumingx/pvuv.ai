@@ -1116,6 +1116,11 @@
       'Failed to load memos': '加载备忘录失败',
       'Total': '共',
       'Edit': '编辑',
+      'Clean visitors': '纯净访客',
+      'Total visitors': '总访客（含爬虫）',
+      'Temporarily busy — click Retry': '服务繁忙，请点击重试',
+      'Retry': '重试',
+      'Sampled from latest 4,000 friction events (KPI totals above are exact)': '基于最近 4,000 条摩擦事件抽样（上方 KPI 总数为全量精确值）',
       // Site 3-state lifecycle (active | sandbox | parked)
       'Active (main)': '活跃主力',
       'Active sites': '活跃主力站',

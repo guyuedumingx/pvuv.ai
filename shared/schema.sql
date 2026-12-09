@@ -128,6 +128,11 @@ CREATE INDEX idx_ev202607_verdict ON events_202607(site_id, verdict, ts);
 CREATE INDEX idx_ev202607_path    ON events_202607(site_id, path);
 CREATE INDEX idx_ev202607_botcat ON events_202607(site_id, bot_category, ts);
 CREATE INDEX idx_ev202607_exp    ON events_202607(site_id, experiment, ts);
+CREATE INDEX idx_ev202607_pv_agg ON events_202607(site_id, event, ts, visitor_id, session_id, verdict) WHERE event = 'pageview';
+CREATE INDEX idx_ev202607_pv_flags ON events_202607(site_id, event, ts, bot_flags, verdict) WHERE event = 'pageview' AND bot_flags != 0;
+CREATE INDEX idx_ev202607_404 ON events_202607(site_id, ts, hostname, path, visitor_id, verdict, referrer, http_status, event) WHERE http_status = 404 OR event = '404';
+CREATE INDEX idx_ev202607_vitals ON events_202607(site_id, ts, hostname, path, verdict, lcp_ms, cls, inp_ms, fcp_ms, ttfb_ms, event) WHERE event IN ('page_leave','page_pulse') AND (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL OR fcp_ms IS NOT NULL OR ttfb_ms IS NOT NULL);
+CREATE INDEX idx_ev202607_friction ON events_202607(site_id, ts, path, visitor_id, verdict, rage_count, dead_count, err_count, quick_back_count, event) WHERE event IN ('page_leave','page_pulse') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0);
 
 -- sessions
 CREATE TABLE sessions (
@@ -209,8 +214,31 @@ CREATE TABLE rollup_site_daily (
   fake_pv INTEGER DEFAULT 0, search_ref_pv INTEGER DEFAULT 0,
   clean_eng_pv INTEGER DEFAULT 0, suspect_eng_pv INTEGER DEFAULT 0,
   bot_eng_pv INTEGER DEFAULT 0, crawler_eng_pv INTEGER DEFAULT 0,
+  -- high-volume perf & cross-view parity columns (added by 0032)
+  uv_clean INTEGER DEFAULT 0, uv_suspect INTEGER DEFAULT 0,
+  uv_bot INTEGER DEFAULT 0, uv_crawler INTEGER DEFAULT 0,
+  rage_count INTEGER DEFAULT 0, dead_count INTEGER DEFAULT 0,
+  err_count INTEGER DEFAULT 0, quick_back_count INTEGER DEFAULT 0,
+  hits_404 INTEGER DEFAULT 0,
+  lcp_sum REAL DEFAULT 0, lcp_n INTEGER DEFAULT 0,
+  cls_sum REAL DEFAULT 0, cls_n INTEGER DEFAULT 0,
+  inp_sum REAL DEFAULT 0, inp_n INTEGER DEFAULT 0,
+  rollup_version INTEGER DEFAULT 0,
   PRIMARY KEY (site_id, day)
 );
+
+-- hourly per-site rollup for fast multi-day street/town 24h distributions (added by 0032)
+CREATE TABLE rollup_site_hourly (
+  site_id     TEXT NOT NULL,
+  day         TEXT NOT NULL,
+  hour        INTEGER NOT NULL,
+  visitors    INTEGER NOT NULL DEFAULT 0,
+  pageviews   INTEGER NOT NULL DEFAULT 0,
+  conversions INTEGER NOT NULL DEFAULT 0,
+  bots        INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (site_id, day, hour)
+);
+CREATE INDEX idx_rsh_day ON rollup_site_hourly(day, site_id);
 
 -- Cloudflare edge request counts (optional; added by 0015_edge_requests.sql).
 -- Populated by the daily cron ONLY when the deployer has supplied a read-only

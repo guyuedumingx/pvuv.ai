@@ -12,11 +12,11 @@
  *   7. Timeline Annotations CRUD
  */
 
-import { localYMD, addDays, dayStr, weekdayMon0 } from '../../../shared/tz';
+import { localYMD, localDaySpansInRange, addDays, dayStr, weekdayMon0 } from '../../../shared/tz';
 import { RESERVED_EVENTS_SQL } from '../../../shared/events';
 import { canonicalSource } from '../../../shared/source';
 import {
-  eventTables, unionOver, evFilter, seFilter, ApiError,
+  eventTables, unionOver, evFilter, seFilter, buildLocalDayCaseSql, roundRate, ApiError,
   type Period, type Filter,
 } from './queries';
 
@@ -72,13 +72,18 @@ async function fetchCleanSequences(
   const extra = `verdict NOT IN ('bot','crawler') AND ${evPred}${ef.sql ? ` AND ${ef.sql}` : ''}`;
   const u = unionOver(tables, 'session_id, visitor_id, event, path, ts, country, device_type, utm_source, ref_domain', siteId, period.startTs, period.endTs, extra, ef.binds);
 
+  // Walk index in reverse chronological order (ts DESC) so D1 never filesorts
+  // 300k+ rows by UUID session_id, then re-order chronologically in memory so
+  // recent journeys are always faithfully represented.
   const rows = await db.prepare(`
     SELECT session_id, visitor_id, event, path, ts, country, device_type,
            COALESCE(utm_source, ref_domain) AS source
     FROM (${u.sql})
-    ORDER BY session_id, ts ASC
-    LIMIT 25000
+    ORDER BY ts DESC
+    LIMIT 20000
   `).bind(...u.binds).all<RawSeqRow>();
+
+  const ordered = rows.results.slice().sort((a, b) => a.ts - b.ts);
 
   const sessions = new Map<string, {
     visitor_id: string;
@@ -90,7 +95,7 @@ async function fetchCleanSequences(
   const pageFreq = new Map<string, number>();
   const eventFreq = new Map<string, number>();
 
-  for (const r of rows.results) {
+  for (const r of ordered) {
     const token = nodeToken(r.event, r.path);
     if (r.event === 'pageview') pageFreq.set(r.path || '/', (pageFreq.get(r.path || '/') || 0) + 1);
     else eventFreq.set(r.event, (eventFreq.get(r.event) || 0) + 1);
@@ -377,145 +382,177 @@ export async function frictionDiagnostics(
     elements: [] as Array<{
       path: string; target: string; clicks: number; dead: number; rage: number; dead_ratio: number;
     }>,
+    sampled_details: false,
   };
 
   const tables = await eventTables(db, period.startTs, period.endTs);
   if (tables.length === 0) return empty;
   const fctx = { siteId, startTs: period.startTs, endTs: period.endTs };
   const ef = evFilter(filters, undefined, fctx);
-  const extra = `verdict NOT IN ('bot','crawler') AND event IN ('pageview','page_pulse','page_leave')${ef.sql ? ` AND ${ef.sql}` : ''}`;
+  const fSql = ef.sql ? ` AND ${ef.sql}` : '';
 
-  const cols = 'visitor_id, session_id, event, path, duration_ms, rage_count, dead_count, err_count, quick_back_count, props, browser, os, ts';
-  const u = unionOver(tables, cols, siteId, period.startTs, period.endTs, extra, ef.binds);
+  // 1. Exact full-period friction totals & per-page counts via SQL over the
+  //    partial covering index idx_evYYYYMM_friction (NEVER truncated by a 20k
+  //    raw-row cap, eliminating 10x undercounting on busy sites!).
+  const frPred = `event IN ('page_leave','page_pulse') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0) AND verdict NOT IN ('bot','crawler')${fSql}`;
+  const frU = unionOver(tables, 'path, visitor_id, rage_count, dead_count, err_count, quick_back_count', siteId, period.startTs, period.endTs, frPred, ef.binds);
 
-  const rows = await db.prepare(`
-    SELECT visitor_id, session_id, event, path, duration_ms,
-           COALESCE(rage_count, 0) AS rage_count,
-           COALESCE(dead_count, 0) AS dead_count,
-           COALESCE(err_count, 0) AS err_count,
-           COALESCE(quick_back_count, 0) AS quick_back_count,
-           props, browser, os, ts
-    FROM (${u.sql})
-    ORDER BY ts DESC
-    LIMIT 20000
-  `).bind(...u.binds).all<{
-    visitor_id: string; session_id: string; event: string; path: string;
-    duration_ms: number | null; rage_count: number; dead_count: number;
-    err_count: number; quick_back_count: number; props: string | null;
-    browser: string | null; os: string | null; ts: number;
-  }>();
+  // 2. Exact inferred <3s quick-backs on page_leave rows without explicit SDK quick_back_count
+  const qbPred = `event = 'page_leave' AND COALESCE(quick_back_count, 0) = 0 AND duration_ms > 0 AND duration_ms < 3000 AND verdict NOT IN ('bot','crawler')${fSql}`;
+  const qbU = unionOver(tables, 'path, visitor_id', siteId, period.startTs, period.endTs, qbPred, ef.binds);
+
+  // 3. Exact clean visitor denominator + per-page pv/uv via covering index idx_evYYYYMM_pv_agg
+  const pvPred = `event = 'pageview' AND verdict NOT IN ('bot','crawler')${fSql}`;
+  const pvSiteU = unionOver(tables, 'visitor_id', siteId, period.startTs, period.endTs, pvPred, ef.binds);
+  const pvPageU = unionOver(tables, 'path, visitor_id', siteId, period.startTs, period.endTs, pvPred, ef.binds);
+
+  // 4. Bounded recent sample of friction-carrying props JSON ONLY (for error
+  //    message strings & dead/rage clicked element labels)
+  const DETAIL_LIMIT = 4000;
+  const propsPred = `${frPred} AND props IS NOT NULL`;
+  const propsU = unionOver(tables, 'visitor_id, path, browser, os, ts, props', siteId, period.startTs, period.endTs, propsPred, ef.binds);
+
+  const [frPageRows, frSiteRow, qbPageRows, pvSiteRow, pvPageRows, propsRows] = await Promise.all([
+    db.prepare(`
+      SELECT COALESCE(NULLIF(path, ''), '/') AS path,
+             COALESCE(SUM(COALESCE(rage_count, 0)), 0) AS rage,
+             COALESCE(SUM(COALESCE(dead_count, 0)), 0) AS dead,
+             COALESCE(SUM(COALESCE(err_count, 0)), 0) AS errors,
+             COALESCE(SUM(COALESCE(quick_back_count, 0)), 0) AS quick_backs,
+             COUNT(DISTINCT visitor_id) AS affected_visitors
+      FROM (${frU.sql})
+      GROUP BY 1
+    `).bind(...frU.binds).all<{
+      path: string; rage: number; dead: number; errors: number; quick_backs: number; affected_visitors: number;
+    }>(),
+    db.prepare(`
+      SELECT COUNT(DISTINCT visitor_id) AS affected_visitors
+      FROM (${frU.sql})
+    `).bind(...frU.binds).first<{ affected_visitors: number }>(),
+    db.prepare(`
+      SELECT COALESCE(NULLIF(path, ''), '/') AS path,
+             COUNT(*) AS qb,
+             COUNT(DISTINCT visitor_id) AS qb_visitors
+      FROM (${qbU.sql})
+      GROUP BY 1
+    `).bind(...qbU.binds).all<{ path: string; qb: number; qb_visitors: number }>(),
+    db.prepare(`SELECT COUNT(DISTINCT visitor_id) AS uv FROM (${pvSiteU.sql})`)
+      .bind(...pvSiteU.binds).first<{ uv: number }>(),
+    db.prepare(`
+      SELECT COALESCE(NULLIF(path, ''), '/') AS path,
+             COUNT(*) AS pv,
+             COUNT(DISTINCT visitor_id) AS uv
+      FROM (${pvPageU.sql})
+      GROUP BY 1 ORDER BY pv DESC LIMIT 100
+    `).bind(...pvPageU.binds).all<{ path: string; pv: number; uv: number }>(),
+    db.prepare(`
+      SELECT visitor_id, path, browser, os, ts, props
+      FROM (${propsU.sql})
+      ORDER BY ts DESC LIMIT ?
+    `).bind(...propsU.binds, DETAIL_LIMIT).all<{
+      visitor_id: string; path: string; browser: string | null; os: string | null; ts: number; props: string | null;
+    }>(),
+  ]);
 
   type PageAcc = {
-    path: string; pv: number; uv: Set<string>;
+    path: string; pv: number; uv: number;
     rage: number; dead: number; quick_backs: number; errors: number;
-    affected: Set<string>;
+    affected_visitors: number;
   };
   const pageMap = new Map<string, PageAcc>();
-  const cleanVisitors = new Set<string>();
-  const affectedVisitors = new Set<string>();
+  const getPage = (p: string): PageAcc => {
+    let acc = pageMap.get(p);
+    if (!acc) {
+      acc = { path: p, pv: 0, uv: 0, rage: 0, dead: 0, quick_backs: 0, errors: 0, affected_visitors: 0 };
+      pageMap.set(p, acc);
+    }
+    return acc;
+  };
+
+  for (const r of pvPageRows.results) {
+    const pg = getPage(r.path);
+    pg.pv = r.pv || 0;
+    pg.uv = r.uv || 0;
+  }
+
+  let totalRage = 0, totalDead = 0, totalQb = 0, totalErr = 0;
+  for (const r of frPageRows.results) {
+    const pg = getPage(r.path);
+    pg.rage += r.rage || 0;
+    pg.dead += r.dead || 0;
+    pg.errors += r.errors || 0;
+    pg.quick_backs += r.quick_backs || 0;
+    pg.affected_visitors += r.affected_visitors || 0;
+    totalRage += r.rage || 0;
+    totalDead += r.dead || 0;
+    totalErr += r.errors || 0;
+    totalQb += r.quick_backs || 0;
+  }
+
+  let inferredQbVisitors = 0;
+  for (const r of qbPageRows.results) {
+    const pg = getPage(r.path);
+    pg.quick_backs += r.qb || 0;
+    const nextAff = pg.affected_visitors + (r.qb_visitors || 0);
+    pg.affected_visitors = pg.uv > 0 ? Math.min(pg.uv, nextAff) : nextAff;
+    totalQb += r.qb || 0;
+    inferredQbVisitors += r.qb_visitors || 0;
+  }
+
+  // Parse bounded recent props sample for grouped JS error messages & click targets
   const errGroups = new Map<string, {
     message: string; filename: string; count: number;
     visitors: Set<string>; pages: Set<string>; browsers: Set<string>; oses: Set<string>; last_seen: number;
   }>();
   const elMap = new Map<string, { path: string; target: string; clicks: number; dead: number; rage: number }>();
 
-  // Detect rapid A->B->A (<3s) or <3s leave quick-backs server-side too for historical coverage
-  const sessPages = new Map<string, Array<{ path: string; ts: number; vid: string }>>();
-
-  let totalRage = 0, totalDead = 0, totalQb = 0, totalErr = 0;
-
-  const getPage = (p: string): PageAcc => {
-    let acc = pageMap.get(p);
-    if (!acc) {
-      acc = { path: p, pv: 0, uv: new Set(), rage: 0, dead: 0, quick_backs: 0, errors: 0, affected: new Set() };
-      pageMap.set(p, acc);
-    }
-    return acc;
-  };
-
-  for (const r of rows.results) {
+  for (const r of propsRows.results) {
+    if (!r.props) continue;
     const path = r.path || '/';
-    cleanVisitors.add(r.visitor_id);
-    const pg = getPage(path);
-    if (r.event === 'pageview') {
-      pg.pv++;
-      pg.uv.add(r.visitor_id);
-      let list = sessPages.get(r.session_id);
-      if (!list) { list = []; sessPages.set(r.session_id, list); }
-      list.push({ path, ts: r.ts, vid: r.visitor_id });
-    }
-
-    // Explicit quick_back_count from SDK, OR <3s page_leave dwell right after arrival
-    const inferredQb = r.quick_back_count > 0
-      ? r.quick_back_count
-      : (r.event === 'page_leave' && r.duration_ms != null && r.duration_ms > 0 && r.duration_ms < 3000 ? 1 : 0);
-
-    if (r.rage_count > 0) { pg.rage += r.rage_count; totalRage += r.rage_count; pg.affected.add(r.visitor_id); affectedVisitors.add(r.visitor_id); }
-    if (r.dead_count > 0) { pg.dead += r.dead_count; totalDead += r.dead_count; pg.affected.add(r.visitor_id); affectedVisitors.add(r.visitor_id); }
-    if (inferredQb > 0) { pg.quick_backs += inferredQb; totalQb += inferredQb; pg.affected.add(r.visitor_id); affectedVisitors.add(r.visitor_id); }
-    if (r.err_count > 0) { pg.errors += r.err_count; totalErr += r.err_count; pg.affected.add(r.visitor_id); affectedVisitors.add(r.visitor_id); }
-
-    if (r.props) {
-      try {
-        const p = JSON.parse(r.props) as {
-          err?: Array<{ m?: string; n?: number }>;
-          ck?: Array<{ s?: string; n?: number; d?: number; r?: number }>;
-        };
-        if (Array.isArray(p.err)) {
-          for (const e of p.err) {
-            if (!e?.m) continue;
-            const info = splitErrorMessage(e.m);
-            const gk = `${info.message}||${info.filename}`;
-            let g = errGroups.get(gk);
-            if (!g) {
-              g = {
-                message: info.message, filename: info.filename, count: 0,
-                visitors: new Set(), pages: new Set(), browsers: new Set(), oses: new Set(), last_seen: r.ts,
-              };
-              errGroups.set(gk, g);
-            }
-            g.count += e.n || 1;
-            g.visitors.add(r.visitor_id);
-            g.pages.add(path);
-            if (r.browser) g.browsers.add(r.browser);
-            if (r.os) g.oses.add(r.os);
-            if (r.ts > g.last_seen) g.last_seen = r.ts;
+    try {
+      const p = JSON.parse(r.props) as {
+        err?: Array<{ m?: string; n?: number }>;
+        ck?: Array<{ s?: string; n?: number; d?: number; r?: number }>;
+      };
+      if (Array.isArray(p.err)) {
+        for (const e of p.err) {
+          if (!e?.m) continue;
+          const info = splitErrorMessage(e.m);
+          const gk = `${info.message}||${info.filename}`;
+          let g = errGroups.get(gk);
+          if (!g) {
+            g = {
+              message: info.message, filename: info.filename, count: 0,
+              visitors: new Set(), pages: new Set(), browsers: new Set(), oses: new Set(), last_seen: r.ts,
+            };
+            errGroups.set(gk, g);
           }
+          g.count += e.n || 1;
+          g.visitors.add(r.visitor_id);
+          g.pages.add(path);
+          if (r.browser) g.browsers.add(r.browser);
+          if (r.os) g.oses.add(r.os);
+          if (r.ts > g.last_seen) g.last_seen = r.ts;
         }
-        if (Array.isArray(p.ck)) {
-          for (const c of p.ck) {
-            if (!c?.s) continue;
-            const ek = `${path}\0${c.s}`;
-            let el = elMap.get(ek);
-            if (!el) { el = { path, target: c.s, clicks: 0, dead: 0, rage: 0 }; elMap.set(ek, el); }
-            el.clicks += c.n || 0;
-            el.dead += c.d || 0;
-            el.rage += c.r || 0;
-          }
-        }
-      } catch { /* ignore */ }
-    }
-  }
-
-  // Also count rapid A -> B -> A (<3s) navigation reversals when page_leave didn't fire
-  for (const list of sessPages.values()) {
-    list.sort((a, b) => a.ts - b.ts);
-    for (let i = 1; i + 1 < list.length; i++) {
-      if (list[i - 1].path === list[i + 1].path && list[i].path !== list[i - 1].path && list[i + 1].ts - list[i].ts < 3000) {
-        const pg = getPage(list[i].path);
-        pg.quick_backs++;
-        totalQb++;
-        pg.affected.add(list[i].vid);
-        affectedVisitors.add(list[i].vid);
       }
-    }
+      if (Array.isArray(p.ck)) {
+        for (const c of p.ck) {
+          if (!c?.s) continue;
+          const ek = `${path}\0${c.s}`;
+          let el = elMap.get(ek);
+          if (!el) { el = { path, target: c.s, clicks: 0, dead: 0, rage: 0 }; elMap.set(ek, el); }
+          el.clicks += c.n || 0;
+          el.dead += c.d || 0;
+          el.rage += c.r || 0;
+        }
+      }
+    } catch { /* ignore */ }
   }
 
   const pages = [...pageMap.values()]
     .filter((p) => p.pv > 0 || p.rage + p.dead + p.quick_backs + p.errors > 0)
     .map((p) => {
-      const denom = Math.max(p.pv, p.uv.size, 1);
-      // Weighted friction intensity normalized per visit, scaled 0..100
+      const denom = Math.max(p.pv, p.uv, 1);
       const weighted = p.errors * 3.5 + p.rage * 2.5 + p.dead * 1.5 + p.quick_backs * 1.0;
       const score = weighted > 0 ? Math.min(100, Math.round((weighted / denom) * 45 + Math.min(35, Math.log1p(weighted) * 12))) : 0;
       const issues: Array<[string, number]> = [
@@ -528,12 +565,12 @@ export async function frictionDiagnostics(
       return {
         path: p.path,
         pv: p.pv,
-        uv: p.uv.size,
+        uv: p.uv,
         rage: p.rage,
         dead: p.dead,
         quick_backs: p.quick_backs,
         errors: p.errors,
-        affected_visitors: p.affected.size,
+        affected_visitors: p.affected_visitors,
         friction_score: score,
         top_issue: issues[0][1] > 0 ? issues[0][0] : 'none',
       };
@@ -564,8 +601,9 @@ export async function frictionDiagnostics(
     .sort((a, b) => (b.rage * 2 + b.dead) - (a.rage * 2 + a.dead))
     .slice(0, 30);
 
-  const uvTotal = cleanVisitors.size;
-  const affectedShare = uvTotal > 0 ? Math.round((affectedVisitors.size / uvTotal) * 1000) / 1000 : 0;
+  const uvTotal = Math.max(pvSiteRow?.uv ?? 0, frSiteRow?.affected_visitors ?? 0);
+  const affectedFinal = frSiteRow?.affected_visitors ? Math.min(uvTotal || frSiteRow.affected_visitors, Math.max(frSiteRow.affected_visitors, inferredQbVisitors)) : Math.min(uvTotal || inferredQbVisitors, inferredQbVisitors);
+  const affectedShare = uvTotal > 0 ? Math.round((affectedFinal / uvTotal) * 1000) / 1000 : 0;
   const siteScore = uvTotal > 0 && (totalRage + totalDead + totalQb + totalErr) > 0
     ? Math.min(100, Math.round(affectedShare * 70 + Math.min(30, Math.log1p(totalErr * 3 + totalRage * 2 + totalDead + totalQb) * 8)))
     : 0;
@@ -576,7 +614,7 @@ export async function frictionDiagnostics(
       total_dead: totalDead,
       total_quick_backs: totalQb,
       total_errors: totalErr,
-      affected_visitors: affectedVisitors.size,
+      affected_visitors: affectedFinal,
       clean_visitors: uvTotal,
       affected_share: affectedShare,
       friction_score: siteScore,
@@ -584,6 +622,7 @@ export async function frictionDiagnostics(
     pages,
     errors,
     elements,
+    sampled_details: propsRows.results.length >= DETAIL_LIMIT,
   };
 }
 
@@ -617,180 +656,111 @@ export async function retentionCohorts(
   const todayStr = dayStr(todayYmd.y, todayYmd.m0, todayYmd.d);
   const todayWeekStr = weekKey(todayYmd);
 
-  // Lookback window for cohorts: at least 35 days (day) or 56 days (week) so D1..D30 / W1..W4 have real cohorts
+  // Lookback window for cohorts: at least 35 days (day) or 56 days (week), capped
+  // at 95 days so the local-day SQL CASE stays compact and fast on D1.
   const minLookbackDays = granularity === 'week' ? 56 : 35;
-  const lookbackStartTs = Math.min(period.startTs, period.now - minLookbackDays * 86_400_000);
-
-  // Pull clean sessions over lookback window (indexed on site_id, started_at)
-  const sessRows = await db.prepare(`
-    SELECT visitor_id, started_at, channel, entry_page, pageviews, duration_ms
-    FROM sessions
-    WHERE site_id = ? AND verdict NOT IN ('bot','crawler')
-      AND started_at >= ? AND started_at < ?
-    ORDER BY started_at ASC
-    LIMIT 30000
-  `).bind(siteId, lookbackStartTs, period.endTs).all<{
-    visitor_id: string; started_at: number; channel: string | null;
-    entry_page: string | null; pageviews: number; duration_ms: number;
-  }>();
-
-  // Pull lifetime first_seen + sessions_count for visitors active in the window
-  const vpRows = await db.prepare(`
-    SELECT visitor_id, first_seen, sessions_count
-    FROM visitor_profiles
-    WHERE site_id = ? AND last_seen >= ?
-    LIMIT 30000
-  `).bind(siteId, lookbackStartTs).all<{ visitor_id: string; first_seen: number | null; sessions_count: number }>();
-  const vpMap = new Map(vpRows.results.map((r) => [r.visitor_id, r]));
-
-  // Pull clean conversions + revenue by visitor in the selected period for New/Returning/Power comparison
-  const convByVid = new Map<string, number>();
-  const revByVid = new Map<string, number>();
-  try {
-    const tables = await eventTables(db, period.startTs, period.endTs);
-    if (tables.length) {
-      const u = unionOver(tables, 'visitor_id', siteId, period.startTs, period.endTs,
-        `verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`);
-      const cRows = await db.prepare(`SELECT visitor_id, COUNT(*) AS n FROM (${u.sql}) GROUP BY visitor_id`)
-        .bind(...u.binds).all<{ visitor_id: string; n: number }>();
-      for (const r of cRows.results) convByVid.set(r.visitor_id, r.n);
-    }
-    const rRows = await db.prepare(`
-      SELECT visitor_id, COALESCE(SUM(amount_usd), 0) AS rev
-      FROM revenue_events WHERE site_id = ? AND ts >= ? AND ts < ? AND visitor_id IS NOT NULL
-      GROUP BY visitor_id
-    `).bind(siteId, period.startTs, period.endTs).all<{ visitor_id: string; rev: number }>();
-    for (const r of rRows.results) revByVid.set(r.visitor_id, r.rev);
-  } catch { /* non-fatal */ }
-
-  type VisState = {
-    firstTs: number;
-    firstDay: string;
-    firstWeek: string;
-    channel: string;
-    entryPage: string;
-    activeDays: Set<string>;
-    activeWeeks: Set<string>;
-    // period-scoped metrics
-    inPeriod: boolean;
-    periodSessions: number;
-    periodPv: number;
-    periodDurMs: number;
-    totalSessionsSeen: number;
-  };
-
-  const visitors = new Map<string, VisState>();
-  const channelCounts = new Map<string, number>();
-  const entryCounts = new Map<string, number>();
-
-  for (const s of sessRows.results) {
-    const ymd = localYMD(s.started_at, tz);
-    const dStr = dayStr(ymd.y, ymd.m0, ymd.d);
-    const wStr = weekKey(ymd);
-    const ch = s.channel || 'direct';
-    const ep = s.entry_page || '/';
-
-    let v = visitors.get(s.visitor_id);
-    if (!v) {
-      const vp = vpMap.get(s.visitor_id);
-      const firstTs = vp?.first_seen ? Math.min(vp.first_seen, s.started_at) : s.started_at;
-      const fy = localYMD(firstTs, tz);
-      v = {
-        firstTs,
-        firstDay: dayStr(fy.y, fy.m0, fy.d),
-        firstWeek: weekKey(fy),
-        channel: ch,
-        entryPage: ep,
-        activeDays: new Set(),
-        activeWeeks: new Set(),
-        inPeriod: false,
-        periodSessions: 0,
-        periodPv: 0,
-        periodDurMs: 0,
-        totalSessionsSeen: vp?.sessions_count || 0,
-      };
-      visitors.set(s.visitor_id, v);
-      channelCounts.set(ch, (channelCounts.get(ch) || 0) + 1);
-      entryCounts.set(ep, (entryCounts.get(ep) || 0) + 1);
-    }
-    v.activeDays.add(dStr);
-    v.activeWeeks.add(wStr);
-    v.totalSessionsSeen = Math.max(v.totalSessionsSeen, v.activeDays.size);
-    if (s.started_at >= period.startTs && s.started_at < period.endTs) {
-      v.inPeriod = true;
-      v.periodSessions++;
-      v.periodPv += s.pageviews || 0;
-      v.periodDurMs += s.duration_ms || 0;
-    }
-  }
-
-  // Filter visitors by channel / entry_page if selected
-  const filtered: Array<[string, VisState]> = [];
-  for (const [vid, v] of visitors.entries()) {
-    if (channelFilter && v.channel !== channelFilter) continue;
-    if (entryFilter && v.entryPage !== entryFilter) continue;
-    filtered.push([vid, v]);
-  }
-
-  // Build Cohort Matrix
-  const offsets = granularity === 'week' ? [1, 2, 3, 4] : [1, 3, 7, 14, 30];
-  const prefix = granularity === 'week' ? 'W' : 'D';
-  const cohortMap = new Map<string, VisState[]>();
+  const rawLookbackStartTs = Math.min(period.startTs, period.now - minLookbackDays * 86_400_000);
+  const lookbackStartTs = Math.max(rawLookbackStartTs, period.endTs - 95 * 86_400_000);
   const lookbackYmd = localYMD(lookbackStartTs, tz);
   const lookbackMinDay = dayStr(lookbackYmd.y, lookbackYmd.m0, lookbackYmd.d);
   const lookbackMinWeek = weekKey(lookbackYmd);
+  const endYmd = localYMD(Math.max(lookbackStartTs, period.endTs - 1), tz);
+  const endDayStr = dayStr(endYmd.y, endYmd.m0, endYmd.d);
 
-  for (const [, v] of filtered) {
-    const key = granularity === 'week' ? v.firstWeek : v.firstDay;
-    if (granularity === 'week' ? key < lookbackMinWeek : key < lookbackMinDay) continue;
-    let arr = cohortMap.get(key);
-    if (!arr) { arr = []; cohortMap.set(key, arr); }
-    arr.push(v);
-  }
+  const spans = localDaySpansInRange(tz, lookbackMinDay, endDayStr);
+  const dayCase = buildLocalDayCaseSql(spans, 's.started_at');
+  const weekCase = spans.length === 0 ? 'NULL' : `CASE ${spans.map((sp) => {
+    const [y, m, d] = sp.day.split('-').map(Number);
+    const wk = weekKey({ y, m0: m - 1, d });
+    return `WHEN s.started_at >= ${Math.trunc(sp.startTs)} AND s.started_at < ${Math.trunc(sp.endTs)} THEN '${wk}'`;
+  }).join(' ')} ELSE NULL END`;
 
-  const cohortKeys = [...cohortMap.keys()].sort((a, b) => b.localeCompare(a)).slice(0, granularity === 'week' ? 8 : 14);
+  const bucketExpr = granularity === 'week' ? weekCase : dayCase;
+  const offsets = granularity === 'week' ? [1, 2, 3, 4] : [1, 3, 7, 14, 30];
+  const prefix = granularity === 'week' ? 'W' : 'D';
+
+  // Aggregate ALL clean sessions inside SQLite (zero 30k-row ASC truncation that
+  // previously dropped recent days on >30k-session sites!). Returns only <=14
+  // cohort rows + 3 segment rows + channel/entry facets over the wire.
+  const chFilterSql = channelFilter ? ' AND vf.first_ch = ?' : '';
+  const epFilterSql = entryFilter ? ' AND vf.first_ep = ?' : '';
+  const filterBinds: unknown[] = [];
+  if (channelFilter) filterBinds.push(channelFilter);
+  if (entryFilter) filterBinds.push(entryFilter);
+
+  const retColsSql = granularity === 'week'
+    ? offsets.map((off) => `COUNT(DISTINCT CASE WHEN vb.b = date(vf.cohort_key, '+${off * 7} day') THEN vf.visitor_id END) AS r_${off}`).join(', ')
+    : offsets.map((off) => off === 1
+      ? `COUNT(DISTINCT CASE WHEN vb.b = date(vf.cohort_key, '+1 day') THEN vf.visitor_id END) AS r_1`
+      : `COUNT(DISTINCT CASE WHEN vb.b >= date(vf.cohort_key, '+${off} day') THEN vf.visitor_id END) AS r_${off}`).join(', ');
+
+  const cohortLimit = granularity === 'week' ? 8 : 14;
+  const minCohortKey = granularity === 'week' ? lookbackMinWeek : lookbackMinDay;
+
+  const [cohortRows, chRows, epRows] = await Promise.all([
+    db.prepare(`
+      WITH vis_b AS (
+        SELECT s.visitor_id, ${bucketExpr} AS b,
+               MIN(s.started_at) AS min_ts,
+               MIN(CAST(s.started_at AS TEXT) || '|' || COALESCE(s.channel, 'direct')) AS ch_pair,
+               MIN(CAST(s.started_at AS TEXT) || '|' || COALESCE(s.entry_page, '/')) AS ep_pair
+        FROM sessions s
+        WHERE s.site_id = ? AND s.verdict NOT IN ('bot','crawler')
+          AND s.started_at >= ? AND s.started_at < ?
+        GROUP BY s.visitor_id, b
+      ),
+      vis_first AS (
+        SELECT vb.visitor_id,
+               MIN(vb.b) AS cohort_key,
+               MIN(CASE WHEN vp.first_seen IS NOT NULL AND vp.first_seen < vb.min_ts THEN vp.first_seen ELSE vb.min_ts END) AS first_ts,
+               SUBSTR(MIN(vb.ch_pair), INSTR(MIN(vb.ch_pair), '|') + 1) AS first_ch,
+               SUBSTR(MIN(vb.ep_pair), INSTR(MIN(vb.ep_pair), '|') + 1) AS first_ep
+        FROM vis_b vb
+        LEFT JOIN visitor_profiles vp ON vp.site_id = ? AND vp.visitor_id = vb.visitor_id
+        WHERE vb.b IS NOT NULL
+        GROUP BY vb.visitor_id
+      )
+      SELECT vf.cohort_key AS cohort,
+             COUNT(DISTINCT vf.visitor_id) AS size,
+             ${retColsSql}
+      FROM vis_first vf
+      JOIN vis_b vb ON vb.visitor_id = vf.visitor_id
+      WHERE vf.first_ts >= ? AND vf.cohort_key >= ?${chFilterSql}${epFilterSql}
+      GROUP BY vf.cohort_key
+      ORDER BY vf.cohort_key DESC
+      LIMIT ?
+    `).bind(siteId, lookbackStartTs, period.endTs, siteId, lookbackStartTs, minCohortKey, ...filterBinds, cohortLimit)
+      .all<Record<string, unknown>>(),
+    db.prepare(`
+      SELECT COALESCE(channel, 'direct') AS k, COUNT(DISTINCT visitor_id) AS n
+      FROM sessions
+      WHERE site_id = ? AND verdict NOT IN ('bot','crawler')
+        AND started_at >= ? AND started_at < ?
+      GROUP BY 1 ORDER BY n DESC LIMIT 20
+    `).bind(siteId, lookbackStartTs, period.endTs).all<{ k: string; n: number }>(),
+    db.prepare(`
+      SELECT COALESCE(entry_page, '/') AS k, COUNT(DISTINCT visitor_id) AS n
+      FROM sessions
+      WHERE site_id = ? AND verdict NOT IN ('bot','crawler')
+        AND started_at >= ? AND started_at < ?
+      GROUP BY 1 ORDER BY n DESC LIMIT 20
+    `).bind(siteId, lookbackStartTs, period.endTs).all<{ k: string; n: number }>(),
+  ]);
+
   const avgNum = offsets.map(() => 0);
   const avgDen = offsets.map(() => 0);
-
-  const cohorts = cohortKeys.map((ck) => {
-    const members = cohortMap.get(ck)!;
-    const size = members.length;
+  const cohorts = cohortRows.results.map((r) => {
+    const ck = String(r.cohort);
+    const size = Number(r.size) || 0;
     const buckets = offsets.map((off, idx) => {
-      let targetKey: string;
-      let mature: boolean;
-      if (granularity === 'week') {
-        const [y, m, d] = ck.split('-').map(Number);
-        const tgt = addDays(y, m - 1, d, off * 7);
-        targetKey = dayStr(tgt.y, tgt.m0, tgt.d);
-        mature = targetKey <= todayWeekStr;
-      } else {
-        const [y, m, d] = ck.split('-').map(Number);
-        const tgt = addDays(y, m - 1, d, off);
-        targetKey = dayStr(tgt.y, tgt.m0, tgt.d);
-        mature = targetKey <= todayStr;
-      }
+      const [y, m, d] = ck.split('-').map(Number);
+      const tgt = addDays(y, m - 1, d, granularity === 'week' ? off * 7 : off);
+      const targetKey = dayStr(tgt.y, tgt.m0, tgt.d);
+      const mature = granularity === 'week' ? targetKey <= todayWeekStr : targetKey <= todayStr;
       if (!mature) {
         return { label: `${prefix}${off}`, offset: off, retained: 0, rate: null as number | null, mature: false };
       }
-      let retained = 0;
-      for (const m of members) {
-        if (granularity === 'week') {
-          if (m.activeWeeks.has(targetKey)) retained++;
-        } else {
-          // For D1/D3/D7/D14/D30: retained if active on target day (or within +/-0 exact day for D1, or >= target day window for multi-day milestones)
-          if (off === 1) {
-            if (m.activeDays.has(targetKey)) retained++;
-          } else {
-            // Active on or after day `off` (classic unbounded/rolling-day check OR exact day: check within [off, off+1] or exact for crisp D3/D7/D14/D30)
-            let hit = false;
-            for (const ad of m.activeDays) {
-              const diff = dayDiffStr(ck, ad);
-              if (diff >= off) { hit = true; break; }
-            }
-            if (hit) retained++;
-          }
-        }
-      }
+      const retained = Number(r[`r_${off}`]) || 0;
       avgNum[idx] += retained;
       avgDen[idx] += size;
       return {
@@ -810,49 +780,99 @@ export async function retentionCohorts(
     rate: avgDen[idx] > 0 ? Math.round((avgNum[idx] / avgDen[idx]) * 1000) / 1000 : null,
   }));
 
-  // Build New vs Returning vs Power Visitors breakdown for the selected period
+  // Build New vs Returning vs Power Visitors breakdown in SQL (0 row cap!)
   type SegKey = 'new' | 'returning' | 'power';
-  const segAcc: Record<SegKey, {
-    visitors: number; sessions: number; pv: number; durMs: number;
+  type SegRow = {
+    seg: SegKey; visitors: number; sessions: number; pv: number; dur_ms: number;
     converters: number; conversions: number; revenue: number;
-  }> = {
-    new: { visitors: 0, sessions: 0, pv: 0, durMs: 0, converters: 0, conversions: 0, revenue: 0 },
-    returning: { visitors: 0, sessions: 0, pv: 0, durMs: 0, converters: 0, conversions: 0, revenue: 0 },
-    power: { visitors: 0, sessions: 0, pv: 0, durMs: 0, converters: 0, conversions: 0, revenue: 0 },
   };
+  const tables = await eventTables(db, period.startTs, period.endTs);
+  const convCte = tables.length > 0
+    ? `conv_v AS (
+         SELECT visitor_id, COUNT(*) AS cv
+         FROM (${tables.map((t) => `SELECT visitor_id FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`).join(' UNION ALL ')})
+         GROUP BY visitor_id
+       ),`
+    : `conv_v AS (SELECT NULL AS visitor_id, 0 AS cv WHERE 0),`;
+  const convBinds = tables.flatMap(() => [siteId, period.startTs, period.endTs]);
 
-  let periodTotalVisitors = 0;
-  for (const [vid, v] of filtered) {
-    if (!v.inPeriod) continue;
-    periodTotalVisitors++;
-    const activeDayCount = v.activeDays.size;
-    const totalSess = Math.max(v.totalSessionsSeen, v.periodSessions);
-    let seg: SegKey;
-    if (activeDayCount >= 4 || totalSess >= 5) seg = 'power';
-    else if (v.firstTs < period.startTs || activeDayCount >= 2 || totalSess >= 2) seg = 'returning';
-    else seg = 'new';
+  const buildSegSql = (withRev: boolean) => `
+    WITH vis_win AS (
+      SELECT s.visitor_id,
+             COUNT(DISTINCT ${dayCase}) AS active_days,
+             MIN(s.started_at) AS min_ts,
+             SUBSTR(MIN(CAST(s.started_at AS TEXT) || '|' || COALESCE(s.channel, 'direct')), INSTR(MIN(CAST(s.started_at AS TEXT) || '|' || COALESCE(s.channel, 'direct')), '|') + 1) AS first_ch,
+             SUBSTR(MIN(CAST(s.started_at AS TEXT) || '|' || COALESCE(s.entry_page, '/')), INSTR(MIN(CAST(s.started_at AS TEXT) || '|' || COALESCE(s.entry_page, '/')), '|') + 1) AS first_ep,
+             SUM(CASE WHEN s.started_at >= ? AND s.started_at < ? THEN 1 ELSE 0 END) AS p_sess,
+             SUM(CASE WHEN s.started_at >= ? AND s.started_at < ? THEN COALESCE(s.pageviews, 0) ELSE 0 END) AS p_pv,
+             SUM(CASE WHEN s.started_at >= ? AND s.started_at < ? THEN COALESCE(s.duration_ms, 0) ELSE 0 END) AS p_dur
+      FROM sessions s
+      WHERE s.site_id = ? AND s.verdict NOT IN ('bot','crawler')
+        AND s.started_at >= ? AND s.started_at < ?
+      GROUP BY s.visitor_id
+      HAVING p_sess > 0
+    ),
+    ${convCte}
+    ${withRev
+      ? `rev_v AS (SELECT visitor_id, COALESCE(SUM(amount_usd), 0) AS rv FROM revenue_events WHERE site_id = ? AND ts >= ? AND ts < ? AND visitor_id IS NOT NULL GROUP BY visitor_id),`
+      : `rev_v AS (SELECT NULL AS visitor_id, 0.0 AS rv WHERE 0),`}
+    classified AS (
+      SELECT vw.visitor_id, vw.p_sess, vw.p_pv, vw.p_dur,
+             COALESCE(c.cv, 0) AS cv, COALESCE(r.rv, 0) AS rv,
+             CASE
+               WHEN vw.active_days >= 4 OR MAX(COALESCE(vp.sessions_count, 0), vw.active_days, vw.p_sess) >= 5 THEN 'power'
+               WHEN (CASE WHEN vp.first_seen IS NOT NULL AND vp.first_seen < vw.min_ts THEN vp.first_seen ELSE vw.min_ts END) < ?
+                    OR vw.active_days >= 2
+                    OR MAX(COALESCE(vp.sessions_count, 0), vw.active_days, vw.p_sess) >= 2 THEN 'returning'
+               ELSE 'new'
+             END AS seg
+      FROM vis_win vw
+      LEFT JOIN visitor_profiles vp ON vp.site_id = ? AND vp.visitor_id = vw.visitor_id
+      LEFT JOIN conv_v c ON c.visitor_id = vw.visitor_id
+      LEFT JOIN rev_v r ON r.visitor_id = vw.visitor_id
+      WHERE 1=1${channelFilter ? ' AND vw.first_ch = ?' : ''}${entryFilter ? ' AND vw.first_ep = ?' : ''}
+    )
+    SELECT seg,
+           COUNT(*) AS visitors,
+           COALESCE(SUM(p_sess), 0) AS sessions,
+           COALESCE(SUM(p_pv), 0) AS pv,
+           COALESCE(SUM(p_dur), 0) AS dur_ms,
+           COALESCE(SUM(CASE WHEN cv > 0 OR rv > 0 THEN 1 ELSE 0 END), 0) AS converters,
+           COALESCE(SUM(cv), 0) AS conversions,
+           COALESCE(SUM(rv), 0) AS revenue
+    FROM classified
+    GROUP BY seg
+  `;
 
-    const a = segAcc[seg];
-    a.visitors++;
-    a.sessions += v.periodSessions;
-    a.pv += v.periodPv;
-    a.durMs += v.periodDurMs;
-    const cv = convByVid.get(vid) || 0;
-    const rv = revByVid.get(vid) || 0;
-    if (cv > 0 || rv > 0) a.converters++;
-    a.conversions += cv;
-    a.revenue += rv;
+  let segRows: SegRow[] = [];
+  const baseSegBinds = [
+    period.startTs, period.endTs, period.startTs, period.endTs, period.startTs, period.endTs,
+    siteId, lookbackStartTs, period.endTs,
+    ...convBinds,
+  ];
+  try {
+    const res = await db.prepare(buildSegSql(true))
+      .bind(...baseSegBinds, siteId, period.startTs, period.endTs, period.startTs, siteId, ...filterBinds)
+      .all<SegRow>();
+    segRows = res.results;
+  } catch {
+    const res = await db.prepare(buildSegSql(false))
+      .bind(...baseSegBinds, period.startTs, siteId, ...filterBinds)
+      .all<SegRow>();
+    segRows = res.results;
   }
 
+  const segMap = new Map(segRows.map((r) => [r.seg, r]));
+  const periodTotalVisitors = segRows.reduce((s, r) => s + (r.visitors || 0), 0);
   const segments = (['new', 'returning', 'power'] as SegKey[]).map((key) => {
-    const a = segAcc[key];
+    const a = segMap.get(key) ?? { seg: key, visitors: 0, sessions: 0, pv: 0, dur_ms: 0, converters: 0, conversions: 0, revenue: 0 };
     return {
       segment: key,
       visitors: a.visitors,
       share: periodTotalVisitors > 0 ? Math.round((a.visitors / periodTotalVisitors) * 1000) / 1000 : 0,
       sessions: a.sessions,
       pv_per_session: a.sessions > 0 ? Math.round((a.pv / a.sessions) * 100) / 100 : 0,
-      avg_duration_ms: a.sessions > 0 ? Math.round(a.durMs / a.sessions) : 0,
+      avg_duration_ms: a.sessions > 0 ? Math.round(a.dur_ms / a.sessions) : 0,
       conversions: a.conversions,
       conversion_rate: a.visitors > 0 ? Math.round((a.converters / a.visitors) * 1000) / 1000 : 0,
       revenue_usd: Math.round(a.revenue * 100) / 100,
@@ -867,8 +887,8 @@ export async function retentionCohorts(
     cohorts,
     averages,
     segments,
-    available_channels: [...channelCounts.entries()].sort((a, b) => b[1] - a[1]).map(([k]) => k),
-    available_entry_pages: [...entryCounts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 20).map(([k]) => k),
+    available_channels: chRows.results.map((r) => r.k),
+    available_entry_pages: epRows.results.map((r) => r.k),
   };
 }
 
@@ -904,9 +924,9 @@ export async function scrollAndClicks(
   const pathCond = focusPath ? ' AND path = ?' : '';
   const extraBinds = focusPath ? [...ef.binds, focusPath] : ef.binds;
   const extra = `verdict NOT IN ('bot','crawler') AND event IN ('pageview','page_pulse','page_leave')${ef.sql ? ` AND ${ef.sql}` : ''}${pathCond}`;
-  const u = unionOver(tables, 'visitor_id, session_id, event, path, duration_ms, scroll_depth, rage_count, dead_count, err_count, quick_back_count, props', siteId, period.startTs, period.endTs, extra, extraBinds);
+  const u = unionOver(tables, 'ts, visitor_id, session_id, event, path, duration_ms, scroll_depth, rage_count, dead_count, err_count, quick_back_count, props', siteId, period.startTs, period.endTs, extra, extraBinds);
 
-  const rows = await db.prepare(`SELECT * FROM (${u.sql}) LIMIT 25000`).bind(...u.binds).all<{
+  const rows = await db.prepare(`SELECT * FROM (${u.sql}) ORDER BY ts DESC LIMIT 20000`).bind(...u.binds).all<{
     visitor_id: string; session_id: string; event: string; path: string;
     duration_ms: number | null; scroll_depth: number | null;
     rage_count: number | null; dead_count: number | null; err_count: number | null;
@@ -1613,8 +1633,8 @@ export async function revenueAnalytics(
       orders,
       paying_visitors: payingVisitors,
       clean_visitors: cleanVisitors,
-      rpv: cleanVisitors > 0 ? Math.round((totalRev / cleanVisitors) * 100) / 100 : 0,
-      conversion_rate: cleanVisitors > 0 ? Math.round((payingVisitors / cleanVisitors) * 10000) / 10000 : 0,
+      rpv: roundRate(totalRev, cleanVisitors, 2),
+      conversion_rate: roundRate(payingVisitors, cleanVisitors, 4),
       aov: orders > 0 ? Math.round((totalRev / orders) * 100) / 100 : 0,
     },
     by_source: agg((r) => (r.source ? (canonicalSource(r.source) ?? r.source) : '(direct)')),
