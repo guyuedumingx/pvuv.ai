@@ -1034,10 +1034,10 @@ export async function executeMcpTool(
         const f = callerSiteSqlFilter(caller);
         const where = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses, ...lc.clauses];
         const rows = await db
-          .prepare(`SELECT site_id, name, allowed_domains, timezone, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
+          .prepare(`SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`)
           .bind(...f.binds, ...lc.binds)
           .all<{
-            site_id: string; name: string; allowed_domains: string | null; timezone: string | null;
+            site_id: string; name: string; allowed_domains: string | null; timezone: string | null; created_at: number | null;
             lifecycle_status: string | null; status_changed_at: number | null;
             parked: number | null; parked_at: number | null;
           }>();

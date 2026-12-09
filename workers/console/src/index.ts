@@ -748,8 +748,8 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   // to fire one /overview per site, each a whole-period raw scan
   if (path === '/api/sites/summary' && request.method === 'GET') {
     const rows = await env.DB.prepare(
-      "SELECT site_id, timezone FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest'",
-    ).bind(user).all<{ site_id: string; timezone: string | null }>();
+      "SELECT site_id, timezone, created_at FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest'",
+    ).bind(user).all<{ site_id: string; timezone: string | null; created_at: number | null }>();
     return json(await sitesSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
   }
 
@@ -761,9 +761,9 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
     });
     const where = ['owner_id = ?', 'deleted_at IS NULL', "status != 'deleted'", "name != '__pvuv_selftest'", ...lc.clauses];
     const rows = await env.DB.prepare(
-      `SELECT site_id, name, allowed_domains, timezone, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
+      `SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
     ).bind(user, ...lc.binds).all<{
-      site_id: string; name: string; allowed_domains: string | null; timezone: string | null;
+      site_id: string; name: string; allowed_domains: string | null; timezone: string | null; created_at: number | null;
       lifecycle_status: string | null; status_changed_at: number | null;
       parked: number | null; parked_at: number | null;
     }>();

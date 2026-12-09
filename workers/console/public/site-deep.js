@@ -377,8 +377,12 @@
           : '<p class="muted">' + C.te('No UX friction recorded in this period — looking smooth!') + '</p>')
         + '</div>';
 
+      var sampleNote = d.sampled_details
+        ? '<span class="muted" style="font-size:11.5px;font-weight:400">' + C.te('Sampled from latest 4,000 friction events (KPI totals above are exact)') + '</span>'
+        : '';
+
       var errs = d.errors || [];
-      var errHtml = '<div class="panel" style="margin-bottom:14px"><div class="sec-head" style="margin-top:0"><h2>' + C.te('Frontend JS errors') + '</h2></div>'
+      var errHtml = '<div class="panel" style="margin-bottom:14px"><div class="sec-head" style="margin-top:0"><h2>' + C.te('Frontend JS errors') + '</h2>' + sampleNote + '</div>'
         + (errs.length
           ? '<table><tr><th>' + C.te('Error message') + '</th><th class="num">' + C.te('Count') + '</th><th class="num">' + C.te('Visitors') + '</th><th>' + C.te('Pages') + '</th><th>' + C.te('Environment') + '</th><th>' + C.te('Last seen') + '</th><th></th></tr>'
             + errs.map(function (e, eIdx) {
@@ -395,7 +399,7 @@
 
       var els = d.elements || [];
       var elHtml = els.length
-        ? '<div class="panel"><div class="sec-head" style="margin-top:0"><h2>' + C.te('Top friction elements') + '</h2></div>'
+        ? '<div class="panel"><div class="sec-head" style="margin-top:0"><h2>' + C.te('Top friction elements') + '</h2>' + sampleNote + '</div>'
           + '<table><tr><th>' + C.te('Element / Zone') + '</th><th>' + C.te('Page') + '</th><th class="num">' + C.te('Clicks') + '</th><th class="num">' + C.te('Dead clicks') + '</th><th class="num">' + C.te('Rage clicks') + '</th><th class="num">' + C.te('Dead ratio') + '</th></tr>'
           + els.map(function (el) {
             return '<tr><td><code>' + C.esc(el.target) + '</code></td><td>' + C.esc(el.path) + '</td><td class="num">' + C.fmt(el.clicks) + '</td>'

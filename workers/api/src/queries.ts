@@ -498,6 +498,64 @@ function recentPastSpans(period: Period, pastStart: string, pastEnd: string): Lo
   return localDaySpansInRange(period.tz, effectiveStart, pastEnd);
 }
 
+/**
+ * Group contiguous local day spans that share the EXACT same missing-site set
+ * into non-overlapping `{ siteIds, spans }` batches.
+ *
+ * Eliminates Cartesian bounding-box pollution where a site already 100% rolled
+ * up on Dec 1–6 was pulled into a multi-site `[Nov 8..Dec 6]` raw scan because
+ * of pre-creation November days or a sibling site's missing Dec 6 row.
+ */
+export function groupMissingSpansBySiteSet(
+  spans: readonly LocalDaySpan[],
+  siteIdsForDay: (sp: LocalDaySpan) => string[],
+): Array<{ siteIds: string[]; spans: LocalDaySpan[] }> {
+  const out: Array<{ key: string; siteIds: string[]; spans: LocalDaySpan[] }> = [];
+  for (const sp of spans) {
+    const sids = siteIdsForDay(sp).slice().sort();
+    if (sids.length === 0) continue;
+    const key = sids.join('\0');
+    const prev = out[out.length - 1];
+    if (prev && prev.key === key && prev.spans[prev.spans.length - 1].endTs === sp.startTs) {
+      prev.spans.push(sp);
+    } else {
+      out.push({ key, siteIds: sids, spans: [sp] });
+    }
+  }
+  return out.map(({ siteIds, spans: sp }) => ({ siteIds, spans: sp }));
+}
+
+/** Resolve missing `created_at` timestamps from `sites` in one PK lookup so
+ *  pre-creation days are never treated as unrolled missing days. */
+export async function resolveSiteCreatedAt(
+  db: D1Database,
+  sites: ReadonlyArray<{ site_id: string; created_at?: number | null }>,
+): Promise<Map<string, number>> {
+  const map = new Map<string, number>();
+  const missing: string[] = [];
+  for (const s of sites) {
+    if (typeof s.created_at === 'number' && Number.isFinite(s.created_at) && s.created_at > 0) {
+      map.set(s.site_id, s.created_at);
+    } else if (s.created_at === undefined) {
+      missing.push(s.site_id);
+    }
+  }
+  for (let i = 0; i < missing.length; i += SUMMARY_CHUNK) {
+    const chunk = missing.slice(i, i + SUMMARY_CHUNK);
+    try {
+      const rows = await db.prepare(
+        `SELECT site_id, created_at FROM sites WHERE site_id IN (${chunk.map(() => '?').join(',')})`,
+      ).bind(...chunk).all<{ site_id: string; created_at: number | null }>();
+      for (const r of rows.results) {
+        if (typeof r.created_at === 'number' && Number.isFinite(r.created_at) && r.created_at > 0) {
+          map.set(r.site_id, r.created_at);
+        }
+      }
+    } catch { /* optional in synthetic unit fixtures without sites rows */ }
+  }
+  return map;
+}
+
 async function siteAggHybrid(db: D1Database, siteId: string, period: Period, filters: Filter[] = []): Promise<SiteAgg> {
   if (filters.length || period.subDay) return eventsSiteAgg(db, siteId, period.startTs, period.endTs, filters);
   const split = hybridSplit(period);
@@ -653,7 +711,7 @@ const SUMMARY_CHUNK = 60;
 
 export async function sitesSummary(
   db: D1Database,
-  sites: { site_id: string; timezone?: string | null }[],
+  sites: { site_id: string; timezone?: string | null; created_at?: number | null }[],
   periodToken: string | null,
   now: number = Date.now(),
 ): Promise<{ sites: SiteSummary[]; uv_approx: boolean }> {
@@ -662,6 +720,8 @@ export async function sitesSummary(
   if (sites.length === 0) return { sites: [], uv_approx: false };
   // uv is a per-day sum whenever multiple calendar days contribute
   let uvApprox = false;
+
+  const createdAtMap = await resolveSiteCreatedAt(db, sites);
 
   const byTz = new Map<string, string[]>();
   for (const s of sites) {
@@ -760,73 +820,61 @@ export async function sitesSummary(
           }
         }
       } else {
-        // Only scan raw events for today + any specific past day actually missing
-        // from rollup_site_daily for at least one site in this chunk (eliminates
-        // scanning 30 days of already-rolled-up history on every list load!).
-        const neededSpans: LocalDaySpan[] = [];
-        const sitesNeedingMissingPast = new Set<string>();
-        for (const sp of pastFallbackSpans) {
-          let anyMissing = false;
-          for (const sid of chunk) {
-            if (!rolledUpDays.get(sid)?.has(sp.day)) {
-              anyMissing = true;
-              sitesNeedingMissingPast.add(sid);
+        // Only scan raw events for today + any specific past day genuinely
+        // missing from rollup_site_daily AFTER each site's created_at, grouped
+        // by identical missing-site sets (never Cartesian-merged across days!).
+        const pastGroups = groupMissingSpansBySiteSet(pastFallbackSpans, (sp) =>
+          chunk.filter((sid) => {
+            if (rolledUpDays.get(sid)?.has(sp.day)) return false;
+            const created = createdAtMap.get(sid);
+            if (created != null && sp.endTs <= created) return false;
+            return true;
+          }),
+        );
+
+        const runLiveBatch = async (targetIds: string[], spans: LocalDaySpan[]) => {
+          if (targetIds.length === 0 || spans.length === 0) return;
+          const loTs = spans[0].startTs;
+          const hiTs = spans[spans.length - 1].endTs;
+          const tables = await eventTables(db, loTs, hiTs);
+          if (tables.length === 0) return;
+          const subChunk = Math.max(1, Math.min(targetIds.length, Math.floor(90 / Math.max(1, tables.length)) - 2));
+          const dayCase = buildLocalDayCaseSql(spans);
+          for (let j = 0; j < targetIds.length; j += subChunk) {
+            const sub = targetIds.slice(j, j + subChunk);
+            const subMarks = sub.map(() => '?').join(',');
+            const unionParts = tables.map(
+              (t) => `SELECT site_id, ts, visitor_id, session_id, verdict FROM ${t} WHERE site_id IN (${subMarks}) AND event = 'pageview' AND ts >= ? AND ts < ?`,
+            );
+            const unionBinds = tables.flatMap(() => [...sub, loTs, hiTs]);
+            const rows = await db.prepare(`
+              SELECT site_id,
+                ${dayCase} AS local_day,
+                COUNT(*) AS pv,
+                COUNT(DISTINCT visitor_id) AS uv,
+                COUNT(DISTINCT CASE WHEN verdict = 'clean' THEN visitor_id END) AS uv_clean,
+                COUNT(DISTINCT session_id) AS sessions,
+                COALESCE(SUM(verdict = 'clean'), 0) AS clean_count,
+                COALESCE(SUM(verdict = 'suspect'), 0) AS suspect_count,
+                COALESCE(SUM(verdict = 'bot'), 0) AS bot_count,
+                COALESCE(SUM(verdict = 'crawler'), 0) AS crawler_count
+              FROM (${unionParts.join(' UNION ALL ')})
+              GROUP BY site_id, local_day
+            `).bind(...unionBinds).all<SiteSummary & { local_day: string | null }>();
+            for (const r of rows.results) {
+              if (!r.local_day) continue;
+              const isToday = !!split.today && r.local_day === split.today.day;
+              const isPastInRange = split.hasPast && r.local_day >= split.pastStart && r.local_day <= split.pastEnd;
+              if (!isToday && !isPastInRange) continue;
+              if (isPastInRange && rolledUpDays.get(r.site_id)?.has(r.local_day)) continue;
+              addSummary(out, r);
             }
           }
-          if (anyMissing) neededSpans.push(sp);
-        }
-        if (split.today) neededSpans.push(split.today);
+        };
 
-        if (neededSpans.length > 0) {
-          // If only quiet sites are missing old rollup days while busy sites
-          // already have all past days rolled up, separate today (all sites) from
-          // missing past days (only the sites actually missing those days!) so
-          // a quiet new site never forces a 30-day raw scan on a 500k-row flagship!
-          const pastOnlySpans = neededSpans.filter((sp) => !split.today || sp.day !== split.today.day);
-          const runLiveBatch = async (targetIds: string[], spans: LocalDaySpan[]) => {
-            if (targetIds.length === 0 || spans.length === 0) return;
-            const loTs = spans[0].startTs;
-            const hiTs = spans[spans.length - 1].endTs;
-            const tables = await eventTables(db, loTs, hiTs);
-            if (tables.length === 0) return;
-            const subChunk = Math.max(1, Math.min(targetIds.length, Math.floor(90 / Math.max(1, tables.length)) - 2));
-            const dayCase = buildLocalDayCaseSql(spans);
-            for (let j = 0; j < targetIds.length; j += subChunk) {
-              const sub = targetIds.slice(j, j + subChunk);
-              const subMarks = sub.map(() => '?').join(',');
-              const unionParts = tables.map(
-                (t) => `SELECT site_id, ts, visitor_id, session_id, verdict FROM ${t} WHERE site_id IN (${subMarks}) AND event = 'pageview' AND ts >= ? AND ts < ?`,
-              );
-              const unionBinds = tables.flatMap(() => [...sub, loTs, hiTs]);
-              const rows = await db.prepare(`
-                SELECT site_id,
-                  ${dayCase} AS local_day,
-                  COUNT(*) AS pv,
-                  COUNT(DISTINCT visitor_id) AS uv,
-                  COUNT(DISTINCT CASE WHEN verdict = 'clean' THEN visitor_id END) AS uv_clean,
-                  COUNT(DISTINCT session_id) AS sessions,
-                  COALESCE(SUM(verdict = 'clean'), 0) AS clean_count,
-                  COALESCE(SUM(verdict = 'suspect'), 0) AS suspect_count,
-                  COALESCE(SUM(verdict = 'bot'), 0) AS bot_count,
-                  COALESCE(SUM(verdict = 'crawler'), 0) AS crawler_count
-                FROM (${unionParts.join(' UNION ALL ')})
-                GROUP BY site_id, local_day
-              `).bind(...unionBinds).all<SiteSummary & { local_day: string | null }>();
-              for (const r of rows.results) {
-                if (!r.local_day) continue;
-                const isToday = !!split.today && r.local_day === split.today.day;
-                const isPastInRange = split.hasPast && r.local_day >= split.pastStart && r.local_day <= split.pastEnd;
-                if (!isToday && !isPastInRange) continue;
-                if (isPastInRange && rolledUpDays.get(r.site_id)?.has(r.local_day)) continue;
-                addSummary(out, r);
-              }
-            }
-          };
-
-          if (split.today) await runLiveBatch(chunk, [split.today]);
-          if (pastOnlySpans.length > 0 && sitesNeedingMissingPast.size > 0) {
-            await runLiveBatch([...sitesNeedingMissingPast], pastOnlySpans);
-          }
+        if (split.today) await runLiveBatch(chunk, [split.today]);
+        for (const grp of pastGroups) {
+          await runLiveBatch(grp.siteIds, grp.spans);
         }
       }
     }
@@ -3040,9 +3088,10 @@ export async function ranking(
   periodToken?: string | null,
 ) {
   const siteRows = await db.prepare(
-    "SELECT site_id, name, allowed_domains, owner_id, COALESCE(timezone, 'UTC') AS timezone, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE status = 'active' AND deleted_at IS NULL AND name != '__pvuv_selftest'",
+    "SELECT site_id, name, allowed_domains, owner_id, COALESCE(timezone, 'UTC') AS timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE status = 'active' AND deleted_at IS NULL AND name != '__pvuv_selftest'",
   ).all<{
     site_id: string; name: string; allowed_domains: string; owner_id: string; timezone: string;
+    created_at: number | null;
     lifecycle_status: string | null; status_changed_at: number | null;
     parked: number | null; parked_at: number | null;
   }>();
@@ -3079,6 +3128,13 @@ export async function ranking(
     if (isOwned(src)) cur.internal += pvc; else cur.external += pvc;
     splitMap.set(sid, cur);
   };
+
+  const createdAtMap = new Map<string, number>();
+  for (const s of targetSites) {
+    if (typeof s.created_at === 'number' && Number.isFinite(s.created_at) && s.created_at > 0) {
+      createdAtMap.set(s.site_id, s.created_at);
+    }
+  }
 
   // Group sites by timezone so Asia/Shanghai sites use their own local day
   // windows (not UTC), and fuse rollup history + live today / missing days so
@@ -3191,17 +3247,16 @@ export async function ranking(
         await runLiveSpan(chunk, [], true);
       } else {
         if (sp.today) await runLiveSpan(chunk, [sp.today], false);
-        const missingSites = new Set<string>();
-        const missingSpans: LocalDaySpan[] = [];
-        for (const ms of pastFallbackSpans) {
-          let any = false;
-          for (const sid of chunk) {
-            if (!rolledUpDays.get(sid)?.has(ms.day)) { any = true; missingSites.add(sid); }
-          }
-          if (any) missingSpans.push(ms);
-        }
-        if (missingSpans.length > 0 && missingSites.size > 0) {
-          await runLiveSpan([...missingSites], missingSpans, false);
+        const pastGroups = groupMissingSpansBySiteSet(pastFallbackSpans, (ms) =>
+          chunk.filter((sid) => {
+            if (rolledUpDays.get(sid)?.has(ms.day)) return false;
+            const created = createdAtMap.get(sid);
+            if (created != null && ms.endTs <= created) return false;
+            return true;
+          }),
+        );
+        for (const grp of pastGroups) {
+          await runLiveSpan(grp.siteIds, grp.spans, false);
         }
       }
     }

@@ -160,6 +160,7 @@
     </select>
   </div>
 
+  <div id="sitesErrBanner" class="panel" hidden style="margin-bottom:14px"></div>
   <div id="sites"><p class="loading" data-i18n="loading…">loading…</p></div>
   <div id="streetRoot" hidden></div>
   <div id="roadmapsRoot" hidden></div>
@@ -1280,6 +1281,21 @@ async function openRecycleBin() {
 }
 document.getElementById('btnBin').addEventListener('click', openRecycleBin);
 
+function showSitesRetryBanner(onRetry) {
+  const el = document.getElementById('sitesErrBanner');
+  if (!el) return;
+  el.innerHTML = `<div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">`
+    + `<span class="muted">⚠️ ${te('Temporarily busy — click Retry')}</span>`
+    + `<button type="button" class="btn sm" id="sitesRetryBtn">${te('Retry')}</button></div>`;
+  el.hidden = false;
+  const b = document.getElementById('sitesRetryBtn');
+  if (b && onRetry) b.addEventListener('click', onRetry);
+}
+function hideSitesRetryBanner() {
+  const el = document.getElementById('sitesErrBanner');
+  if (el) el.hidden = true;
+}
+
 async function fetchJsonRetry(url) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const r = await guard(await fetch(url));
@@ -1300,16 +1316,28 @@ async function loadStreetSummary() {
   try {
     const d = await fetchJsonRetry(`/api/sites/street-summary?period=${encodeURIComponent(reqPeriod)}`);
     if (seq !== streetReqSeq || reqPeriod !== activePeriod) return;
+    hideSitesRetryBanner();
     streetData = d;
     streetDataPeriod = reqPeriod;
     summaryUvApprox = !!d.uv_approx;
     summaryMap = new Map((d.sites || []).map((o) => [o.site_id, o]));
     renderSites();
-  } catch { /* keep street cards with graceful fallback */ }
+  } catch (err) {
+    if (seq !== streetReqSeq || reqPeriod !== activePeriod || (err && err.message === 'auth')) return;
+    showSitesRetryBanner(() => { hideSitesRetryBanner(); loadStreetSummary(); loadRanking(); });
+  }
 }
 
 async function loadSites() {
-  const data = await fetchJsonRetry('/api/sites');
+  hideSitesRetryBanner();
+  let data;
+  try {
+    data = await fetchJsonRetry('/api/sites');
+  } catch (err) {
+    if (err && err.message === 'auth') return;
+    showSitesRetryBanner(() => { loadSites(); loadRanking(); });
+    return;
+  }
   cachedSites = data.sites || [];
   const bc = document.getElementById('binCount');
   const tc = Number(data.trashed_count || 0);
@@ -1328,10 +1356,14 @@ async function loadSites() {
   }
   try {
     const d = await fetchJsonRetry(`/api/sites/summary?period=${encodeURIComponent(activePeriod)}`);
+    hideSitesRetryBanner();
     summaryUvApprox = !!d.uv_approx;
     summaryMap = new Map((d.sites || []).map((o) => [o.site_id, o]));
     renderSites();
-  } catch { /* keep cards without summary */ }
+  } catch (err) {
+    if (err && err.message === 'auth') return;
+    showSitesRetryBanner(() => { loadSites(); loadRanking(); });
+  }
 }
 
 function renderRanking() {

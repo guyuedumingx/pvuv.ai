@@ -1413,16 +1413,18 @@ async function loadUtm() {
   }
 }
 async function loadCtit() {
+  const gen = dataGen;
   const ctitEl = document.getElementById('ctit');
   if (!lastGoalsCount) {
-    ctitLoadedGen = dataGen;
+    ctitLoadedGen = gen;
     ctitEl.innerHTML = `<p class="muted">${te('no data yet')}</p>`;
     return;
   }
   ctitEl.innerHTML = `<p class="loading">${te('loading…')}</p>`;
   try {
     const d = await get('ctit');
-    ctitLoadedGen = dataGen;
+    if (gen !== dataGen) return;
+    ctitLoadedGen = gen;
     if (!d || !d.n) { ctitEl.innerHTML = `<p class="muted">${te('no data yet')}</p>`; return; }
     const max = Math.max(1, ...d.buckets.map((b) => b.n));
     const bars = d.buckets.map((b) => `
@@ -1440,7 +1442,7 @@ async function loadCtit() {
       + (d.flag === 'fast_spike' ? ` · <span style="color:var(--bad-text)">${te('⚠ suspicious: ')}${pctf(d.fast_share)} ${te('convert within 10s of arriving')}</span>` : '')
       + '</p>';
   } catch (err) {
-    if (err && err.message === 'auth') return;
+    if (gen !== dataGen || (err && err.message === 'auth')) return;
     renderRetryNotice(ctitEl, loadCtit);
   }
 }
@@ -2030,8 +2032,10 @@ function donut(tot) {
 }
 
 async function loadQuality() {
+  const gen = dataGen;
   try {
     const qy = await get('quality');
+    if (gen !== dataGen) return;
     donut(qy.totals);
     const firedFlags = Object.entries(qy.flags || {}).filter(([, n]) => n > 0).sort((a, b) => b[1] - a[1]);
     document.getElementById('flags').innerHTML = firedFlags.length
@@ -2039,7 +2043,11 @@ async function loadQuality() {
         + `<table><tr><th>${te('Signal')}</th><th class="num">${te('Events')}</th></tr>`
         + firedFlags.map(([k, n]) => `<tr><td title="${esc(signalHelp(k))}">${esc(signalLabel(k))}</td><td class="num">${fmt(n)}</td></tr>`).join('') + '</table>'
       : `<p class="muted">${te('no signals fired — traffic looks clean')}</p>`;
-  } catch { /* ignore */ }
+  } catch (err) {
+    if (gen !== dataGen || (err && err.message === 'auth')) return;
+    renderRetryNotice(document.getElementById('quality'), loadQuality);
+    renderRetryNotice(document.getElementById('flags'), loadQuality);
+  }
 }
 
 async function loadCrawlers() {

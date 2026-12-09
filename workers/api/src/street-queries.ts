@@ -17,7 +17,7 @@ import {
   computeSiteLevel, inferBuildingArchetype, computeBusinessGrade, computeStreetGrade,
   type BuildingArchetype, type BusinessGradeLetter, type GradeSubScores, type LevelInfo,
 } from '../../../shared/tycoon';
-import { parsePeriod, eventTables, buildLocalDayCaseSql, roundRate, overview, vitals, breakdown, timeseries, type Period } from './queries';
+import { parsePeriod, eventTables, buildLocalDayCaseSql, groupMissingSpansBySiteSet, resolveSiteCreatedAt, roundRate, overview, vitals, breakdown, timeseries, type Period } from './queries';
 import { frictionDiagnostics } from './deep-queries';
 import { normalizeSiteLifecycle, type SiteLifecycleStatus } from './site-lifecycle';
 
@@ -26,6 +26,7 @@ export interface StreetSiteMeta {
   name?: string;
   allowed_domains?: string | null;
   timezone?: string | null;
+  created_at?: number | null;
   lifecycle_status?: string | null;
   status_changed_at?: number | null;
   parked?: number | boolean | null;
@@ -259,6 +260,7 @@ export async function sitesStreetSummary(
   }
 
   let uvApprox = false;
+  const createdAtMap = await resolveSiteCreatedAt(db, sites);
   const accMap = new Map<string, SiteAcc>();
   const byTz = new Map<string, StreetSiteMeta[]>();
 
@@ -482,10 +484,21 @@ export async function sitesStreetSummary(
 
       // Helper to run targeted partial-index raw scans ONLY for a specific set
       // of sites and local day spans (today, or specific unrolled past days).
+      // `perfScope` strictly partitions acceptance across callers so two passes
+      // can NEVER accumulate the same (site_id, local_day) twice:
+      //   - 'subday': rolling 24h window
+      //   - 'today':  local today ONLY
+      //   - 'unrolled': past days with NO rollup_site_daily row
+      //   - 'perf_only': past days WITH rollup_site_daily row whose rollup_version < 2
       const runLiveSpan = async (
         targetIds: string[],
         spans: Array<{ day: string; startTs: number; endTs: number }>,
-        mode: { needCore: boolean; needPerf: boolean; isSubDay: boolean },
+        mode: {
+          needCore: boolean;
+          needPerf: boolean;
+          isSubDay: boolean;
+          perfScope: 'subday' | 'today' | 'unrolled' | 'perf_only';
+        },
       ) => {
         if (targetIds.length === 0 || (!mode.isSubDay && spans.length === 0)) return;
         const loTs = mode.isSubDay ? rawStartTs : spans[0].startTs;
@@ -542,13 +555,14 @@ export async function sitesStreetSummary(
               ]);
 
               const acceptDay = (sid: string, localDay: string | null): boolean => {
-                if (mode.isSubDay) return true;
+                if (mode.perfScope === 'subday') return true;
                 if (!localDay) return false;
-                const isToday = !!split.today && localDay === split.today.day;
-                const isPastInRange = split.hasPast && localDay >= split.pastStart && localDay <= split.pastEnd;
-                if (!isToday && !isPastInRange) return false;
-                if (isPastInRange && rolledUpDays.get(sid)?.has(localDay)) return false;
-                return true;
+                if (mode.perfScope === 'today') return !!split.today && localDay === split.today.day;
+                if (mode.perfScope === 'unrolled') {
+                  return split.hasPast && localDay >= split.pastStart && localDay <= split.pastEnd
+                    && !rolledUpDays.get(sid)?.has(localDay);
+                }
+                return false;
               };
 
               for (const r of pvRows.results) {
@@ -577,13 +591,16 @@ export async function sitesStreetSummary(
             for (const table of tables) {
               subTasks.push((async () => {
                 const acceptPerfDay = (sid: string, localDay: string | null): boolean => {
-                  if (mode.isSubDay) return true;
+                  if (mode.perfScope === 'subday') return true;
                   if (!localDay) return false;
-                  const isToday = !!split.today && localDay === split.today.day;
+                  if (mode.perfScope === 'today') return !!split.today && localDay === split.today.day;
                   const isPastInRange = split.hasPast && localDay >= split.pastStart && localDay <= split.pastEnd;
-                  if (!isToday && !isPastInRange) return false;
-                  if (isPastInRange && perfRolledDays.get(sid)?.has(localDay)) return false;
-                  return true;
+                  if (!isPastInRange) return false;
+                  const hasCore = !!rolledUpDays.get(sid)?.has(localDay);
+                  const hasPerf = !!perfRolledDays.get(sid)?.has(localDay);
+                  if (mode.perfScope === 'unrolled') return !hasCore;
+                  if (mode.perfScope === 'perf_only') return hasCore && !hasPerf;
+                  return false;
                 };
 
                 const [frRows, h404Rows, vitRows, hrPvRows, hrGoalRows] = await Promise.all([
@@ -705,38 +722,36 @@ export async function sitesStreetSummary(
         }
       };
 
-      // 4. Schedule ONLY the minimal raw scans actually needed
+      // 4. Schedule ONLY the minimal raw scans actually needed, strictly
+      //    pruned by each site's created_at and grouped by identical site sets
+      //    with mutually disjoint perfScope domains (zero 2x double-counting
+      //    and zero Cartesian bounding-box pollution on 30d queries!).
       if (period.subDay) {
-        tasks.push(runLiveSpan(ids, [], { needCore: true, needPerf: true, isSubDay: true }));
+        tasks.push(runLiveSpan(ids, [], { needCore: true, needPerf: true, isSubDay: true, perfScope: 'subday' }));
       } else {
         if (split.today) {
-          tasks.push(runLiveSpan(ids, [split.today], { needCore: true, needPerf: true, isSubDay: false }));
+          tasks.push(runLiveSpan(ids, [split.today], { needCore: true, needPerf: true, isSubDay: false, perfScope: 'today' }));
         }
-        // Separate past days missing core rollup vs past days missing only v32 perf/hourly rollup
-        const missingCoreSites = new Set<string>();
-        const missingCoreSpans: Array<{ day: string; startTs: number; endTs: number }> = [];
-        const missingPerfOnlySites = new Set<string>();
-        const missingPerfOnlySpans: Array<{ day: string; startTs: number; endTs: number }> = [];
-        for (const sp of pastFallbackSpans) {
-          let anyMissingCore = false;
-          let anyMissingPerf = false;
-          for (const sid of ids) {
-            if (!rolledUpDays.get(sid)?.has(sp.day)) {
-              anyMissingCore = true;
-              missingCoreSites.add(sid);
-            } else if (!perfRolledDays.get(sid)?.has(sp.day)) {
-              anyMissingPerf = true;
-              missingPerfOnlySites.add(sid);
-            }
-          }
-          if (anyMissingCore) missingCoreSpans.push(sp);
-          if (anyMissingPerf) missingPerfOnlySpans.push(sp);
+        const coreGroups = groupMissingSpansBySiteSet(pastFallbackSpans, (sp) =>
+          ids.filter((sid) => {
+            if (rolledUpDays.get(sid)?.has(sp.day)) return false;
+            const created = createdAtMap.get(sid);
+            if (created != null && sp.endTs <= created) return false;
+            return true;
+          }),
+        );
+        const perfOnlyGroups = groupMissingSpansBySiteSet(pastFallbackSpans, (sp) =>
+          ids.filter((sid) => {
+            if (!rolledUpDays.get(sid)?.has(sp.day)) return false;
+            if (perfRolledDays.get(sid)?.has(sp.day)) return false;
+            return true;
+          }),
+        );
+        for (const grp of coreGroups) {
+          tasks.push(runLiveSpan(grp.siteIds, grp.spans, { needCore: true, needPerf: true, isSubDay: false, perfScope: 'unrolled' }));
         }
-        if (missingCoreSpans.length > 0 && missingCoreSites.size > 0) {
-          tasks.push(runLiveSpan([...missingCoreSites], missingCoreSpans, { needCore: true, needPerf: true, isSubDay: false }));
-        }
-        if (missingPerfOnlySpans.length > 0 && missingPerfOnlySites.size > 0) {
-          tasks.push(runLiveSpan([...missingPerfOnlySites], missingPerfOnlySpans, { needCore: false, needPerf: true, isSubDay: false }));
+        for (const grp of perfOnlyGroups) {
+          tasks.push(runLiveSpan(grp.siteIds, grp.spans, { needCore: false, needPerf: true, isSubDay: false, perfScope: 'perf_only' }));
         }
       }
 

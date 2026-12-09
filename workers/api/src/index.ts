@@ -185,8 +185,8 @@ async function route(request: Request, env: Env): Promise<Response> {
     const f = callerSiteSqlFilter(caller);
     const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
     const rows = await env.DB.prepare(
-      `SELECT site_id, timezone FROM sites WHERE ${where.join(' AND ')}`,
-    ).bind(...f.binds).all<{ site_id: string; timezone: string | null }>();
+      `SELECT site_id, timezone, created_at FROM sites WHERE ${where.join(' AND ')}`,
+    ).bind(...f.binds).all<{ site_id: string; timezone: string | null; created_at: number | null }>();
     return json(await sitesSummary(env.DB, rows.results, url.searchParams.get('period')));
   }
 
@@ -201,9 +201,9 @@ async function route(request: Request, env: Env): Promise<Response> {
     const f = callerSiteSqlFilter(caller);
     const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses, ...lc.clauses];
     const rows = await env.DB.prepare(
-      `SELECT site_id, name, allowed_domains, timezone, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
+      `SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
     ).bind(...f.binds, ...lc.binds).all<{
-      site_id: string; name: string; allowed_domains: string | null; timezone: string | null;
+      site_id: string; name: string; allowed_domains: string | null; timezone: string | null; created_at: number | null;
       lifecycle_status: string | null; status_changed_at: number | null;
       parked: number | null; parked_at: number | null;
     }>();

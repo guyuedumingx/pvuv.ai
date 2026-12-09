@@ -63,7 +63,6 @@ export async function runHourlyRollup(env: Env, now = Date.now()): Promise<void>
   const existing = await existingEventTables(env.DB);
   await ensurePartitionSchema(env, existing); // cheap + idempotent, every run
   await backfillHotColumnsOnce(env);          // one-time (0012); no-op after first run
-  await backfillPerfColumnsOnce(env);         // one-time (0032); no-op after first run
   // A session is "closed" (no further interaction/leave can arrive) once it has
   // been idle past the session window — only then is "no page_leave" final.
   const idleCutoff = now - SESSION_IDLE_MS;
@@ -106,6 +105,10 @@ export async function runHourlyRollup(env: Env, now = Date.now()): Promise<void>
       }
     }
   }
+
+  // Run one-time historical v32 backfill AFTER fresh today+yesterday rollups so
+  // historical backfill work can never starve or delay live hourly rollups.
+  await backfillPerfColumnsOnce(env);         // one-time (0032); no-op after first run
 }
 
 export interface BackfillRollupsResult {
@@ -187,16 +190,41 @@ export async function backfillRollups(
  * has no ADD COLUMN IF NOT EXISTS). Failures are logged, never fatal — a broken
  * partition must not stop the rollup for every site.
  */
-async function ensurePartitionSchema(env: Env, existing: Set<string>): Promise<void> {
+export async function ensurePartitionSchema(env: Env, existing: Set<string>): Promise<void> {
   for (const table of existing) {
     const suffix = table.slice('events_'.length);
     try {
       // same repair the consumer applies before writing (shared EVENT_LATE_COLUMNS),
       // so back-months nobody is currently writing to also stay current
       await ensureEventColumns(env.DB, suffix);
-      await env.DB.batch(eventsIndexDDL(suffix).map((sql) => env.DB.prepare(sql)));
     } catch (err) {
-      console.error(`rollup: schema ensure failed for ${table}`, err);
+      console.error(`rollup: column ensure failed for ${table}`, err);
+    }
+
+    // Check which indexes already exist before issuing DDL: on already-indexed
+    // partitions this runs zero CREATE INDEX statements, and when new indexes
+    // are added to a large 500k+ row partition we build them one-by-one outside
+    // a single D1 batch() so each completed index commits immediately instead
+    // of rolling back all indexes if one exceeds the per-statement budget.
+    let existingIndexes = new Set<string>();
+    try {
+      const idxRows = await env.DB
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?")
+        .bind(table)
+        .all<{ name: string }>();
+      existingIndexes = new Set(idxRows.results.map((r) => r.name));
+    } catch (err) {
+      console.error(`rollup: index discovery failed for ${table}`, err);
+    }
+
+    for (const sql of eventsIndexDDL(suffix)) {
+      const match = sql.match(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)/i);
+      if (match && existingIndexes.has(match[1])) continue;
+      try {
+        await env.DB.prepare(sql).run();
+      } catch (err) {
+        console.error(`rollup: index ensure failed for ${table} (${match?.[1] ?? 'unknown'})`, err);
+      }
     }
   }
 }
@@ -284,12 +312,20 @@ async function backfillHotColumnsOnce(env: Env): Promise<void> {
 
 const PERF_BACKFILL_FLAG = 'rollup_perfcols_backfilled_v32';
 const PERF_BACKFILL_CURSOR = 'rollup_perfcols_cursor_v32';
-const PERF_BACKFILL_DAYS_PER_RUN = 25;
+const PERF_BACKFILL_DAYS_PER_RUN = 6;
 
 /** One-time, resumable backfill for migration 0032: populates the additive
  *  per-verdict UV, friction, 404, vitals columns on rollup_site_daily (marking
- *  rollup_version = 2) and fills rollup_site_hourly for already-rolled-up days. */
-async function backfillPerfColumnsOnce(env: Env): Promise<void> {
+ *  rollup_version = 2) and fills rollup_site_hourly for already-rolled-up days.
+ *
+ *  Failure-safe:
+ *  - Decouples hourly rollup and daily perf-column UPDATE into separate D1
+ *    operations so a heavy site-day stays inside D1's per-request budget,
+ *    and only marks `rollup_version = 2` once BOTH succeed.
+ *  - Never advances the persisted cursor past a failed `(site_id, day)` and
+ *    never sets `rollup_perfcols_backfilled_v32 = '1'` unless zero rows remain
+ *    with `COALESCE(rollup_version, 0) < 2`. */
+export async function backfillPerfColumnsOnce(env: Env): Promise<void> {
   let cursor: string;
   try {
     if (await readSetting(env.DB, PERF_BACKFILL_FLAG) === '1') return;
@@ -309,13 +345,21 @@ async function backfillPerfColumnsOnce(env: Env): Promise<void> {
     return; // pre-0032 schema
   }
 
+  let safeCursor = cursor;
+  let hadFailure = false;
+
   for (const row of rows.results) {
+    const key = `${row.site_id}|${row.day}`;
     const [y, m, d] = row.day.split('-').map(Number);
+    let ok = true;
     if (y && m && d) {
       const span = localDaySpan(row.timezone || 'UTC', y, m - 1, d);
       const tables = tablesForSpan(span.startTs, span.endTs, existing);
       if (tables.length > 0) {
         try {
+          // 1. Populate rollup_site_hourly first as its own small batch.
+          await env.DB.batch(hourlyRollupStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs));
+          // 2. Only once hourly succeeds, populate daily v32 columns and set rollup_version = 2.
           const ev = eventSpan(
             tables,
             'site_id, ts, event, visitor_id, verdict, rage_count, dead_count, err_count, quick_back_count, http_status, lcp_ms, cls, inp_ms',
@@ -323,37 +367,64 @@ async function backfillPerfColumnsOnce(env: Env): Promise<void> {
             span.startTs,
             span.endTs,
           );
-          await env.DB.batch([
-            env.DB.prepare(`
-              UPDATE rollup_site_daily SET
-                (uv_clean, uv_suspect, uv_bot, uv_crawler,
-                 rage_count, dead_count, err_count, quick_back_count, hits_404,
-                 lcp_sum, lcp_n, cls_sum, cls_n, inp_sum, inp_n, rollup_version) = (
-                  SELECT
-                    ${PERF_COLS_SQL}, 2
-                  FROM ${ev.sql}
-                )
-              WHERE site_id = ? AND day = ?
-            `).bind(...ev.binds, row.site_id, row.day),
-            ...hourlyRollupStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs),
-          ]);
+          await env.DB.prepare(`
+            UPDATE rollup_site_daily SET
+              (uv_clean, uv_suspect, uv_bot, uv_crawler,
+               rage_count, dead_count, err_count, quick_back_count, hits_404,
+               lcp_sum, lcp_n, cls_sum, cls_n, inp_sum, inp_n, rollup_version) = (
+                SELECT
+                  ${PERF_COLS_SQL}, 2
+                FROM ${ev.sql}
+              )
+            WHERE site_id = ? AND day = ?
+          `).bind(...ev.binds, row.site_id, row.day).run();
         } catch (err) {
+          ok = false;
+          hadFailure = true;
           console.error(`rollup: 0032 backfill failed for ${row.site_id} ${row.day}`, err);
         }
       } else {
-        await env.DB.prepare('UPDATE rollup_site_daily SET rollup_version = 2 WHERE site_id = ? AND day = ?')
-          .bind(row.site_id, row.day).run().catch(() => {});
+        try {
+          await env.DB.prepare('UPDATE rollup_site_daily SET rollup_version = 2 WHERE site_id = ? AND day = ?')
+            .bind(row.site_id, row.day).run();
+        } catch (err) {
+          ok = false;
+          hadFailure = true;
+          console.error(`rollup: 0032 backfill mark-empty failed for ${row.site_id} ${row.day}`, err);
+        }
       }
     }
-    cursor = `${row.site_id}|${row.day}`;
+    // Only advance the checkpoint while no earlier row in this batch has failed,
+    // so failed rows are guaranteed to be retried on the next hourly run while
+    // later rows that already succeeded are skipped via `rollup_version < 2`.
+    if (ok && !hadFailure) {
+      safeCursor = key;
+    }
+  }
+
+  if (hadFailure) {
+    if (safeCursor !== cursor) {
+      await writeSetting(env.DB, PERF_BACKFILL_CURSOR, safeCursor);
+    }
+    console.log(`rollup: 0032 backfill had failures; holding cursor at ${safeCursor || '(start)'}`);
+    return;
   }
 
   if (rows.results.length < PERF_BACKFILL_DAYS_PER_RUN) {
-    await writeSetting(env.DB, PERF_BACKFILL_FLAG, '1');
-    console.log('rollup: 0032 perf-column backfill complete');
+    const remaining = await env.DB
+      .prepare('SELECT COUNT(*) AS n FROM rollup_site_daily WHERE COALESCE(rollup_version, 0) < 2')
+      .first<{ n: number }>();
+    if ((remaining?.n ?? 0) === 0) {
+      await writeSetting(env.DB, PERF_BACKFILL_FLAG, '1');
+      console.log('rollup: 0032 perf-column backfill complete');
+    } else {
+      // Earlier rows still need backfill (e.g. written before cursor): reset cursor.
+      await writeSetting(env.DB, PERF_BACKFILL_CURSOR, '');
+      console.log(`rollup: 0032 backfill found ${remaining?.n} remaining < v2 rows; resetting cursor`);
+    }
   } else {
-    await writeSetting(env.DB, PERF_BACKFILL_CURSOR, cursor);
-    console.log(`rollup: 0032 backfill progress → ${cursor}`);
+    await writeSetting(env.DB, PERF_BACKFILL_CURSOR, safeCursor);
+    console.log(`rollup: 0032 backfill progress → ${safeCursor}`);
   }
 }
 
@@ -390,23 +461,25 @@ const HOT_TALLY_SQL =
    COALESCE(SUM(CASE WHEN event = 'pageview' AND ${searchRefDomainSql('ref_domain')} THEN 1 ELSE 0 END), 0)`;
 
 /** Additive 0032 per-verdict UV, friction, 404, and Core Web Vitals sums —
- *  shared between rollupSiteDay() and backfillPerfColumnsOnce(). */
+ *  shared between rollupSiteDay() and backfillPerfColumnsOnce().
+ *  Friction & vitals match street-queries.ts / deep-queries.ts strictly by
+ *  filtering to event IN ('page_leave','page_pulse'). */
 const PERF_COLS_SQL =
   `COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'clean' THEN visitor_id END),
    COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'suspect' THEN visitor_id END),
    COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'bot' THEN visitor_id END),
    COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict = 'crawler' THEN visitor_id END),
-   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(rage_count, 0) ELSE 0 END), 0),
-   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(dead_count, 0) ELSE 0 END), 0),
-   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(err_count, 0) ELSE 0 END), 0),
-   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(quick_back_count, 0) ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') THEN COALESCE(rage_count, 0) ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') THEN COALESCE(dead_count, 0) ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') THEN COALESCE(err_count, 0) ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') THEN COALESCE(quick_back_count, 0) ELSE 0 END), 0),
    COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND (event = '404' OR http_status = 404) THEN 1 ELSE 0 END), 0),
-   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND lcp_ms > 0 AND lcp_ms < 60000 THEN lcp_ms ELSE 0 END), 0),
-   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND lcp_ms > 0 AND lcp_ms < 60000 THEN 1 ELSE 0 END), 0),
-   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND cls >= 0 AND cls < 10 THEN cls ELSE 0 END), 0),
-   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND cls >= 0 AND cls < 10 THEN 1 ELSE 0 END), 0),
-   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND inp_ms > 0 AND inp_ms < 60000 THEN inp_ms ELSE 0 END), 0),
-   COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND inp_ms > 0 AND inp_ms < 60000 THEN 1 ELSE 0 END), 0)`;
+   COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') AND lcp_ms > 0 AND lcp_ms < 60000 THEN lcp_ms ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') AND lcp_ms > 0 AND lcp_ms < 60000 THEN 1 ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') AND cls >= 0 AND cls < 10 THEN cls ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') AND cls >= 0 AND cls < 10 THEN 1 ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') AND inp_ms > 0 AND inp_ms < 60000 THEN inp_ms ELSE 0 END), 0),
+   COALESCE(SUM(CASE WHEN event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') AND inp_ms > 0 AND inp_ms < 60000 THEN 1 ELSE 0 END), 0)`;
 
 function hourlyRollupStmts(
   db: D1Database,

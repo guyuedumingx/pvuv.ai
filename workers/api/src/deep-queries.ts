@@ -493,7 +493,8 @@ export async function frictionDiagnostics(
   for (const r of qbPageRows.results) {
     const pg = getPage(r.path);
     pg.quick_backs += r.qb || 0;
-    pg.affected_visitors = Math.min(Math.max(pg.uv, pg.affected_visitors + (r.qb_visitors || 0)), pg.affected_visitors + (r.qb_visitors || 0));
+    const nextAff = pg.affected_visitors + (r.qb_visitors || 0);
+    pg.affected_visitors = pg.uv > 0 ? Math.min(pg.uv, nextAff) : nextAff;
     totalQb += r.qb || 0;
     inferredQbVisitors += r.qb_visitors || 0;
   }
@@ -601,13 +602,11 @@ export async function frictionDiagnostics(
     .slice(0, 30);
 
   const uvTotal = Math.max(pvSiteRow?.uv ?? 0, frSiteRow?.affected_visitors ?? 0);
-  const affectedCount = Math.min(uvTotal || Number.MAX_SAFE_INTEGER, (frSiteRow?.affected_visitors ?? 0) + (frSiteRow?.affected_visitors ? 0 : inferredQbVisitors));
   const affectedFinal = frSiteRow?.affected_visitors ? Math.min(uvTotal || frSiteRow.affected_visitors, Math.max(frSiteRow.affected_visitors, inferredQbVisitors)) : Math.min(uvTotal || inferredQbVisitors, inferredQbVisitors);
   const affectedShare = uvTotal > 0 ? Math.round((affectedFinal / uvTotal) * 1000) / 1000 : 0;
   const siteScore = uvTotal > 0 && (totalRage + totalDead + totalQb + totalErr) > 0
     ? Math.min(100, Math.round(affectedShare * 70 + Math.min(30, Math.log1p(totalErr * 3 + totalRage * 2 + totalDead + totalQb) * 8)))
     : 0;
-  void affectedCount;
 
   return {
     summary: {

@@ -22,6 +22,7 @@ export * from ${JSON.stringify(path.resolve('workers/api/src/deep-queries.ts'))}
 export * from ${JSON.stringify(path.resolve('workers/api/src/agent-collab.ts'))};
 export * from ${JSON.stringify(path.resolve('workers/api/src/auth.ts'))};
 export * from ${JSON.stringify(path.resolve('workers/api/src/mcp-http.ts'))};
+export { ensureConsumerPartition } from ${JSON.stringify(path.resolve('workers/consumer/src/index.ts'))};
 export { default as apiWorker } from ${JSON.stringify(path.resolve('workers/api/src/index.ts'))};
 export { default as consoleWorker } from ${JSON.stringify(path.resolve('workers/console/src/index.ts'))};
 `;
@@ -48,6 +49,7 @@ function createD1(extraMonths = ['202612']) {
     for (const ddl of mod.eventsTableDDL(suffix)) sqlite.exec(ddl);
   }
   const executedSql = [];
+  const executedCalls = [];
 
   function makeStmt(sql, binds = []) {
     return {
@@ -56,11 +58,13 @@ function createD1(extraMonths = ['202612']) {
       },
       async all() {
         executedSql.push(sql);
+        executedCalls.push({ sql, binds: [...binds] });
         const s = sqlite.prepare(sql);
         return { results: s.all(...binds), success: true, meta: {} };
       },
       async first(col) {
         executedSql.push(sql);
+        executedCalls.push({ sql, binds: [...binds] });
         const s = sqlite.prepare(sql);
         const row = s.get(...binds);
         if (!row) return null;
@@ -68,6 +72,7 @@ function createD1(extraMonths = ['202612']) {
       },
       async run() {
         executedSql.push(sql);
+        executedCalls.push({ sql, binds: [...binds] });
         const s = sqlite.prepare(sql);
         const info = s.run(...binds);
         return { success: true, meta: { changes: Number(info.changes), last_row_id: Number(info.lastInsertRowid) } };
@@ -78,6 +83,7 @@ function createD1(extraMonths = ['202612']) {
   return {
     sqlite,
     executedSql,
+    executedCalls,
     prepare(sql) { return makeStmt(sql); },
     async batch(stmts) {
       sqlite.exec('BEGIN');
@@ -94,19 +100,19 @@ function createD1(extraMonths = ['202612']) {
   };
 }
 
-test('1. Migration 0032 is strictly additive, preserves rows, and enables covering partial index query plans', () => {
+test('1. Migration 0032 is strictly additive, preserves rows, and hits COVERING INDEX on the real 70-col schema (no ANALYZE)', () => {
   const mig32 = fs.readFileSync(path.resolve('migrations/0032_high_volume_perf_and_accuracy.sql'), 'utf8');
   const noComments = mig32.replace(/--[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
   assert.doesNotMatch(noComments, /\bDROP\s+(TABLE|COLUMN|INDEX)\b/i, '0032 must never DROP anything');
   assert.doesNotMatch(noComments, /\bDELETE\s+FROM\b/i, '0032 must never DELETE historical rows');
 
-  // Simulate pre-0032 database with existing rollup_site_daily row
-  const sqlite = new DatabaseSync(':memory:');
-  sqlite.exec(`
+  // 1a. Simulate pre-0032 database with existing rollup_site_daily row & verify additive migration preserves rows
+  const preSqlite = new DatabaseSync(':memory:');
+  preSqlite.exec(`
     CREATE TABLE events_202607 (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       site_id TEXT NOT NULL, event TEXT NOT NULL, visitor_id TEXT NOT NULL, session_id TEXT NOT NULL,
-      path TEXT NOT NULL, ref_domain TEXT, verdict TEXT DEFAULT 'clean', bot_flags INTEGER DEFAULT 0,
+      hostname TEXT, path TEXT NOT NULL, referrer TEXT, ref_domain TEXT, verdict TEXT DEFAULT 'clean', bot_flags INTEGER DEFAULT 0,
       lcp_ms INTEGER, cls REAL, inp_ms INTEGER, fcp_ms INTEGER, ttfb_ms INTEGER,
       err_count INTEGER, rage_count INTEGER, dead_count INTEGER, quick_back_count INTEGER,
       http_status INTEGER, ts INTEGER NOT NULL
@@ -121,32 +127,43 @@ test('1. Migration 0032 is strictly additive, preserves rows, and enables coveri
     INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions, clean_count)
     VALUES ('Hy9hdxr5', '2026-12-02', 13928, 12316, 12352, 12000);
   `);
-
-  sqlite.exec(mig32);
-
-  // Existing row 100% preserved with default rollup_version = 0
-  const preserved = sqlite.prepare("SELECT pv, uv, uv_clean, rollup_version FROM rollup_site_daily WHERE site_id='Hy9hdxr5' AND day='2026-12-02'").get();
+  preSqlite.exec(mig32);
+  const preserved = preSqlite.prepare("SELECT pv, uv, uv_clean, rollup_version FROM rollup_site_daily WHERE site_id='Hy9hdxr5' AND day='2026-12-02'").get();
   assert.equal(preserved.pv, 13928);
   assert.equal(preserved.uv, 12316);
   assert.equal(preserved.uv_clean, 0);
   assert.equal(preserved.rollup_version, 0);
-
-  // Verify rollup_site_hourly table created
-  const tbl = sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='rollup_site_hourly'").get();
+  const tbl = preSqlite.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='rollup_site_hourly'").get();
   assert.equal(tbl?.name, 'rollup_site_hourly');
 
-  // Verify all 5 partial covering indexes are chosen as COVERING INDEX by SQLite query planner
-  const plans = [
-    ['idx_ev202607_pv_agg', "SELECT COUNT(*), COUNT(DISTINCT visitor_id), COUNT(DISTINCT session_id), SUM(verdict='clean') FROM events_202607 WHERE site_id=? AND event='pageview' AND ts>=? AND ts<?"],
-    ['idx_ev202607_pv_flags', "SELECT SUM(CASE WHEN bot_flags & 1 THEN 1 ELSE 0 END) FROM events_202607 WHERE site_id=? AND event='pageview' AND bot_flags != 0 AND ts>=? AND ts<?"],
-    ['idx_ev202607_404', "SELECT path, COUNT(*), COUNT(DISTINCT visitor_id) FROM events_202607 WHERE site_id=? AND (http_status = 404 OR event = '404') AND ts>=? AND ts<? GROUP BY path"],
-    ['idx_ev202607_vitals', "SELECT path, lcp_ms, cls, inp_ms, fcp_ms, ttfb_ms FROM events_202607 WHERE site_id=? AND event IN ('page_leave','page_pulse') AND (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL OR fcp_ms IS NOT NULL OR ttfb_ms IS NOT NULL) AND ts>=? AND ts<?"],
-    ['idx_ev202607_friction', "SELECT path, SUM(rage_count), SUM(dead_count), SUM(err_count), SUM(quick_back_count) FROM events_202607 WHERE site_id=? AND event IN ('page_leave','page_pulse') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0) AND ts>=? AND ts<? GROUP BY path"],
-  ];
-  for (const [idxName, sql] of plans) {
-    const details = sqlite.prepare('EXPLAIN QUERY PLAN ' + sql).all().map((r) => r.detail).join(' | ');
-    assert.match(details, new RegExp(`COVERING INDEX ${idxName}`), `expected COVERING INDEX ${idxName}, got: ${details}`);
+  // 1b. Real 70-column schema from shared/schema.sql (ALL legacy indexes present, ZERO ANALYZE)
+  // Verifies SQLite chooses COVERING INDEX even when ts is column #68 (>= 63 colUsed overflow)
+  // and competing index idx_ev202607_site_ev_ts(site_id, event, ts) exists.
+  const fullDb = createD1(['202612']);
+  const cols = fullDb.sqlite.prepare('PRAGMA table_info(events_202607)').all();
+  assert.ok(cols.length >= 68, `expected real ~70-col events_202607 table, got ${cols.length} cols`);
+
+  function assertCoveringPlans(tableName, suffix) {
+    const plans = [
+      [`idx_ev${suffix}_pv_agg`, `SELECT COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv, COUNT(DISTINCT CASE WHEN verdict='clean' THEN visitor_id END) AS uv_clean, COUNT(DISTINCT session_id) AS sessions, SUM(CASE WHEN verdict='clean' THEN 1 ELSE 0 END) AS clean_count FROM ${tableName} WHERE site_id=? AND event='pageview' AND ts>=? AND ts<?`],
+      [`idx_ev${suffix}_pv_agg`, `SELECT site_id, COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv, COUNT(DISTINCT CASE WHEN verdict='clean' THEN visitor_id END) AS uv_clean FROM ${tableName} WHERE site_id IN (?,?) AND event='pageview' AND ts>=? AND ts<? GROUP BY site_id`],
+      [`idx_ev${suffix}_pv_agg`, `SELECT CAST(((ts - ?) / 3600000) AS INTEGER) AS bucket, COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv, COUNT(DISTINCT CASE WHEN verdict='clean' THEN visitor_id END) AS uv_clean FROM ${tableName} WHERE site_id=? AND event='pageview' AND ts>=? AND ts<? GROUP BY bucket`],
+      [`idx_ev${suffix}_pv_flags`, `SELECT SUM(CASE WHEN (bot_flags & 1) != 0 THEN 1 ELSE 0 END) FROM ${tableName} WHERE site_id=? AND event='pageview' AND bot_flags != 0 AND ts>=? AND ts<?`],
+      [`idx_ev${suffix}_404`, `SELECT path AS key, COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv, COALESCE(MAX(NULLIF(referrer, '')), '') AS sample_ref FROM ${tableName} WHERE site_id=? AND (http_status = 404 OR event = '404') AND verdict NOT IN ('bot','crawler') AND ts>=? AND ts<? GROUP BY path`],
+      [`idx_ev${suffix}_404`, `SELECT site_id, COUNT(*) AS n FROM ${tableName} WHERE site_id IN (?,?) AND (http_status = 404 OR event = '404') AND verdict NOT IN ('bot','crawler') AND ts>=? AND ts<? GROUP BY site_id`],
+      [`idx_ev${suffix}_vitals`, `SELECT path, lcp_ms, cls, inp_ms, fcp_ms, ttfb_ms FROM ${tableName} WHERE site_id=? AND event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') AND (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL OR fcp_ms IS NOT NULL OR ttfb_ms IS NOT NULL) AND ts>=? AND ts<?`],
+      [`idx_ev${suffix}_vitals`, `SELECT site_id, SUM(CASE WHEN lcp_ms > 0 AND lcp_ms < 60000 THEN lcp_ms ELSE 0 END) AS lcp_sum, SUM(CASE WHEN lcp_ms > 0 AND lcp_ms < 60000 THEN 1 ELSE 0 END) AS lcp_n, SUM(CASE WHEN cls >= 0 AND cls < 10 THEN cls ELSE 0 END) AS cls_sum, SUM(CASE WHEN inp_ms > 0 AND inp_ms < 60000 THEN inp_ms ELSE 0 END) AS inp_sum FROM ${tableName} WHERE site_id IN (?,?) AND event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') AND (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL OR fcp_ms IS NOT NULL OR ttfb_ms IS NOT NULL) AND ts>=? AND ts<? GROUP BY site_id`],
+      [`idx_ev${suffix}_friction`, `SELECT COALESCE(path, '/') AS path, SUM(COALESCE(rage_count, 0)) AS rage, SUM(COALESCE(dead_count, 0)) AS dead, SUM(COALESCE(err_count, 0)) AS errors, SUM(COALESCE(quick_back_count, 0)) AS quick_backs, COUNT(DISTINCT visitor_id) AS affected_visitors FROM ${tableName} WHERE site_id=? AND event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0) AND ts>=? AND ts<? GROUP BY path`],
+      [`idx_ev${suffix}_friction`, `SELECT site_id, SUM(COALESCE(rage_count, 0)) AS rage, SUM(COALESCE(dead_count, 0)) AS dead, SUM(COALESCE(err_count, 0)) AS err, SUM(COALESCE(quick_back_count, 0)) AS qb FROM ${tableName} WHERE site_id IN (?,?) AND event IN ('page_leave','page_pulse') AND verdict NOT IN ('bot','crawler') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0) AND ts>=? AND ts<? GROUP BY site_id`],
+    ];
+    for (const [idxName, sql] of plans) {
+      const details = fullDb.sqlite.prepare('EXPLAIN QUERY PLAN ' + sql).all().map((r) => r.detail).join(' | ');
+      assert.match(details, new RegExp(`COVERING INDEX ${idxName}`), `[${tableName}] expected COVERING INDEX ${idxName}, got: ${details}`);
+    }
   }
+
+  assertCoveringPlans('events_202607', '202607');
+  assertCoveringPlans('events_202612', '202612');
 });
 
 test('2. Auth returns HTTP 503 (never 401) on D1 overload and debounces last_used_at writes', async () => {
@@ -420,11 +437,306 @@ test('4. Console frontend JS syntax, retry/error guards, lazy CTIT, and compact 
   const siteHtml = fs.readFileSync(path.resolve('workers/console/public/site.html'), 'utf8');
   assert.match(siteHtml, /if \(r\.ok\) return r\.json\(\)/, 'site.html get() must verify r.ok before parsing JSON');
   assert.match(siteHtml, /r\.status === 503/, 'site.html get() must retry transient 503 overload errors');
-  assert.match(siteHtml, /async function loadCtit\(\)/, 'site.html must lazy-load CTIT');
+  assert.match(siteHtml, /async function loadCtit\(\)\s*\{\s*const gen = dataGen;/, 'site.html loadCtit() must guard against stale period/filter generation');
+  assert.match(siteHtml, /async function loadQuality\(\)[\s\S]*renderRetryNotice\(document\.getElementById\('quality'\), loadQuality\)/, 'site.html loadQuality() must render retry notice on failure');
   assert.match(siteHtml, /moneyCompact\(o\.rpv/, 'site.html must format small RPV with moneyCompact');
   assert.match(siteHtml, /pctCompact\(o\.revenue_conversion_rate/, 'site.html must format small conversion rate with pctCompact');
   assert.match(siteHtml, /\['uv_clean', 'Clean visitors'\]/, 'site.html must expose Clean visitors metric');
 
   const sitesHtml = fs.readFileSync(path.resolve('workers/console/public/sites.html'), 'utf8');
   assert.match(sitesHtml, /async function fetchJsonRetry/, 'sites.html must check r.ok & retry 503');
+  assert.match(sitesHtml, /sitesErrBanner/, 'sites.html must expose retry banner on persistent failure');
+
+  const briefingJs = fs.readFileSync(path.resolve('workers/console/public/site-briefing.js'), 'utf8');
+  assert.match(briefingJs, /briefRetry/, 'site-briefing.js must render retry action on persistent failure');
+  assert.match(briefingJs, /period !== cachedPeriod/, 'site-briefing.js must clear stale briefing cache on period change');
+
+  const deepJs = fs.readFileSync(path.resolve('workers/console/public/site-deep.js'), 'utf8');
+  assert.match(deepJs, /d\.sampled_details/, 'site-deep.js must surface sampled details note when sampled_details=true');
+});
+
+test('5. P0-2 regression: sitesStreetSummary never double-counts friction/404/vitals/hourly24h when missingCore and missingPerfOnly overlap on pre-0032 rows', async () => {
+  const db = createD1(['202612']);
+  const now = Date.parse('2026-12-07T12:00:00Z');
+  const created = Date.parse('2026-12-01T00:00:00Z');
+  const insSite = db.sqlite.prepare(
+    `INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at)
+     VALUES (?, 'admin', ?, ?, 'UTC', 'active', ?)`,
+  );
+  insSite.run('siteA', 'Site A', '["a.example.com"]', created);
+  insSite.run('siteB', 'Site B', '["b.example.com"]', created);
+
+  // Site A has pre-0032 rollup rows (rollup_version=0) on Dec 2..Dec 6, missing Dec 1.
+  // Site B has NO rollup rows on Dec 2..Dec 6 (only Dec 1).
+  // Previously both sites triggered overlapping bounding-box spans causing Site A's Dec 2..6
+  // errors, 404s, vitals, and hourly24h to be counted TWICE (20 instead of 10, 2 instead of 1)!
+  const insRollup = db.sqlite.prepare(`
+    INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions, clean_count, suspect_count, bot_count, crawler_count, rollup_version)
+    VALUES (?, ?, ?, ?, ?, ?, 0, 0, 0, ?)
+  `);
+  for (const d of ['2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05', '2026-12-06']) {
+    insRollup.run('siteA', d, 100, 80, 90, 100, 0);
+  }
+  insRollup.run('siteB', '2026-12-01', 10, 10, 10, 10, 2);
+
+  const insEv = db.sqlite.prepare(`
+    INSERT INTO events_202612 (
+      eid, site_id, event, visitor_id, session_id, url, hostname, path,
+      verdict, bot_score, bot_flags, lcp_ms, err_count, http_status, ts, created_at
+    ) VALUES (?, ?, ?, ?, ?, 'https://a.example.com/', 'a.example.com', '/', 'clean', 0, 0, ?, ?, ?, ?, ?)
+  `);
+  // Site A Dec 1 (unrolled): 5 pageviews
+  for (let i = 0; i < 5; i++) {
+    const ts = Date.parse('2026-12-01T10:00:00Z') + i * 1000;
+    insEv.run(`a_d1_${i}`, 'siteA', 'pageview', `va_d1_${i}`, `sa_d1_${i}`, null, 0, 200, ts, ts);
+  }
+  // Site A Dec 2 (pre-0032 rolled up): 10 JS errors + 1 LCP sample + 1 404
+  const d2Ts = Date.parse('2026-12-02T10:00:00Z');
+  insEv.run('a_d2_err', 'siteA', 'page_leave', 'va_d2_0', 'sa_d2_0', 1800, 10, 200, d2Ts, d2Ts);
+  insEv.run('a_d2_404', 'siteA', '404', 'va_d2_1', 'sa_d2_1', null, 0, 404, d2Ts + 1000, d2Ts + 1000);
+  // Site A Dec 6 20:00 UTC (within trailing 24h of Dec 7 12:00 UTC, pre-0032 rolled up): 1 pageview
+  const d6Late = Date.parse('2026-12-06T20:00:00Z');
+  insEv.run('a_d6_late', 'siteA', 'pageview', 'va_d6_0', 'sa_d6_0', null, 0, 200, d6Late, d6Late);
+  // Site B Dec 3 (unrolled): 3 pageviews + 4 errors
+  const d3Ts = Date.parse('2026-12-03T10:00:00Z');
+  insEv.run('b_d3_pv', 'siteB', 'pageview', 'vb_d3_0', 'sb_d3_0', null, 0, 200, d3Ts, d3Ts);
+  insEv.run('b_d3_err', 'siteB', 'page_leave', 'vb_d3_0', 'sb_d3_0', null, 4, 200, d3Ts + 1000, d3Ts + 1000);
+
+  const street = await mod.sitesStreetSummary(
+    db,
+    [
+      { site_id: 'siteA', name: 'Site A', allowed_domains: '["a.example.com"]', timezone: 'UTC', created_at: created },
+      { site_id: 'siteB', name: 'Site B', allowed_domains: '["b.example.com"]', timezone: 'UTC', created_at: created },
+    ],
+    '7d',
+    now,
+  );
+  const resA = street.sites.find((s) => s.site_id === 'siteA');
+  const resB = street.sites.find((s) => s.site_id === 'siteB');
+
+  assert.equal(resA.pageviews, 505, 'siteA PV = 5*100 rolled + 5 unrolled Dec 1 (no double-count)');
+  assert.equal(resA.friction_breakdown.errors, 10, 'siteA errors must be 10, never 20');
+  assert.equal(resA.friction_breakdown.hits_404, 1, 'siteA 404s must be 1, never 2');
+  assert.equal(resA.friction_count, 11, 'siteA total friction must be 11, never 22');
+  assert.ok(resA.sub_scores.speed_vitals > 0, 'siteA LCP sample contributes to speed_vitals sub-score');
+  const h20A = resA.hourly_visitors.find((h) => h.hour === 20);
+  const h10A = resA.hourly_visitors.find((h) => h.hour === 10);
+  assert.equal(h20A?.pageviews, 1, 'siteA Dec 6 20:00 pre-0032 pageview must be counted once (1), never twice (2)');
+  assert.equal(h20A?.visitors, 1);
+  assert.equal(h10A?.pageviews, 5, 'siteA Dec 1 10:00 unrolled pageviews = 5');
+  assert.equal(resA.hourly_visitors.reduce((acc, h) => acc + h.pageviews, 0), 6, 'siteA 24h clock profile total = 5 + 1 = 6');
+  assert.equal(street.hourly24h.find((h) => h.hour === 20)?.visitors, 1, 'street hourly24h hour 20 = 1, never 2');
+
+  assert.equal(resB.pageviews, 11, 'siteB PV = 10 rolled Dec 1 + 1 unrolled Dec 3');
+  assert.equal(resB.friction_breakdown.errors, 4);
+});
+
+test('6. P1-3 regression: multi-site 30d prunes pre-creation days and never drags rolled-up Hy9hdxr5 into sibling raw scans', async () => {
+  const db = createD1(['202612']);
+  const now = Date.parse('2026-12-07T12:00:00Z');
+  const krCreated = Date.parse('2026-12-01T15:00:00Z');
+  const oldCreated = Date.parse('2026-11-01T00:00:00Z');
+
+  db.sqlite.prepare(
+    `INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at)
+     VALUES (?, 'admin', ?, ?, 'UTC', 'active', ?)`,
+  ).run('Hy9hdxr5', 'Krillion Unlimited', '["unlimited-krillion.com"]', krCreated);
+  db.sqlite.prepare(
+    `INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at)
+     VALUES (?, 'admin', ?, ?, 'UTC', 'active', ?)`,
+  ).run('quietOld', 'Quiet Older Site', '["quiet.example.com"]', oldCreated);
+
+  // Hy9hdxr5 is 100% rolled up (rollup_version=2) for Dec 1..Dec 6 (its entire existence before today)
+  const insR = db.sqlite.prepare(`
+    INSERT INTO rollup_site_daily (site_id, day, pv, uv, uv_clean, sessions, clean_count, rollup_version)
+    VALUES (?, ?, 1000, 900, 880, 920, 980, 2)
+  `);
+  for (const d of ['2026-12-01', '2026-12-02', '2026-12-03', '2026-12-04', '2026-12-05', '2026-12-06']) {
+    insR.run('Hy9hdxr5', d);
+  }
+  // quietOld is missing Dec 6 rollup and has an event on Dec 6
+  const d6Ts = Date.parse('2026-12-06T09:00:00Z');
+  db.sqlite.prepare(`
+    INSERT INTO events_202612 (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict, bot_score, bot_flags, ts, created_at)
+    VALUES ('q_d6_1', 'quietOld', 'pageview', 'vq1', 'sq1', 'https://quiet.example.com/', 'quiet.example.com', '/', 'clean', 0, 0, ?, ?)
+  `).run(d6Ts, d6Ts);
+
+  const pastPeriod = 'custom:2026-11-08:2026-12-06'; // 29 past days, no live today
+  const siteInputs = [
+    { site_id: 'Hy9hdxr5', name: 'Krillion Unlimited', allowed_domains: '["unlimited-krillion.com"]', timezone: 'UTC', created_at: krCreated },
+    { site_id: 'quietOld', name: 'Quiet Older Site', allowed_domains: '["quiet.example.com"]', timezone: 'UTC', created_at: oldCreated },
+  ];
+
+  // 1) sitesSummary over 30d past window: ZERO events_202612 queries may bind Hy9hdxr5!
+  db.executedCalls.length = 0;
+  const sSum = await mod.sitesSummary(db, siteInputs, pastPeriod, now);
+  const krRawInSummary = db.executedCalls.filter((c) => c.sql.includes('events_202612') && c.binds.includes('Hy9hdxr5'));
+  assert.equal(krRawInSummary.length, 0, 'sitesSummary must NOT scan events_202612 for rolled-up Hy9hdxr5');
+  assert.equal(sSum.sites.find((s) => s.site_id === 'Hy9hdxr5').pv, 6000);
+  assert.equal(sSum.sites.find((s) => s.site_id === 'quietOld').pv, 1);
+
+  // 2) sitesStreetSummary over 30d past window: ZERO events_202612 queries may bind Hy9hdxr5!
+  db.executedCalls.length = 0;
+  const stSum = await mod.sitesStreetSummary(db, siteInputs, pastPeriod, now);
+  const krRawInStreet = db.executedCalls.filter((c) => c.sql.includes('events_202612') && c.binds.includes('Hy9hdxr5'));
+  assert.equal(krRawInStreet.length, 0, 'sitesStreetSummary must NOT scan events_202612 for rolled-up Hy9hdxr5');
+  assert.equal(stSum.sites.find((s) => s.site_id === 'Hy9hdxr5').pageviews, 6000);
+  assert.equal(stSum.sites.find((s) => s.site_id === 'quietOld').pageviews, 1);
+
+  // 3) ranking over 30d past window: ZERO events_202612 queries may bind Hy9hdxr5!
+  db.executedCalls.length = 0;
+  const rk = await mod.ranking(db, mod.parsePeriod(pastPeriod, 'UTC', now), 100, 'admin', pastPeriod);
+  const krRawInRanking = db.executedCalls.filter((c) => c.sql.includes('events_202612') && c.binds.includes('Hy9hdxr5'));
+  assert.equal(krRawInRanking.length, 0, 'ranking must NOT scan events_202612 for rolled-up Hy9hdxr5');
+  assert.equal(rk.sites.find((s) => s.site_id === 'Hy9hdxr5').pv, 6000);
+  assert.equal(rk.sites.find((s) => s.site_id === 'quietOld').pv, 1);
+});
+
+test('7. P1-1/P1-2/P2-3/P2-1 regressions: sequential DDL, consumer existing-table guard, failure-safe v32 backfill, event-scoped PERF_COLS_SQL, and friction uv clamp', async () => {
+  const db = createD1(['202612']);
+
+  // --- P1-1a: ensurePartitionSchema creates missing indexes one-by-one (no batch), tolerates per-index error, 0 DDL when present ---
+  for (const idx of ['idx_ev202612_pv_agg', 'idx_ev202612_pv_flags', 'idx_ev202612_404', 'idx_ev202612_vitals', 'idx_ev202612_friction']) {
+    db.sqlite.exec(`DROP INDEX IF EXISTS ${idx}`);
+  }
+  let failFlagsOnce = true;
+  let batchCalls = 0;
+  let createIdxCalls = 0;
+  const wrappedDb = {
+    prepare(sql) {
+      const inner = db.prepare(sql);
+      const wrap = (stmt) => ({
+        bind(...args) { return wrap(stmt.bind(...args)); },
+        all() { return stmt.all(); },
+        first(c) { return stmt.first(c); },
+        async run() {
+          if (/CREATE\s+(?:UNIQUE\s+)?INDEX/i.test(sql)) {
+            createIdxCalls++;
+            if (failFlagsOnce && sql.includes('idx_ev202612_pv_flags')) {
+              failFlagsOnce = false;
+              throw new Error('simulated D1 timeout on one index');
+            }
+          }
+          return stmt.run();
+        },
+      });
+      return wrap(inner);
+    },
+    async batch(stmts) {
+      batchCalls++;
+      return db.batch(stmts);
+    },
+  };
+
+  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']));
+  assert.equal(batchCalls, 0, 'ensurePartitionSchema must NOT batch CREATE INDEX statements');
+  assert.equal(createIdxCalls, 5, 'first run attempts only the 5 missing indexes');
+  const after1 = new Set(db.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events_202612'").all().map((r) => r.name));
+  assert.equal(after1.has('idx_ev202612_pv_agg'), true, 'succeeding indexes commit independently');
+  assert.equal(after1.has('idx_ev202612_pv_flags'), false, 'failed index stayed absent until next run');
+
+  // Second run creates ONLY the 1 remaining missing index
+  createIdxCalls = 0;
+  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']));
+  assert.equal(createIdxCalls, 1, 'second run creates only the 1 still-missing index');
+  const after2 = new Set(db.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events_202612'").all().map((r) => r.name));
+  assert.equal(after2.has('idx_ev202612_pv_flags'), true);
+
+  // Third run is a 0-DDL no-op
+  createIdxCalls = 0;
+  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']));
+  assert.equal(createIdxCalls, 0, 'already-indexed partition issues 0 CREATE INDEX statements');
+
+  // --- P1-1b: ensureConsumerPartition skips bulk DDL batch on existing partition, runs full DDL on brand-new partition ---
+  batchCalls = 0;
+  createIdxCalls = 0;
+  await mod.ensureConsumerPartition(wrappedDb, '202612');
+  assert.equal(batchCalls, 0, 'consumer must NOT run eventsTableDDL batch on existing partition');
+  assert.equal(createIdxCalls, 0);
+
+  await mod.ensureConsumerPartition(wrappedDb, '202701');
+  assert.equal(batchCalls, 1, 'consumer creates table + indexes for brand-new empty month partition');
+  assert.ok(db.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='events_202701'").get());
+
+  // --- P1-2: backfillPerfColumnsOnce holds cursor on failure, retries cleanly, only marks done when 0 rows remain < v2 ---
+  db.sqlite.prepare(
+    `INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at)
+     VALUES ('bfSite', 'admin', 'Backfill Site', '["bf.example.com"]', 'UTC', 'active', ?)`,
+  ).run(Date.parse('2026-12-01T00:00:00Z'));
+  const insR = db.sqlite.prepare(`
+    INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions, clean_count, rollup_version)
+    VALUES ('bfSite', ?, 10, 10, 10, 10, 0)
+  `);
+  for (const d of ['2026-12-01', '2026-12-02', '2026-12-03']) insR.run(d);
+
+  const insEv = db.sqlite.prepare(`
+    INSERT INTO events_202612 (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict, bot_score, bot_flags, lcp_ms, err_count, ts, created_at)
+    VALUES (?, 'bfSite', ?, ?, ?, 'https://bf.example.com/', 'bf.example.com', '/', 'clean', 0, 0, ?, ?, ?, ?)
+  `);
+  for (const [d, idx] of [['2026-12-01', 1], ['2026-12-02', 2], ['2026-12-03', 3]]) {
+    const ts = Date.parse(`${d}T10:00:00Z`);
+    // P2-3 check: pageview carrying spurious lcp_ms/err_count MUST be ignored by PERF_COLS_SQL!
+    insEv.run(`bf_pv_${idx}`, 'pageview', `v_${idx}`, `s_${idx}`, 9999, 77, ts, ts);
+    // Real page_leave carrier with valid lcp_ms=1400, err_count=3
+    insEv.run(`bf_pl_${idx}`, 'page_leave', `v_${idx}`, `s_${idx}`, 1400, 3, ts + 5000, ts + 5000);
+  }
+
+  let failDec2 = true;
+  const faultDb = {
+    prepare(sql) {
+      const inner = db.prepare(sql);
+      const wrap = (stmt, curBinds = []) => ({
+        bind(...args) { return wrap(stmt.bind(...args), args); },
+        all() { return stmt.all(); },
+        first(c) { return stmt.first(c); },
+        async run() {
+          if (failDec2 && sql.includes('UPDATE rollup_site_daily') && curBinds.includes('2026-12-02')) {
+            failDec2 = false;
+            throw new Error('simulated transient D1 timeout on 2026-12-02');
+          }
+          return stmt.run();
+        },
+      });
+      return wrap(inner);
+    },
+    async batch(stmts) { return db.batch(stmts); },
+  };
+
+  await mod.backfillPerfColumnsOnce({ DB: faultDb });
+  const flagAfterFail = db.sqlite.prepare("SELECT value FROM instance_settings WHERE key='rollup_perfcols_backfilled_v32'").get();
+  const cursorAfterFail = db.sqlite.prepare("SELECT value FROM instance_settings WHERE key='rollup_perfcols_cursor_v32'").get();
+  const versAfterFail = db.sqlite.prepare("SELECT day, rollup_version, err_count, lcp_sum, lcp_n FROM rollup_site_daily WHERE site_id='bfSite' ORDER BY day").all();
+  assert.equal(flagAfterFail, undefined, 'must NOT mark backfill complete when any day failed');
+  assert.equal(cursorAfterFail?.value, 'bfSite|2026-12-01', 'cursor must stop before failed day 2026-12-02');
+  assert.equal(versAfterFail[0].rollup_version, 2);
+  assert.equal(versAfterFail[1].rollup_version, 0, 'failed day stays at rollup_version=0 for retry');
+  assert.equal(versAfterFail[2].rollup_version, 2);
+  // P2-3 check on backfilled row: spurious pageview err_count=77 & lcp_ms=9999 ignored!
+  assert.equal(versAfterFail[0].err_count, 3, 'PERF_COLS_SQL must restrict friction to page_leave/page_pulse');
+  assert.equal(versAfterFail[0].lcp_sum, 1400, 'PERF_COLS_SQL must restrict vitals to page_leave/page_pulse');
+  assert.equal(versAfterFail[0].lcp_n, 1);
+
+  // Retry succeeds and heals 2026-12-02, then sets done flag
+  await mod.backfillPerfColumnsOnce({ DB: faultDb });
+  const flagAfterRetry = db.sqlite.prepare("SELECT value FROM instance_settings WHERE key='rollup_perfcols_backfilled_v32'").get();
+  const dec2Fixed = db.sqlite.prepare("SELECT rollup_version, err_count, lcp_sum, lcp_n FROM rollup_site_daily WHERE site_id='bfSite' AND day='2026-12-02'").get();
+  assert.equal(dec2Fixed.rollup_version, 2, 'failed day healed on retry');
+  assert.equal(dec2Fixed.err_count, 3);
+  assert.equal(dec2Fixed.lcp_sum, 1400);
+  assert.equal(flagAfterRetry?.value, '1', 'done flag set only once 0 rows remain < v2');
+
+  // --- P2-1 check: frictionDiagnostics clamps per-page affected_visitors to pg.uv when inferred quick-backs overlap ---
+  const tQb = Date.parse('2026-12-05T10:00:00Z');
+  for (let i = 0; i < 2; i++) {
+    insEv.run(`qb_pv_${i}`, 'pageview', `vqb_${i}`, `sqb_${i}`, null, 0, tQb + i * 1000, tQb + i * 1000);
+    insEv.run(`qb_pl_${i}`, 'page_leave', `vqb_${i}`, `sqb_${i}`, null, 1, tQb + 3000 + i * 1000, tQb + 3000 + i * 1000);
+    db.sqlite.prepare(`
+      INSERT INTO sessions (session_id, site_id, visitor_id, entry_page, exit_page, entry_host, pageviews, events_count, duration_ms, had_interaction, had_pointer, is_bounce, source, channel, verdict, started_at, last_active_at, last_pageview_at)
+      VALUES (?, 'bfSite', ?, '/', '/', 'bf.example.com', 1, 2, 3000, 0, 0, 1, 'google.com', 'organic_search', 'clean', ?, ?, ?)
+    `).run(`sqb_${i}`, `vqb_${i}`, tQb + i * 1000, tQb + 3000 + i * 1000, tQb + i * 1000);
+  }
+  const fr = await mod.frictionDiagnostics(db, 'bfSite', mod.parsePeriod('custom:2026-12-05:2026-12-05', 'UTC', Date.parse('2026-12-07T00:00:00Z')));
+  const rootPg = fr.pages.find((p) => p.path === '/');
+  assert.equal(rootPg.uv, 2);
+  assert.equal(rootPg.affected_visitors, 2, 'affected_visitors must clamp to pg.uv (2), never overflow to 4');
 });

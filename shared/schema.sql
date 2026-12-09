@@ -128,11 +128,11 @@ CREATE INDEX idx_ev202607_verdict ON events_202607(site_id, verdict, ts);
 CREATE INDEX idx_ev202607_path    ON events_202607(site_id, path);
 CREATE INDEX idx_ev202607_botcat ON events_202607(site_id, bot_category, ts);
 CREATE INDEX idx_ev202607_exp    ON events_202607(site_id, experiment, ts);
-CREATE INDEX idx_ev202607_pv_agg ON events_202607(site_id, ts, visitor_id, session_id, verdict) WHERE event = 'pageview';
-CREATE INDEX idx_ev202607_pv_flags ON events_202607(site_id, ts, bot_flags, verdict) WHERE event = 'pageview' AND bot_flags != 0;
-CREATE INDEX idx_ev202607_404 ON events_202607(site_id, ts, path, visitor_id, ref_domain, http_status, event) WHERE http_status = 404 OR event = '404';
-CREATE INDEX idx_ev202607_vitals ON events_202607(site_id, ts, path, lcp_ms, cls, inp_ms, fcp_ms, ttfb_ms, event) WHERE event IN ('page_leave','page_pulse') AND (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL OR fcp_ms IS NOT NULL OR ttfb_ms IS NOT NULL);
-CREATE INDEX idx_ev202607_friction ON events_202607(site_id, ts, path, visitor_id, rage_count, dead_count, err_count, quick_back_count, event) WHERE event IN ('page_leave','page_pulse') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0);
+CREATE INDEX idx_ev202607_pv_agg ON events_202607(site_id, event, ts, visitor_id, session_id, verdict) WHERE event = 'pageview';
+CREATE INDEX idx_ev202607_pv_flags ON events_202607(site_id, event, ts, bot_flags, verdict) WHERE event = 'pageview' AND bot_flags != 0;
+CREATE INDEX idx_ev202607_404 ON events_202607(site_id, ts, hostname, path, visitor_id, verdict, referrer, http_status, event) WHERE http_status = 404 OR event = '404';
+CREATE INDEX idx_ev202607_vitals ON events_202607(site_id, ts, hostname, path, verdict, lcp_ms, cls, inp_ms, fcp_ms, ttfb_ms, event) WHERE event IN ('page_leave','page_pulse') AND (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL OR fcp_ms IS NOT NULL OR ttfb_ms IS NOT NULL);
+CREATE INDEX idx_ev202607_friction ON events_202607(site_id, ts, path, visitor_id, verdict, rage_count, dead_count, err_count, quick_back_count, event) WHERE event IN ('page_leave','page_pulse') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0);
 
 -- sessions
 CREATE TABLE sessions (
