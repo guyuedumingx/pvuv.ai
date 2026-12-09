@@ -50,31 +50,9 @@ CREATE TABLE IF NOT EXISTS rollup_site_hourly (
 );
 CREATE INDEX IF NOT EXISTS idx_rsh_day ON rollup_site_hourly(day, site_id);
 
--- 3. Partial covering indexes on the initial partition (events_202607).
---    Existing monthly partitions (e.g. events_202612) receive these same
---    indexes automatically via shared/events.ts + cron ensurePartitionSchema().
---    Note: events_YYYYMM has 70 columns (ts is col 68 >= 63, overflowing
---    SQLite's 64-bit colUsed bitmask), so `event` is explicitly included in the
---    leading/key columns alongside all projected columns (hostname, verdict,
---    referrer, etc.) to guarantee COVERING INDEX plans without ANALYZE.
-CREATE INDEX IF NOT EXISTS idx_ev202607_pv_agg
-  ON events_202607(site_id, event, ts, visitor_id, session_id, verdict)
-  WHERE event = 'pageview';
-
-CREATE INDEX IF NOT EXISTS idx_ev202607_pv_flags
-  ON events_202607(site_id, event, ts, bot_flags, verdict)
-  WHERE event = 'pageview' AND bot_flags != 0;
-
-CREATE INDEX IF NOT EXISTS idx_ev202607_404
-  ON events_202607(site_id, ts, hostname, path, visitor_id, verdict, referrer, http_status, event)
-  WHERE http_status = 404 OR event = '404';
-
-CREATE INDEX IF NOT EXISTS idx_ev202607_vitals
-  ON events_202607(site_id, ts, hostname, path, verdict, lcp_ms, cls, inp_ms, fcp_ms, ttfb_ms, event)
-  WHERE event IN ('page_leave','page_pulse')
-    AND (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL OR fcp_ms IS NOT NULL OR ttfb_ms IS NOT NULL);
-
-CREATE INDEX IF NOT EXISTS idx_ev202607_friction
-  ON events_202607(site_id, ts, path, visitor_id, verdict, rage_count, dead_count, err_count, quick_back_count, event)
-  WHERE event IN ('page_leave','page_pulse')
-    AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0);
+-- 3. Dynamic monthly partition covering partial indexes (idx_evYYYYMM_pv_agg,
+--    _pv_flags, _404, _vitals, _friction) are declared in shared/events.ts and
+--    shared/schema.sql and created sequentially on every existing events_YYYYMM
+--    partition by cron's ensurePartitionSchema(). They are intentionally NOT
+--    scoped to static events_202607 here because retention-aged databases drop
+--    old monthly partitions and would fail with "no such table: events_202607".

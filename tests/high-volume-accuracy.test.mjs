@@ -106,17 +106,10 @@ test('1. Migration 0032 is strictly additive, preserves rows, and hits COVERING 
   assert.doesNotMatch(noComments, /\bDROP\s+(TABLE|COLUMN|INDEX)\b/i, '0032 must never DROP anything');
   assert.doesNotMatch(noComments, /\bDELETE\s+FROM\b/i, '0032 must never DELETE historical rows');
 
-  // 1a. Simulate pre-0032 database with existing rollup_site_daily row & verify additive migration preserves rows
+  // 1a. Simulate pre-0032 retention-aged database (events_202607 already purged by
+  // retention; only rollup_site_daily exists) & verify additive migration succeeds and preserves rows
   const preSqlite = new DatabaseSync(':memory:');
   preSqlite.exec(`
-    CREATE TABLE events_202607 (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      site_id TEXT NOT NULL, event TEXT NOT NULL, visitor_id TEXT NOT NULL, session_id TEXT NOT NULL,
-      hostname TEXT, path TEXT NOT NULL, referrer TEXT, ref_domain TEXT, verdict TEXT DEFAULT 'clean', bot_flags INTEGER DEFAULT 0,
-      lcp_ms INTEGER, cls REAL, inp_ms INTEGER, fcp_ms INTEGER, ttfb_ms INTEGER,
-      err_count INTEGER, rage_count INTEGER, dead_count INTEGER, quick_back_count INTEGER,
-      http_status INTEGER, ts INTEGER NOT NULL
-    );
     CREATE TABLE rollup_site_daily (
       site_id TEXT, day TEXT,
       pv INTEGER DEFAULT 0, uv INTEGER DEFAULT 0, sessions INTEGER DEFAULT 0,
@@ -135,6 +128,9 @@ test('1. Migration 0032 is strictly additive, preserves rows, and hits COVERING 
   assert.equal(preserved.rollup_version, 0);
   const tbl = preSqlite.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='rollup_site_hourly'").get();
   assert.equal(tbl?.name, 'rollup_site_hourly');
+
+  // Also verify eventsTableDDL('202607') builds the real 70-col table + all 5 covering indexes cleanly
+  for (const ddl of mod.eventsTableDDL('202607')) preSqlite.exec(ddl);
 
   // 1b. Real 70-column schema from shared/schema.sql (ALL legacy indexes present, ZERO ANALYZE)
   // Verifies SQLite chooses COVERING INDEX even when ts is column #68 (>= 63 colUsed overflow)
