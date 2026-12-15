@@ -68,3 +68,8 @@ database_id = "PLACEHOLDER_D1_DATABASE_ID"
 
 [observability]
 enabled = true
+
+[build]
+# Hard gate: fail fast before any `wrangler deploy` if workers/console/public/f.js
+# is missing, truncated, or out of sync with sdk/dist/f.js (prevents /f.js 404).
+command = "npm run verify:console-assets"

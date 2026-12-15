@@ -132,6 +132,7 @@ export async function runHourlyRollup(env: Env, now = Date.now()): Promise<void>
   // historical backfill work can never starve or delay live hourly rollups.
   await backfillPerfColumnsOnce(env);         // one-time (0032); no-op after first run
   await backfillV33RollupsOnce(env);          // one-time (0033); no-op after caught up
+  await backfillVisitorDailyConvOnce(env);    // one-time (PR #15); populates visitor_daily.conversions
 }
 
 export interface BackfillRollupsResult {
@@ -521,6 +522,16 @@ export async function backfillV33RollupsOnce(env: Env): Promise<void> {
           }
           await env.DB.batch(hourlyRollupStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs, true));
           await env.DB.batch(goalAndDimRollupStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs));
+          try {
+            const vdConv = visitorDailyConvStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs);
+            if (vdConv.length > 0) {
+              await env.DB.batch([
+                env.DB.prepare('UPDATE visitor_daily SET conversions = 0 WHERE site_id = ? AND day = ? AND conversions != 0')
+                  .bind(row.site_id, row.day),
+                ...vdConv,
+              ]);
+            }
+          } catch { /* visitor_daily optional prior to migration 0023 */ }
           await env.DB.prepare(`
             UPDATE rollup_site_daily SET
               (sess_total, sess_clean, sess_bounces, sess_bounces_single, sess_clean_bounces,
@@ -578,6 +589,97 @@ export async function backfillV33RollupsOnce(env: Env): Promise<void> {
   } else {
     await writeSetting(env.DB, V33_BACKFILL_CURSOR, safeCursor);
     console.log(`rollup: 0033 backfill progress → ${safeCursor}`);
+  }
+}
+
+const VD_CONV_BACKFILL_FLAG = 'vd_conv_backfilled_v1';
+const VD_CONV_BACKFILL_CURSOR = 'vd_conv_cursor_v1';
+const VD_CONV_BACKFILL_DAYS_PER_RUN = 4;
+
+/**
+ * One-time, resumable backfill for `visitor_daily.conversions`: populates
+ * per-visitor non-bot/crawler custom-event conversion counts for historical
+ * `rollup_site_daily` days with `conversions > 0` (including days already at
+ * `rollup_version = 3` before PR #15), enabling `retentionCohorts(30d)` to read
+ * compact `visitor_daily` instead of scanning 1M+ raw `events_YYYYMM` rows.
+ */
+export async function backfillVisitorDailyConvOnce(env: Env): Promise<void> {
+  let cursor: string;
+  try {
+    if (await readSetting(env.DB, VD_CONV_BACKFILL_FLAG) === '1') return;
+    cursor = await readSetting(env.DB, VD_CONV_BACKFILL_CURSOR) ?? '';
+  } catch { return; }
+
+  const existing = await existingEventTables(env.DB);
+  let rows: { results: Array<{ site_id: string; day: string; timezone: string; conversions: number }> };
+  try {
+    // Probe visitor_daily existence up front so pre-0023 DBs exit quietly.
+    await env.DB.prepare('SELECT conversions FROM visitor_daily LIMIT 1').first();
+    rows = await env.DB.prepare(`
+      SELECT r.site_id AS site_id, r.day AS day,
+             COALESCE(s.timezone, 'UTC') AS timezone,
+             COALESCE(r.conversions, 0) AS conversions
+      FROM rollup_site_daily r LEFT JOIN sites s ON s.site_id = r.site_id
+      WHERE COALESCE(r.conversions, 0) > 0
+        AND r.site_id || '|' || r.day > ?
+      ORDER BY r.site_id, r.day LIMIT 40
+    `).bind(cursor).all<{ site_id: string; day: string; timezone: string; conversions: number }>();
+  } catch {
+    return;
+  }
+
+  let safeCursor = cursor;
+  let processed = 0;
+  let hitBudget = false;
+  let hadFailure = false;
+
+  for (const row of rows.results) {
+    if (processed >= VD_CONV_BACKFILL_DAYS_PER_RUN) {
+      hitBudget = true;
+      break;
+    }
+    const key = `${row.site_id}|${row.day}`;
+    try {
+      const vd = await env.DB.prepare(
+        'SELECT COALESCE(SUM(conversions), 0) AS n FROM visitor_daily WHERE site_id = ? AND day = ? AND conversions > 0',
+      ).bind(row.site_id, row.day).first<{ n: number }>();
+      if ((vd?.n ?? 0) === row.conversions) {
+        if (!hadFailure) safeCursor = key;
+        continue;
+      }
+      const [y, m, d] = row.day.split('-').map(Number);
+      if (y && m && d) {
+        const span = localDaySpan(row.timezone || 'UTC', y, m - 1, d);
+        const tables = tablesForSpan(span.startTs, span.endTs, existing);
+        if (tables.length > 0) {
+          const stmts = visitorDailyConvStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs);
+          await env.DB.batch([
+            env.DB.prepare('UPDATE visitor_daily SET conversions = 0 WHERE site_id = ? AND day = ? AND conversions != 0')
+              .bind(row.site_id, row.day),
+            ...stmts,
+          ]);
+          processed++;
+        }
+      }
+      if (!hadFailure) safeCursor = key;
+    } catch (err) {
+      hadFailure = true;
+      console.error(`rollup: vd_conv backfill failed for ${row.site_id} ${row.day}`, err);
+      break;
+    }
+  }
+
+  if (hadFailure) {
+    if (safeCursor !== cursor) await writeSetting(env.DB, VD_CONV_BACKFILL_CURSOR, safeCursor);
+    return;
+  }
+
+  if (!hitBudget && rows.results.length < 40) {
+    await writeSetting(env.DB, VD_CONV_BACKFILL_FLAG, '1');
+    console.log('rollup: visitor_daily.conversions backfill complete');
+  } else if (safeCursor !== cursor) {
+    await writeSetting(env.DB, VD_CONV_BACKFILL_CURSOR, safeCursor);
+    console.log(`rollup: visitor_daily.conversions backfill progress → ${safeCursor}`);
   }
 }
 
@@ -787,6 +889,38 @@ function goalAndDimRollupStmts(
       siteId, day,
       siteId, day,
     ),
+  ];
+}
+
+/**
+ * Exact per-visitor non-bot/crawler custom-event conversion upsert for
+ * `visitor_daily(site_id, day, visitor_id)`. Matches `rollup_site_daily.conversions`
+ * and `retentionCohorts`'s `conv_v` definition bit-for-bit (including midnight-
+ * crossing conversions where the session started on the previous local day).
+ * Uses `unionAllBalanced()` so compound SELECT stays <= D1's 5-term cap.
+ */
+export function visitorDailyConvStmts(
+  db: D1Database,
+  tables: string[],
+  siteId: string,
+  day: string,
+  startTs: number,
+  endTs: number,
+): D1PreparedStatement[] {
+  if (tables.length === 0) return [];
+  const convParts = tables.map((t) =>
+    `SELECT visitor_id FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`,
+  );
+  const convBinds = tables.flatMap(() => [siteId, startTs, endTs]);
+  return [
+    db.prepare(`
+      INSERT INTO visitor_daily
+        (site_id, day, visitor_id, channel, entry_page, sessions, pageviews, conversions)
+      SELECT ?, ?, visitor_id, NULL, NULL, 0, 0, COUNT(*)
+      FROM (${unionAllBalanced(convParts)})
+      GROUP BY visitor_id
+      ON CONFLICT(site_id, day, visitor_id) DO UPDATE SET conversions = excluded.conversions
+    `).bind(siteId, day, ...convBinds),
   ];
 }
 
@@ -1063,7 +1197,7 @@ export async function rollupSiteDay(
     } catch { /* tables/columns optional prior to migration 0033 */ }
   }
 
-  // --- Batch 5: visitor_daily (migration 0023): clean daily visitor activity ---
+  // --- Batch 5: visitor_daily (migration 0023): clean daily visitor activity + conversions ---
   try {
     await db.batch([
       db.prepare('DELETE FROM visitor_daily WHERE site_id = ? AND day = ?').bind(siteId, day),
@@ -1081,6 +1215,7 @@ export async function rollupSiteDay(
           AND verdict NOT IN ('bot','crawler')
         GROUP BY site_id, visitor_id
       `).bind(day, siteId, startTs, endTs),
+      ...visitorDailyConvStmts(db, tables, siteId, day, startTs, endTs),
     ]);
   } catch { /* table optional prior to migration 0023 */ }
 }

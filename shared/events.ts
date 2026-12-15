@@ -265,6 +265,11 @@ export function eventsIndexDDL(suffix: string): string[] {
     `CREATE INDEX IF NOT EXISTS idx_ev${suffix}_404 ON ${t}(site_id, ts, hostname, path, visitor_id, verdict, referrer, http_status, event) WHERE http_status = 404 OR event = '404'`,
     `CREATE INDEX IF NOT EXISTS idx_ev${suffix}_vitals ON ${t}(site_id, ts, hostname, path, verdict, lcp_ms, cls, inp_ms, fcp_ms, ttfb_ms, event) WHERE event IN ('page_leave','page_pulse') AND (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL OR fcp_ms IS NOT NULL OR ttfb_ms IS NOT NULL)`,
     `CREATE INDEX IF NOT EXISTS idx_ev${suffix}_friction ON ${t}(site_id, ts, path, visitor_id, verdict, rage_count, dead_count, err_count, quick_back_count, event) WHERE event IN ('page_leave','page_pulse') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0)`,
+    // partial covering index for custom conversion/goal queries (retentionCohorts
+    // live tail, visitor_daily conversion rollup/backfill): includes all 5
+    // referenced cols so SQLite chooses COVERING INDEX on the 70-col schema
+    // both before and after ANALYZE without wide heap lookups.
+    `CREATE INDEX IF NOT EXISTS idx_ev${suffix}_conv ON ${t}(site_id, ts, visitor_id, verdict, event) WHERE event NOT IN (${RESERVED_EVENTS_SQL})`,
   ];
 }
 

@@ -6,14 +6,19 @@
  */
 
 import { build } from 'esbuild';
+import { copyFileSync, mkdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(here, '..');
+const outFile = path.join(here, 'dist/f.js');
+const consolePublicDir = path.join(repoRoot, 'workers/console/public');
+const consoleFjs = path.join(consolePublicDir, 'f.js');
 
 await build({
   entryPoints: [path.join(here, 'src/f.ts')],
-  outfile: path.join(here, 'dist/f.js'),
+  outfile: outFile,
   bundle: true,
   minify: true,
   format: 'iife',
@@ -21,4 +26,8 @@ await build({
   legalComments: 'none',
 });
 
-console.log('built sdk/dist/f.js');
+mkdirSync(consolePublicDir, { recursive: true });
+copyFileSync(outFile, consoleFjs);
+
+const size = statSync(consoleFjs).size;
+console.log(`built sdk/dist/f.js and synced workers/console/public/f.js (${size} bytes)`);

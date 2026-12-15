@@ -17,6 +17,7 @@ import { RESERVED_EVENTS_SQL, unionAllBalanced } from '../../../shared/events';
 import { canonicalSource } from '../../../shared/source';
 import {
   eventTables, unionOver, evFilter, seFilter, buildLocalDayCaseSql, roundRate, ApiError, breakdown,
+  hybridSplit, fallbackCapStartDay, recentPastSpans, resolveContiguousLiveRuns,
   type Period, type Filter,
 } from './queries';
 
@@ -645,6 +646,150 @@ function dayDiffStr(a: string, b: string): number {
   return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
 }
 
+/** Collapse sorted YYYY-MM-DD day strings into maximal contiguous [start, end] runs. */
+function coalesceCalendarDays(sortedDays: readonly string[]): Array<{ start: string; end: string }> {
+  const ranges: Array<{ start: string; end: string }> = [];
+  for (const d of sortedDays) {
+    const prev = ranges[ranges.length - 1];
+    if (prev) {
+      if (prev.end === d) continue;
+      const [y, m, day] = prev.end.split('-').map(Number);
+      const nxt = addDays(y, m - 1, day, 1);
+      if (dayStr(nxt.y, nxt.m0, nxt.d) === d) {
+        prev.end = d;
+        continue;
+      }
+    }
+    ranges.push({ start: d, end: d });
+  }
+  return ranges;
+}
+
+/**
+ * Hybrid `conv_v` CTE for `retentionCohorts`:
+ * Reads completed conversion-verified past days from compact `visitor_daily`
+ * (where `SUM(visitor_daily.conversions) === rollup_site_daily.conversions`)
+ * and scans `events_YYYYMM` ONLY for today and any unverified contiguous runs
+ * (using partial covering index `idx_evYYYYMM_conv` and `unionAllBalanced`).
+ * Eliminates 1M+ wide-row 30d event scans while staying 100% semantically
+ * identical to raw `events_YYYYMM` (including midnight-crossing conversions and
+ * >31d partial-backfill safety).
+ */
+async function buildRetentionConvCte(
+  db: D1Database,
+  siteId: string,
+  period: Period,
+): Promise<{ cteSql: string; binds: unknown[] }> {
+  const rawFallback = async (): Promise<{ cteSql: string; binds: unknown[] }> => {
+    const tables = await eventTables(db, period.startTs, period.endTs);
+    if (tables.length === 0) {
+      return { cteSql: 'conv_v AS (SELECT NULL AS visitor_id, 0 AS cv WHERE 0),', binds: [] };
+    }
+    const arms = tables.map(
+      (t) => `SELECT visitor_id FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`,
+    );
+    return {
+      cteSql: `conv_v AS (
+        SELECT visitor_id, COUNT(*) AS cv
+        FROM (${unionAllBalanced(arms)})
+        GROUP BY visitor_id
+      ),`,
+      binds: tables.flatMap(() => [siteId, period.startTs, period.endTs]),
+    };
+  };
+
+  if (period.subDay) return rawFallback();
+  const split = hybridSplit(period);
+  if (!split.hasPast) return rawFallback();
+
+  let rollRows: Array<{ day: string; conversions: number }>;
+  let vdRows: Array<{ day: string; conversions: number }>;
+  try {
+    const [rRes, vRes] = await Promise.all([
+      db.prepare(
+        'SELECT day, COALESCE(conversions, 0) AS conversions FROM rollup_site_daily WHERE site_id = ? AND day BETWEEN ? AND ?',
+      ).bind(siteId, split.pastStart, split.pastEnd).all<{ day: string; conversions: number }>(),
+      db.prepare(
+        'SELECT day, COALESCE(SUM(conversions), 0) AS conversions FROM visitor_daily WHERE site_id = ? AND day BETWEEN ? AND ? AND conversions > 0 GROUP BY day',
+      ).bind(siteId, split.pastStart, split.pastEnd).all<{ day: string; conversions: number }>(),
+    ]);
+    rollRows = rRes.results;
+    vdRows = vRes.results;
+  } catch {
+    return rawFallback();
+  }
+
+  if (rollRows.length === 0) return rawFallback();
+
+  const vdSumByDay = new Map(vdRows.map((r) => [r.day, r.conversions || 0]));
+  const verifiedDays = new Set<string>();
+  const vdPositiveDays: string[] = [];
+  for (const r of rollRows) {
+    const expected = r.conversions || 0;
+    const actual = vdSumByDay.get(r.day) ?? 0;
+    if (actual === expected) {
+      verifiedDays.add(r.day);
+      if (expected > 0) vdPositiveDays.push(r.day);
+    }
+  }
+
+  const capDay = fallbackCapStartDay(period);
+  if (rollRows.some((r) => r.day < capDay && !verifiedDays.has(r.day))) {
+    return rawFallback();
+  }
+  if (verifiedDays.size === 0) return rawFallback();
+
+  const convArms: string[] = [];
+  const convBinds: unknown[] = [];
+
+  if (vdPositiveDays.length > 0) {
+    vdPositiveDays.sort();
+    const ranges = coalesceCalendarDays(vdPositiveDays);
+    const minDay = ranges[0].start;
+    const maxDay = ranges[ranges.length - 1].end;
+    if (ranges.length === 1) {
+      convArms.push(
+        'SELECT visitor_id, SUM(conversions) AS cv FROM visitor_daily WHERE site_id = ? AND day >= ? AND day <= ? AND conversions > 0 GROUP BY visitor_id',
+      );
+      convBinds.push(siteId, minDay, maxDay);
+    } else {
+      const orClause = ranges.map(() => '(day >= ? AND day <= ?)').join(' OR ');
+      convArms.push(
+        `SELECT visitor_id, SUM(conversions) AS cv FROM visitor_daily WHERE site_id = ? AND day >= ? AND day <= ? AND conversions > 0 AND (${orClause}) GROUP BY visitor_id`,
+      );
+      convBinds.push(siteId, minDay, maxDay, ...ranges.flatMap((rg) => [rg.start, rg.end]));
+    }
+  }
+
+  const missingPast = recentPastSpans(period, split.pastStart, split.pastEnd)
+    .filter((sp) => !verifiedDays.has(sp.day));
+  const liveRuns = await resolveContiguousLiveRuns(db, siteId, missingPast, split.today);
+  for (const run of liveRuns) {
+    const runTables = await eventTables(db, run.startTs, run.endTs);
+    for (const t of runTables) {
+      convArms.push(
+        `SELECT visitor_id, COUNT(*) AS cv FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL}) GROUP BY visitor_id`,
+      );
+      convBinds.push(siteId, run.startTs, run.endTs);
+    }
+  }
+
+  if (convArms.length === 0) {
+    return { cteSql: 'conv_v AS (SELECT NULL AS visitor_id, 0 AS cv WHERE 0),', binds: [] };
+  }
+  if (convArms.length === 1) {
+    return { cteSql: `conv_v AS (${convArms[0]}),`, binds: convBinds };
+  }
+  return {
+    cteSql: `conv_v AS (
+      SELECT visitor_id, SUM(cv) AS cv
+      FROM (${unionAllBalanced(convArms)})
+      GROUP BY visitor_id
+    ),`,
+    binds: convBinds,
+  };
+}
+
 export async function retentionCohorts(
   db: D1Database, siteId: string, period: Period, opts: RetentionOptions = {},
 ) {
@@ -697,9 +842,8 @@ export async function retentionCohorts(
   const cohortLimit = granularity === 'week' ? 8 : 14;
   const minCohortKey = granularity === 'week' ? lookbackMinWeek : lookbackMinDay;
 
-  const [cohortRows, chRows, epRows] = await Promise.all([
-    db.prepare(`
-      WITH vis_b AS (
+  const cohortRows = await db.prepare(`
+      WITH vis_b AS MATERIALIZED (
         SELECT s.visitor_id, ${bucketExpr} AS b,
                MIN(s.started_at) AS min_ts,
                MIN(CAST(s.started_at AS TEXT) || '|' || COALESCE(s.channel, 'direct')) AS ch_pair,
@@ -730,7 +874,9 @@ export async function retentionCohorts(
       ORDER BY vf.cohort_key DESC
       LIMIT ?
     `).bind(siteId, lookbackStartTs, period.endTs, siteId, lookbackStartTs, minCohortKey, ...filterBinds, cohortLimit)
-      .all<Record<string, unknown>>(),
+    .all<Record<string, unknown>>();
+
+  const [chRows, epRows] = await Promise.all([
     db.prepare(`
       SELECT COALESCE(channel, 'direct') AS k, COUNT(DISTINCT visitor_id) AS n
       FROM sessions
@@ -786,15 +932,7 @@ export async function retentionCohorts(
     seg: SegKey; visitors: number; sessions: number; pv: number; dur_ms: number;
     converters: number; conversions: number; revenue: number;
   };
-  const tables = await eventTables(db, period.startTs, period.endTs);
-  const convCte = tables.length > 0
-    ? `conv_v AS (
-         SELECT visitor_id, COUNT(*) AS cv
-         FROM (${unionAllBalanced(tables.map((t) => `SELECT visitor_id FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`))})
-         GROUP BY visitor_id
-       ),`
-    : `conv_v AS (SELECT NULL AS visitor_id, 0 AS cv WHERE 0),`;
-  const convBinds = tables.flatMap(() => [siteId, period.startTs, period.endTs]);
+  const { cteSql: convCte, binds: convBinds } = await buildRetentionConvCte(db, siteId, period);
 
   const buildSegSql = (withRev: boolean) => `
     WITH vis_win AS (

@@ -133,6 +133,7 @@ CREATE INDEX idx_ev202607_pv_flags ON events_202607(site_id, event, ts, bot_flag
 CREATE INDEX idx_ev202607_404 ON events_202607(site_id, ts, hostname, path, visitor_id, verdict, referrer, http_status, event) WHERE http_status = 404 OR event = '404';
 CREATE INDEX idx_ev202607_vitals ON events_202607(site_id, ts, hostname, path, verdict, lcp_ms, cls, inp_ms, fcp_ms, ttfb_ms, event) WHERE event IN ('page_leave','page_pulse') AND (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL OR fcp_ms IS NOT NULL OR ttfb_ms IS NOT NULL);
 CREATE INDEX idx_ev202607_friction ON events_202607(site_id, ts, path, visitor_id, verdict, rage_count, dead_count, err_count, quick_back_count, event) WHERE event IN ('page_leave','page_pulse') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0);
+CREATE INDEX idx_ev202607_conv ON events_202607(site_id, ts, visitor_id, verdict, event) WHERE event NOT IN ('pageview','page_leave','page_pulse','outbound_click','identify','form_start','form_submit','404','$experiment','exposure','experiment_exposure','$outbound','$download','$site_search','$form_abandon');
 
 -- sessions
 CREATE TABLE sessions (
