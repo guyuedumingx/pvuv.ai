@@ -70,7 +70,7 @@ export function selectRollupDaysForSite(
 
 export async function runHourlyRollup(env: Env, now = Date.now()): Promise<void> {
   const existing = await existingEventTables(env.DB);
-  await ensurePartitionSchema(env, existing); // cheap + idempotent, every run
+  await ensurePartitionSchema(env, existing, { now }); // cheap + idempotent + 6h fail cooldown
   await backfillHotColumnsOnce(env);          // one-time (0012); no-op after first run
   // A session is "closed" (no further interaction/leave can arrive) once it has
   // been idle past the session window — only then is "no page_leave" final.
@@ -132,6 +132,7 @@ export async function runHourlyRollup(env: Env, now = Date.now()): Promise<void>
   // historical backfill work can never starve or delay live hourly rollups.
   await backfillPerfColumnsOnce(env);         // one-time (0032); no-op after first run
   await backfillV33RollupsOnce(env);          // one-time (0033); no-op after caught up
+  await backfillVisitorDailyConvOnce(env);    // one-time (PR #15); populates visitor_daily.conversions
 }
 
 export interface BackfillRollupsResult {
@@ -151,8 +152,8 @@ export async function backfillRollups(
   const now = opts?.now ?? Date.now();
   const idleCutoff = now - SESSION_IDLE_MS;
   const existing = await existingEventTables(db);
-  // Ensure existing partitions carry latest columns & covering partial indexes (0032)
-  await ensurePartitionSchema({ DB: db } as Env, existing);
+  // Ensure existing partitions carry latest columns & covering partial indexes (0032/PR #15)
+  await ensurePartitionSchema({ DB: db } as Env, existing, { now });
 
   const validDays: Array<{ y: number; m0: number; d: number }> = [];
   if (opts?.days && opts.days.length > 0) {
@@ -213,7 +214,17 @@ export async function backfillRollups(
  * has no ADD COLUMN IF NOT EXISTS). Failures are logged, never fatal — a broken
  * partition must not stop the rollup for every site.
  */
-export async function ensurePartitionSchema(env: Env, existing: Set<string>): Promise<void> {
+export const INDEX_FAIL_COOLDOWN_MS = 6 * 3_600_000;
+const INDEX_COOLDOWN_PREFIX = 'index_ensure_cooldown:';
+
+export async function ensurePartitionSchema(
+  env: Env,
+  existing: Set<string>,
+  opts?: { now?: number; cooldownMs?: number },
+): Promise<void> {
+  const now = opts?.now ?? Date.now();
+  const cooldownMs = opts?.cooldownMs ?? INDEX_FAIL_COOLDOWN_MS;
+
   for (const table of existing) {
     const suffix = table.slice('events_'.length);
     try {
@@ -225,10 +236,10 @@ export async function ensurePartitionSchema(env: Env, existing: Set<string>): Pr
     }
 
     // Check which indexes already exist before issuing DDL: on already-indexed
-    // partitions this runs zero CREATE INDEX statements, and when new indexes
-    // are added to a large 500k+ row partition we build them one-by-one outside
-    // a single D1 batch() so each completed index commits immediately instead
-    // of rolling back all indexes if one exceeds the per-statement budget.
+    // partitions this runs zero CREATE INDEX statements (and zero settings reads),
+    // and when new indexes are added to a large 500k+ row partition we build them
+    // one-by-one outside a single D1 batch() so each completed index commits
+    // immediately instead of rolling back all indexes if one exceeds D1's budget.
     let existingIndexes = new Set<string>();
     try {
       const idxRows = await env.DB
@@ -240,14 +251,52 @@ export async function ensurePartitionSchema(env: Env, existing: Set<string>): Pr
       console.error(`rollup: index discovery failed for ${table}`, err);
     }
 
+    const missingDdls: Array<{ name: string; sql: string }> = [];
     for (const sql of eventsIndexDDL(suffix)) {
       const match = sql.match(/CREATE\s+(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS\s+([a-zA-Z0-9_]+)/i);
-      if (match && existingIndexes.has(match[1])) continue;
+      const idxName = match?.[1] ?? 'unknown';
+      if (match && existingIndexes.has(idxName)) continue;
+      missingDdls.push({ name: idxName, sql });
+    }
+    if (missingDdls.length === 0) continue;
+
+    // Per-partition failure cooldown (default 6h): if building an index on a
+    // multi-million-row partition timed out, skip retrying every :05 cron tick
+    // to prevent periodic write-lock thrashing.
+    const cooldownKey = `${INDEX_COOLDOWN_PREFIX}${table}`;
+    let hadPriorCooldown = false;
+    if (cooldownMs > 0) {
       try {
-        await env.DB.prepare(sql).run();
+        const rawTs = await readSetting(env.DB, cooldownKey);
+        const lastFailTs = rawTs ? Number(rawTs) : 0;
+        if (Number.isFinite(lastFailTs) && lastFailTs > 0) {
+          hadPriorCooldown = true;
+          if (now - lastFailTs < cooldownMs) {
+            console.log(`rollup: skipping index ensure for ${table} (6h cooldown active after prior failure)`);
+            continue;
+          }
+        }
+      } catch { /* instance_settings optional in minimal unit fixtures */ }
+    }
+
+    let hadIndexFailure = false;
+    for (const item of missingDdls) {
+      try {
+        await env.DB.prepare(item.sql).run();
       } catch (err) {
-        console.error(`rollup: index ensure failed for ${table} (${match?.[1] ?? 'unknown'})`, err);
+        hadIndexFailure = true;
+        console.error(`rollup: index ensure failed for ${table} (${item.name})`, err);
       }
+    }
+
+    if (cooldownMs > 0) {
+      try {
+        if (hadIndexFailure) {
+          await writeSetting(env.DB, cooldownKey, String(now));
+        } else if (hadPriorCooldown) {
+          await writeSetting(env.DB, cooldownKey, '0');
+        }
+      } catch { /* instance_settings optional in minimal unit fixtures */ }
     }
   }
 }
@@ -521,6 +570,16 @@ export async function backfillV33RollupsOnce(env: Env): Promise<void> {
           }
           await env.DB.batch(hourlyRollupStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs, true));
           await env.DB.batch(goalAndDimRollupStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs));
+          try {
+            const vdConv = visitorDailyConvStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs);
+            if (vdConv.length > 0) {
+              await env.DB.batch([
+                env.DB.prepare('UPDATE visitor_daily SET conversions = 0 WHERE site_id = ? AND day = ? AND conversions != 0')
+                  .bind(row.site_id, row.day),
+                ...vdConv,
+              ]);
+            }
+          } catch { /* visitor_daily optional prior to migration 0023 */ }
           await env.DB.prepare(`
             UPDATE rollup_site_daily SET
               (sess_total, sess_clean, sess_bounces, sess_bounces_single, sess_clean_bounces,
@@ -579,6 +638,162 @@ export async function backfillV33RollupsOnce(env: Env): Promise<void> {
     await writeSetting(env.DB, V33_BACKFILL_CURSOR, safeCursor);
     console.log(`rollup: 0033 backfill progress → ${safeCursor}`);
   }
+}
+
+const VD_CONV_BACKFILL_FLAG = 'vd_conv_backfilled_v1';
+const VD_CONV_BACKFILL_CURSOR = 'vd_conv_cursor_v1';
+const VD_CONV_BACKFILL_DAYS_PER_RUN = 8;
+
+interface VdConvCursor {
+  day: string;
+  site_id: string;
+}
+
+function parseVdConvCursor(raw: string | null): VdConvCursor | null {
+  if (!raw) return null;
+  try {
+    const obj = JSON.parse(raw) as Partial<VdConvCursor>;
+    if (typeof obj?.day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.day) && typeof obj?.site_id === 'string' && obj.site_id.length > 0) {
+      return { day: obj.day, site_id: obj.site_id };
+    }
+  } catch { /* ignore legacy/invalid cursor and restart safely from newest day */ }
+  return null;
+}
+
+/**
+ * One-time, resumable backfill for `visitor_daily.conversions`:
+ * - Orders **newest day first** (`ORDER BY r.day DESC, r.site_id ASC`) so hot
+ *   30d windows on active sites (e.g. Hy9hdxr5) backfill immediately instead of
+ *   being starved behind older months or alphabetically earlier sites.
+ * - Uses a strict two-column tuple cursor `(r.day < ? OR (r.day = ? AND r.site_id > ?))`
+ *   stored as JSON so variable-length `site_id` values never suffer string-concat
+ *   lexicographic skew.
+ * - Supports targeted single-site gentle backfill via `opts.siteId` without
+ *   disturbing the global cron cursor/flag.
+ */
+export async function backfillVisitorDailyConvOnce(
+  env: Env,
+  opts?: { siteId?: string; maxDays?: number },
+): Promise<{ processed: number; skipped: number; done: boolean }> {
+  const targetedSite = opts?.siteId?.trim() || null;
+  const budget = Math.max(1, Math.min(opts?.maxDays ?? VD_CONV_BACKFILL_DAYS_PER_RUN, 31));
+  const scanLimit = Math.max(40, budget * 5);
+
+  let cursor: VdConvCursor | null = null;
+  if (!targetedSite) {
+    try {
+      if (await readSetting(env.DB, VD_CONV_BACKFILL_FLAG) === '1') {
+        return { processed: 0, skipped: 0, done: true };
+      }
+      cursor = parseVdConvCursor(await readSetting(env.DB, VD_CONV_BACKFILL_CURSOR));
+    } catch {
+      return { processed: 0, skipped: 0, done: false };
+    }
+  }
+
+  const existing = await existingEventTables(env.DB);
+  let rows: { results: Array<{ site_id: string; day: string; timezone: string; conversions: number }> };
+  try {
+    // Probe visitor_daily existence up front so pre-0023 DBs exit quietly.
+    await env.DB.prepare('SELECT conversions FROM visitor_daily LIMIT 1').first();
+    if (targetedSite) {
+      rows = await env.DB.prepare(`
+        SELECT r.site_id AS site_id, r.day AS day,
+               COALESCE(s.timezone, 'UTC') AS timezone,
+               COALESCE(r.conversions, 0) AS conversions
+        FROM rollup_site_daily r LEFT JOIN sites s ON s.site_id = r.site_id
+        WHERE r.site_id = ? AND COALESCE(r.conversions, 0) > 0
+        ORDER BY r.day DESC, r.site_id ASC LIMIT ?
+      `).bind(targetedSite, scanLimit).all<{ site_id: string; day: string; timezone: string; conversions: number }>();
+    } else if (cursor) {
+      rows = await env.DB.prepare(`
+        SELECT r.site_id AS site_id, r.day AS day,
+               COALESCE(s.timezone, 'UTC') AS timezone,
+               COALESCE(r.conversions, 0) AS conversions
+        FROM rollup_site_daily r LEFT JOIN sites s ON s.site_id = r.site_id
+        WHERE COALESCE(r.conversions, 0) > 0
+          AND (r.day < ? OR (r.day = ? AND r.site_id > ?))
+        ORDER BY r.day DESC, r.site_id ASC LIMIT ?
+      `).bind(cursor.day, cursor.day, cursor.site_id, scanLimit)
+        .all<{ site_id: string; day: string; timezone: string; conversions: number }>();
+    } else {
+      rows = await env.DB.prepare(`
+        SELECT r.site_id AS site_id, r.day AS day,
+               COALESCE(s.timezone, 'UTC') AS timezone,
+               COALESCE(r.conversions, 0) AS conversions
+        FROM rollup_site_daily r LEFT JOIN sites s ON s.site_id = r.site_id
+        WHERE COALESCE(r.conversions, 0) > 0
+        ORDER BY r.day DESC, r.site_id ASC LIMIT ?
+      `).bind(scanLimit).all<{ site_id: string; day: string; timezone: string; conversions: number }>();
+    }
+  } catch {
+    return { processed: 0, skipped: 0, done: false };
+  }
+
+  let safeCursor: VdConvCursor | null = cursor;
+  let processed = 0;
+  let skipped = 0;
+  let hitBudget = false;
+  let hadFailure = false;
+
+  for (const row of rows.results) {
+    if (processed >= budget) {
+      hitBudget = true;
+      break;
+    }
+    const nextCursor: VdConvCursor = { day: row.day, site_id: row.site_id };
+    try {
+      const vd = await env.DB.prepare(
+        'SELECT COALESCE(SUM(conversions), 0) AS n FROM visitor_daily WHERE site_id = ? AND day = ? AND conversions > 0',
+      ).bind(row.site_id, row.day).first<{ n: number }>();
+      if ((vd?.n ?? 0) === row.conversions) {
+        skipped++;
+        if (!hadFailure) safeCursor = nextCursor;
+        continue;
+      }
+      const [y, m, d] = row.day.split('-').map(Number);
+      if (y && m && d) {
+        const span = localDaySpan(row.timezone || 'UTC', y, m - 1, d);
+        const tables = tablesForSpan(span.startTs, span.endTs, existing);
+        if (tables.length > 0) {
+          const stmts = visitorDailyConvStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs);
+          await env.DB.batch([
+            env.DB.prepare('UPDATE visitor_daily SET conversions = 0 WHERE site_id = ? AND day = ? AND conversions != 0')
+              .bind(row.site_id, row.day),
+            ...stmts,
+          ]);
+          processed++;
+        }
+      }
+      if (!hadFailure) safeCursor = nextCursor;
+    } catch (err) {
+      hadFailure = true;
+      console.error(`rollup: vd_conv backfill failed for ${row.site_id} ${row.day}`, err);
+      break;
+    }
+  }
+
+  const done = !hadFailure && !hitBudget && rows.results.length < scanLimit;
+  if (targetedSite) {
+    return { processed, skipped, done };
+  }
+
+  const cursorChanged = safeCursor != null
+    && (!cursor || safeCursor.day !== cursor.day || safeCursor.site_id !== cursor.site_id);
+
+  if (hadFailure) {
+    if (cursorChanged) await writeSetting(env.DB, VD_CONV_BACKFILL_CURSOR, JSON.stringify(safeCursor));
+    return { processed, skipped, done: false };
+  }
+
+  if (done) {
+    await writeSetting(env.DB, VD_CONV_BACKFILL_FLAG, '1');
+    console.log('rollup: visitor_daily.conversions backfill complete');
+  } else if (cursorChanged) {
+    await writeSetting(env.DB, VD_CONV_BACKFILL_CURSOR, JSON.stringify(safeCursor));
+    console.log(`rollup: visitor_daily.conversions backfill progress → ${safeCursor!.day} ${safeCursor!.site_id}`);
+  }
+  return { processed, skipped, done };
 }
 
 /** All existing events_YYYYMM partitions. */
@@ -787,6 +1002,38 @@ function goalAndDimRollupStmts(
       siteId, day,
       siteId, day,
     ),
+  ];
+}
+
+/**
+ * Exact per-visitor non-bot/crawler custom-event conversion upsert for
+ * `visitor_daily(site_id, day, visitor_id)`. Matches `rollup_site_daily.conversions`
+ * and `retentionCohorts`'s `conv_v` definition bit-for-bit (including midnight-
+ * crossing conversions where the session started on the previous local day).
+ * Uses `unionAllBalanced()` so compound SELECT stays <= D1's 5-term cap.
+ */
+export function visitorDailyConvStmts(
+  db: D1Database,
+  tables: string[],
+  siteId: string,
+  day: string,
+  startTs: number,
+  endTs: number,
+): D1PreparedStatement[] {
+  if (tables.length === 0) return [];
+  const convParts = tables.map((t) =>
+    `SELECT visitor_id FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`,
+  );
+  const convBinds = tables.flatMap(() => [siteId, startTs, endTs]);
+  return [
+    db.prepare(`
+      INSERT INTO visitor_daily
+        (site_id, day, visitor_id, channel, entry_page, sessions, pageviews, conversions)
+      SELECT ?, ?, visitor_id, NULL, NULL, 0, 0, COUNT(*)
+      FROM (${unionAllBalanced(convParts)})
+      GROUP BY visitor_id
+      ON CONFLICT(site_id, day, visitor_id) DO UPDATE SET conversions = excluded.conversions
+    `).bind(siteId, day, ...convBinds),
   ];
 }
 
@@ -1063,7 +1310,7 @@ export async function rollupSiteDay(
     } catch { /* tables/columns optional prior to migration 0033 */ }
   }
 
-  // --- Batch 5: visitor_daily (migration 0023): clean daily visitor activity ---
+  // --- Batch 5: visitor_daily (migration 0023): clean daily visitor activity + conversions ---
   try {
     await db.batch([
       db.prepare('DELETE FROM visitor_daily WHERE site_id = ? AND day = ?').bind(siteId, day),
@@ -1081,6 +1328,7 @@ export async function rollupSiteDay(
           AND verdict NOT IN ('bot','crawler')
         GROUP BY site_id, visitor_id
       `).bind(day, siteId, startTs, endTs),
+      ...visitorDailyConvStmts(db, tables, siteId, day, startTs, endTs),
     ]);
   } catch { /* table optional prior to migration 0023 */ }
 }

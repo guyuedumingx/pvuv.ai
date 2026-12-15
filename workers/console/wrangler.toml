@@ -68,3 +68,13 @@ database_id = "PLACEHOLDER_D1_DATABASE_ID"
 
 [observability]
 enabled = true
+
+[build]
+# Hard gate: fail fast before any `wrangler deploy` if workers/console/public/f.js
+# is missing, truncated, or out of sync with sdk/dist/f.js (prevents /f.js 404).
+# NOTE: do NOT set `cwd = "../.."` here — Wrangler 4.x passes `build.cwd` raw to
+# child_process.spawn() relative to process.cwd() (not wrangler.toml), which
+# breaks `wrangler deploy -c workers/console/wrangler.toml` from repo root.
+# `npm run` walks up to repo root from both repo root & workers/console (and
+# from external dirs via `wrangler deploy --cwd <repoRoot> -c ...`).
+command = "npm run verify:console-assets"
