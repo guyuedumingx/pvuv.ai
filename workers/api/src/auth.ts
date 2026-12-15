@@ -38,6 +38,16 @@ function isMissingSchemaError(err: unknown): boolean {
   return /no such table|no such column/i.test(msg);
 }
 
+async function retryAuthLookupOnce<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (!isTransientDbError(err)) throw err;
+    await new Promise((r) => setTimeout(r, 120));
+    return await fn();
+  }
+}
+
 export interface AuthEnv {
   DB: D1Database;
   HMAC_KEY: string;
@@ -90,12 +100,12 @@ async function resolveScopedAgentKey(
     revoked_at: number | null;
   } | null = null;
   try {
-    row = await db
+    row = await retryAuthLookupOnce(() => db
       .prepare(
         'SELECT id, owner_id, name, scopes_json, site_ids_json, last_used_at, expires_at, revoked_at FROM agent_api_keys WHERE key_hash = ?',
       )
       .bind(keyHash)
-      .first();
+      .first());
   } catch (err) {
     if (isMissingSchemaError(err)) return null;
     // Never mask D1 overload / transient DB errors as 401 Unauthorized —
@@ -137,10 +147,10 @@ async function resolveLegacyApiToken(
     revoked_at: number | null;
   } | null = null;
   try {
-    row = await env.DB
+    row = await retryAuthLookupOnce(() => env.DB
       .prepare('SELECT token_id, owner_id, name, site_id, last_used_at, revoked_at FROM api_tokens WHERE token_hash = ?')
       .bind(hash)
-      .first();
+      .first());
   } catch (err) {
     if (isMissingSchemaError(err)) return null;
     throw new ApiError(503, 'database temporarily overloaded, retry shortly');
@@ -228,10 +238,10 @@ export async function authorizeSiteCaller(
     throw new ApiError(403, 'key not valid for this site');
   }
   if (caller.ownerId !== null) {
-    const site = await db
+    const site = await retryAuthLookupOnce(() => db
       .prepare('SELECT owner_id FROM sites WHERE site_id = ?')
       .bind(siteId)
-      .first<{ owner_id: string }>();
+      .first<{ owner_id: string }>());
     if (!site || site.owner_id !== caller.ownerId) {
       throw new ApiError(403, 'not your site');
     }

@@ -853,10 +853,13 @@
   // 7. TIMELINE ANNOTATIONS (CRUD + Chart Flag Markers)
   // =========================================================================
   async function loadAnnotations() {
+    var runQ = (C && C.runQueuedApi) || window.__pvRunQueuedApi || function (fn) { return fn(); };
     try {
-      var res = await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/annotations'));
-      var d = await res.json();
-      cachedAnnotations = d.annotations || [];
+      var d = await runQ(async function () {
+        var res = await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/annotations'));
+        return res.json();
+      });
+      cachedAnnotations = (d && d.annotations) || [];
     } catch (e) { cachedAnnotations = []; }
     return cachedAnnotations;
   }

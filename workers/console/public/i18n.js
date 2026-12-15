@@ -1119,6 +1119,7 @@
       'Clean visitors': '纯净访客',
       'Total visitors': '总访客（含爬虫）',
       'Temporarily busy — click Retry': '服务繁忙，请点击重试',
+      'Temporarily busy — showing previous data. Click Retry to refresh.': '服务暂时繁忙，已保留上次数据，点击重试刷新',
       'Retry': '重试',
       'Sampled from latest 4,000 friction events (KPI totals above are exact)': '基于最近 4,000 条摩擦事件抽样（上方 KPI 总数为全量精确值）',
       // Site 3-state lifecycle (active | sandbox | parked)

@@ -64,13 +64,21 @@
     return '<span class="delta-badge ' + (good ? 'up' : 'down') + '">' + (v > 0 ? '+' : '') + v.toFixed(1) + '%</span>';
   }
 
+  function runQueued(fn) {
+    var q = (C && C.runQueuedApi) || window.__pvRunQueuedApi;
+    return typeof q === 'function' ? q(fn) : fn();
+  }
+
   // =========================================================================
   // 1. SAVED SEGMENTS DROPDOWN, SAVE DIALOG & DUAL-SEGMENT COMPARISON
   // =========================================================================
   async function fetchSegments() {
     try {
-      var r = await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/segments'));
-      if (r.ok) segmentsCache = await r.json();
+      var data = await runQueued(async function () {
+        var r = await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/segments'));
+        return r.ok ? r.json() : null;
+      });
+      if (data) segmentsCache = data;
     } catch (e) { /* keep cache */ }
     return segmentsCache;
   }
@@ -248,13 +256,16 @@
       var b = document.getElementById('cmpSegB').value;
       var metric = document.getElementById('cmpMetric').value;
       try {
-        var r = await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site)
-          + '/segments/compare?period=' + encodeURIComponent(C.getPeriod())
-          + '&a=' + encodeURIComponent(a)
-          + '&b=' + encodeURIComponent(b)
-          + '&metric=' + encodeURIComponent(metric)));
-        var d = await r.json();
-        if (!r.ok) { resEl.innerHTML = '<p class="muted">' + C.esc(d.error || 'failed') + '</p>'; return; }
+        var cmpOut = await runQueued(async function () {
+          var r = await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site)
+            + '/segments/compare?period=' + encodeURIComponent(C.getPeriod())
+            + '&a=' + encodeURIComponent(a)
+            + '&b=' + encodeURIComponent(b)
+            + '&metric=' + encodeURIComponent(metric)));
+          return { ok: r.ok, d: await r.json() };
+        });
+        var d = cmpOut.d;
+        if (!cmpOut.ok) { resEl.innerHTML = '<p class="muted">' + C.esc(d.error || 'failed') + '</p>'; return; }
         var kA = d.segment_a.kpis, kB = d.segment_b.kpis, dl = d.deltas || {};
         var nameA = segLabel(allSegs.find(function (x) { return x.id === a; })) || d.segment_a.name;
         var nameB = segLabel(allSegs.find(function (x) { return x.id === b; })) || d.segment_b.name;
@@ -914,7 +925,7 @@
 
     async function renderS2sTab(body, siteId, ingestHost) {
       var keysData = { keys: [] };
-      try { keysData = await (await C.guard(await fetch('/api/sites/' + encodeURIComponent(siteId) + '/s2s-keys'))).json(); } catch (e) { /* ignore */ }
+      try { keysData = await runQueued(async function () { return (await C.guard(await fetch('/api/sites/' + encodeURIComponent(siteId) + '/s2s-keys'))).json(); }); } catch (e) { /* ignore */ }
       var snips = buildS2sSnippets(siteId, ingestHost, lastS2sKey);
       var curCode = s2sKind === 'curl' ? snips.curl : s2sKind === 'node' ? snips.node : snips.cfWorker;
       var keys = keysData.keys || [];
@@ -981,7 +992,7 @@
   async function openExportBackupModal() {
     showWideModal('💾 ' + C.t('Data Export & Auto-Backup'), '<p class="loading">' + C.te('loading…') + '</p>');
     var bk = { r2_configured: false, message: '未绑定 R2 桶，支持随时手动/API 导出', snapshots: [] };
-    try { bk = await (await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/backups'))).json(); } catch (e) { /* ignore */ }
+    try { bk = await runQueued(async function () { return (await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/backups'))).json(); }); } catch (e) { /* ignore */ }
 
     var curPeriod = C.getPeriod();
     var exportUrl = function (ds, fmt) {

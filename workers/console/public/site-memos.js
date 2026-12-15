@@ -52,6 +52,7 @@
   var state = {
     mounted: false,
     loadedOnce: false,
+    badgeLoaded: false,
     loading: false,
     loadingMore: false,
     items: [],
@@ -357,6 +358,11 @@
     }
   }
 
+  function runQueued(fn) {
+    var q = (C && C.runQueuedApi) || window.__pvRunQueuedApi;
+    return typeof q === 'function' ? q(fn) : fn();
+  }
+
   async function apiMemos(method, suffix, body, queryParams) {
     var url = '/api/sites/' + encodeURIComponent(C.site) + '/memos' + (suffix || '');
     if (queryParams) {
@@ -373,24 +379,45 @@
       opts.headers['content-type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    var r = await C.guard(await fetch(url, opts));
-    var data = null;
-    try { data = await r.json(); } catch (e) { data = null; }
-    if (!r.ok) {
-      throw new Error((data && data.error) || ('HTTP ' + r.status));
-    }
-    return data;
+    return runQueued(async function () {
+      var r = await C.guard(await fetch(url, opts));
+      var data = null;
+      try { data = await r.json(); } catch (e) { data = null; }
+      if (!r.ok) {
+        throw new Error((data && data.error) || ('HTTP ' + r.status));
+      }
+      return data;
+    });
   }
 
+  // Purely synchronous DOM badge sync from in-memory summary (never triggers network).
+  function syncBadge() {
+    if (!C) return;
+    if ((state.loadedOnce || state.badgeLoaded) && state.summary && typeof state.summary.total === 'number') {
+      updateNavBadges(state.summary.total);
+    }
+  }
+
+  var badgeInFlight = null;
   async function refreshBadge() {
     if (!C) return;
-    try {
-      var d = await apiMemos('GET', '', undefined, { limit: 1 });
-      if (d && d.summary) {
-        state.summary = d.summary;
-        updateNavBadges(d.summary.total);
-      }
-    } catch (e) { /* non-fatal */ }
+    if (state.loadedOnce || state.badgeLoaded) {
+      syncBadge();
+      return;
+    }
+    if (badgeInFlight) return badgeInFlight;
+    badgeInFlight = (async function () {
+      try {
+        var d = await apiMemos('GET', '', undefined, { limit: 1 });
+        if (d && d.summary) {
+          state.summary = d.summary;
+          state.badgeLoaded = true;
+          updateNavBadges(d.summary.total);
+        }
+      } catch (e) { /* non-fatal */ }
+      finally { badgeInFlight = null; }
+    })();
+    return badgeInFlight;
   }
 
   // =========================================================================
@@ -1359,7 +1386,8 @@
 
   function init(ctx) {
     C = ctx;
-    refreshBadge();
+    // Deferred: site.html triggers PVMemos.refreshBadge() after above-the-fold
+    // overview settles so badge fetches don't compete with initial load.
   }
 
   async function load() {
@@ -1376,6 +1404,7 @@
   window.PVMemos = {
     init: init,
     load: load,
+    syncBadge: syncBadge,
     refreshBadge: refreshBadge,
     rerender: rerender,
     renderMarkdown: renderSafeMarkdown,

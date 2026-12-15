@@ -272,6 +272,11 @@
     return '<p class="memo-md-p">' + escHtml(text).replace(/\n/g, '<br>') + '</p>';
   }
 
+  function runQueued(fn) {
+    var q = (C && C.runQueuedApi) || window.__pvRunQueuedApi;
+    return typeof q === 'function' ? q(fn) : fn();
+  }
+
   async function apiRoadmap(method, suffix, body) {
     var url = '/api/sites/' + encodeURIComponent(C.site) + '/roadmap' + (suffix || '');
     var opts = { method: method, headers: {} };
@@ -279,12 +284,14 @@
       opts.headers['content-type'] = 'application/json';
       opts.body = JSON.stringify(body);
     }
-    var resp = await C.guard(await fetch(url, opts));
-    var data = await resp.json().catch(function () { return {}; });
-    if (!resp.ok) {
-      throw new Error(data.error || ('HTTP ' + resp.status));
-    }
-    return data;
+    return runQueued(async function () {
+      var resp = await C.guard(await fetch(url, opts));
+      var data = await resp.json().catch(function () { return {}; });
+      if (!resp.ok) {
+        throw new Error(data.error || ('HTTP ' + resp.status));
+      }
+      return data;
+    });
   }
 
   function updateNavBadges(stats) {
@@ -307,36 +314,43 @@
     });
   }
 
-  async function refreshBadge() {
+  // Purely synchronous DOM badge sync from in-memory state (never triggers network).
+  function syncBadge() {
     if (!C) return;
     if (state.data && state.data.stats) {
       updateNavBadges(state.data.stats);
-      return;
-    }
-    if (!state.loading) {
-      await fetchRoadmap(true);
     }
   }
 
+  function refreshBadge() {
+    syncBadge();
+  }
+
+  var roadmapInFlight = null;
   async function fetchRoadmap(silent) {
     if (!C) return;
+    if (roadmapInFlight) return roadmapInFlight;
     if (!silent) {
       state.loading = true;
       state.error = '';
       renderAll();
     }
-    try {
-      var d = await apiRoadmap('GET', '');
-      state.data = d;
-      state.loadedOnce = true;
-      state.error = '';
-      updateNavBadges(d.stats);
-    } catch (e) {
-      state.error = (e && e.message) || t('Failed to load roadmap');
-    } finally {
-      state.loading = false;
-      renderAll();
-    }
+    roadmapInFlight = (async function () {
+      try {
+        var d = await apiRoadmap('GET', '');
+        state.data = d;
+        state.loadedOnce = true;
+        state.error = '';
+        updateNavBadges(d.stats);
+      } catch (e) {
+        state.error = (e && e.message) || t('Failed to load roadmap');
+      } finally {
+        state.loading = false;
+        roadmapInFlight = null;
+        renderAll();
+      }
+    })();
+    return roadmapInFlight;
   }
 
   // ── Shared Pill & Telemetry Builders ────────────────────────────────────
@@ -2004,9 +2018,11 @@
     if (cancelBtn) cancelBtn.addEventListener('click', C.closeModal);
 
     try {
-      var r = await fetch('/api/sites/' + encodeURIComponent(C.site) + '/memos?entry_type=log&limit=25');
-      if (r.ok) {
-        var md = await r.json();
+      var md = await runQueued(async function () {
+        var r = await fetch('/api/sites/' + encodeURIComponent(C.site) + '/memos?entry_type=log&limit=25');
+        return r.ok ? r.json() : null;
+      });
+      if (md) {
         var sel = document.getElementById('rmCiMemo');
         if (sel && md && Array.isArray(md.memos)) {
           var currentVal = step.linked_memo_id || '';
@@ -2116,7 +2132,9 @@
         syncRailBodyState();
       });
     }
-    fetchRoadmap(false);
+    // Deferred: site.html triggers PVRoadmap.load() once above-the-fold overview
+    // settles (or immediately when opening #roadmap) so the right rail never
+    // competes with the initial KPI/chart load.
   }
 
   async function load() {
@@ -2137,6 +2155,7 @@
   window.PVRoadmap = {
     init: init,
     load: load,
+    syncBadge: syncBadge,
     refreshBadge: refreshBadge,
     onSectionChange: onSectionChange,
     rerender: rerender,

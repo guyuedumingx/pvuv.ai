@@ -20,6 +20,10 @@ import {
   authenticateRequest, assertScope, authorizeSiteCaller, callerSiteSqlFilter,
   recordAgentAudit, isTransientDbError,
 } from './auth';
+import {
+  cachedJsonResponse, canonicalQueryString, callerScopeKey, ttlForAnalytics,
+  invalidateSiteCache, invalidateAllCache, withDbRetry,
+} from './response-cache';
 import { handleMcpHttp } from './mcp-http';
 import { handleAgentRoutes } from './agent-routes';
 import { handleProRoutes } from './pro-routes';
@@ -39,9 +43,25 @@ export interface Env {
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     try {
-      return await route(request, env);
+      const resp = await route(request, env, ctx);
+      // Automatically invalidate read caches after any successful write mutation
+      if (
+        (request.method === 'POST' || request.method === 'PUT' || request.method === 'PATCH' || request.method === 'DELETE')
+        && resp.status >= 200 && resp.status < 300
+      ) {
+        const pathname = new URL(request.url).pathname;
+        if (!pathname.endsWith('/sql') && !pathname.startsWith('/mcp')) {
+          const sm = pathname.match(/^\/v1\/sites\/([A-Za-z0-9_-]{3,24})(?:\/|$)/);
+          if (sm && sm[1] !== 'summary' && sm[1] !== 'street' && sm[1] !== 'street-summary') {
+            invalidateSiteCache(env.DB, sm[1], ctx);
+          } else {
+            invalidateAllCache(env.DB, ctx);
+          }
+        }
+      }
+      return resp;
     } catch (err) {
       if (err instanceof ApiError) {
         const extra: Record<string, string> | undefined = err.status === 503 ? { 'retry-after': '2' } : undefined;
@@ -57,12 +77,17 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
-async function route(request: Request, env: Env): Promise<Response> {
+async function route(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
+
+  // Never allow direct external access to internal Zone edge-cache namespace
+  if (url.pathname.startsWith('/__pvuv_cache/')) {
+    return json({ error: 'not found' }, 404);
+  }
 
   // Remote Streamable-HTTP MCP server
   if (url.pathname === '/mcp' || url.pathname === '/mcp/') {
-    return handleMcpHttp(request, env);
+    return handleMcpHttp(request, env, Date.now(), ctx);
   }
 
   // Payment webhook endpoint (signature-verified per site; no bearer API token required)
@@ -141,7 +166,18 @@ async function route(request: Request, env: Env): Promise<Response> {
     const periodParam = url.searchParams.get('period');
     const period = parsePeriod(periodParam, 'UTC');
     const limit = parseInt(url.searchParams.get('limit') ?? '100', 10);
-    return json(await ranking(env.DB, period, limit, undefined, periodParam));
+    const ttl = ttlForAnalytics('ranking', periodParam);
+    return cachedJsonResponse({
+      db: env.DB,
+      scopeKey: 'owner:master|sites:*',
+      isMultiSite: true,
+      endpoint: 'v1:ranking',
+      queryKey: canonicalQueryString(url.searchParams),
+      ...ttl,
+      cacheOrigin: url.origin,
+      ctx,
+      compute: () => ranking(env.DB, period, limit, undefined, periodParam),
+    });
   }
 
   // site discovery — every programmatic client (MCP, CLI, integrations) needs
@@ -182,32 +218,60 @@ async function route(request: Request, env: Env): Promise<Response> {
   if (url.pathname === '/v1/sites/summary') {
     const caller = await authenticateRequest(request, env);
     assertScope(caller, 'read');
-    const f = callerSiteSqlFilter(caller);
-    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
-    const rows = await env.DB.prepare(
-      `SELECT site_id, timezone, created_at FROM sites WHERE ${where.join(' AND ')}`,
-    ).bind(...f.binds).all<{ site_id: string; timezone: string | null; created_at: number | null }>();
-    return json(await sitesSummary(env.DB, rows.results, url.searchParams.get('period')));
+    const periodParam = url.searchParams.get('period');
+    const ttl = ttlForAnalytics('sites-summary', periodParam);
+    return cachedJsonResponse({
+      db: env.DB,
+      scopeKey: callerScopeKey(caller),
+      isMultiSite: true,
+      endpoint: 'v1:sites-summary',
+      queryKey: canonicalQueryString(url.searchParams),
+      ...ttl,
+      cacheOrigin: url.origin,
+      ctx,
+      compute: async () => {
+        const f = callerSiteSqlFilter(caller);
+        const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses];
+        const rows = await env.DB.prepare(
+          `SELECT site_id, timezone, created_at FROM sites WHERE ${where.join(' AND ')}`,
+        ).bind(...f.binds).all<{ site_id: string; timezone: string | null; created_at: number | null }>();
+        return sitesSummary(env.DB, rows.results, periodParam);
+      },
+    });
   }
 
   // Concept C / Site Town 2.0: batched street/town summary
   if (url.pathname === '/v1/sites/street-summary' || url.pathname === '/v1/sites/street') {
     const caller = await authenticateRequest(request, env);
     assertScope(caller, 'read');
-    const lc = buildLifecycleWhereClause({
-      lifecycleStatus: url.searchParams.get('lifecycle_status'),
-      includeParked: url.searchParams.get('include_parked'),
+    const periodParam = url.searchParams.get('period');
+    const ttl = ttlForAnalytics('street-summary', periodParam);
+    return cachedJsonResponse({
+      db: env.DB,
+      scopeKey: callerScopeKey(caller),
+      isMultiSite: true,
+      endpoint: 'v1:street-summary',
+      queryKey: canonicalQueryString(url.searchParams),
+      ...ttl,
+      cacheOrigin: url.origin,
+      ctx,
+      compute: async () => {
+        const lc = buildLifecycleWhereClause({
+          lifecycleStatus: url.searchParams.get('lifecycle_status'),
+          includeParked: url.searchParams.get('include_parked'),
+        });
+        const f = callerSiteSqlFilter(caller);
+        const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses, ...lc.clauses];
+        const rows = await env.DB.prepare(
+          `SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
+        ).bind(...f.binds, ...lc.binds).all<{
+          site_id: string; name: string; allowed_domains: string | null; timezone: string | null; created_at: number | null;
+          lifecycle_status: string | null; status_changed_at: number | null;
+          parked: number | null; parked_at: number | null;
+        }>();
+        return sitesStreetSummary(env.DB, rows.results, periodParam);
+      },
     });
-    const f = callerSiteSqlFilter(caller);
-    const where: string[] = ["status = 'active'", 'deleted_at IS NULL', "name != '__pvuv_selftest'", ...f.clauses, ...lc.clauses];
-    const rows = await env.DB.prepare(
-      `SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
-    ).bind(...f.binds, ...lc.binds).all<{
-      site_id: string; name: string; allowed_domains: string | null; timezone: string | null; created_at: number | null;
-      lifecycle_status: string | null; status_changed_at: number | null;
-      parked: number | null; parked_at: number | null;
-    }>();
-    return json(await sitesStreetSummary(env.DB, rows.results, url.searchParams.get('period')));
   }
 
   const m = url.pathname.match(/^\/v1\/sites\/([A-Za-z0-9_-]{3,24})\/([a-z_]+)(?:\/([^/]+)\/([a-z_]+))?$/);
@@ -217,25 +281,49 @@ async function route(request: Request, env: Env): Promise<Response> {
   const caller = await authenticateRequest(request, env);
   await authorizeSiteCaller(env.DB, caller, siteId, 'read');
 
-  // period is resolved in the site's own timezone (rollups are keyed on it)
-  const period = parsePeriod(url.searchParams.get('period'), await siteTimezone(env.DB, siteId));
+  // Helper: cache heavy read-only site analytics STRICTLY AFTER auth & site authorization
   const q = url.searchParams;
+  const periodToken = q.get('period');
   const filters = parseFilters(q.get('filters'));
-
   const compare = q.get('compare') === '1' || q.get('compare') === 'true';
-  if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
-  if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters, compare));
+  const cachedSite = (
+    resName: string,
+    compute: (period: ReturnType<typeof parsePeriod>) => Promise<unknown>,
+    useEdgeCache = true,
+  ): Promise<Response> => {
+    const ttl = ttlForAnalytics(resName, periodToken);
+    return cachedJsonResponse({
+      db: env.DB,
+      scopeKey: `site:${siteId}`,
+      siteId,
+      endpoint: `v1:${resName}${subId ? `/${subId}/${subResource ?? ''}` : ''}`,
+      queryKey: canonicalQueryString(q),
+      ...ttl,
+      useEdgeCache,
+      cacheOrigin: url.origin,
+      ctx,
+      compute: async () => {
+        const period = parsePeriod(periodToken, await siteTimezone(env.DB, siteId));
+        return compute(period);
+      },
+    });
+  };
+
+  if (resource === 'realtime') return cachedSite('realtime', () => realtime(env.DB, siteId, Date.now()));
+  if (resource === 'overview') return cachedSite('overview', (period) => overview(env.DB, siteId, period, filters, compare));
   if (resource === 'briefing') {
-    const meta = await env.DB.prepare('SELECT site_id, name, allowed_domains FROM sites WHERE site_id = ?')
-      .bind(siteId).first<{ site_id: string; name: string; allowed_domains: string | null }>();
-    if (!meta) throw new ApiError(404, 'not found');
-    return json(await siteBriefing(env.DB, meta, period));
+    return cachedSite('briefing', async (period) => {
+      const meta = await env.DB.prepare('SELECT site_id, name, allowed_domains FROM sites WHERE site_id = ?')
+        .bind(siteId).first<{ site_id: string; name: string; allowed_domains: string | null }>();
+      if (!meta) throw new ApiError(404, 'not found');
+      return siteBriefing(env.DB, meta, period);
+    });
   }
   if (resource === 'timeseries') {
-    return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters, compare));
+    return cachedSite('timeseries', (period) => timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters, compare));
   }
   if (resource === 'paths') {
-    return json(await userPaths(env.DB, siteId, period, {
+    return cachedSite('paths', (period) => userPaths(env.DB, siteId, period, {
       direction: q.get('direction'),
       mode: q.get('mode'),
       anchor: q.get('anchor'),
@@ -244,7 +332,7 @@ async function route(request: Request, env: Env): Promise<Response> {
     }, filters));
   }
   if (resource === 'paths_dropoff') {
-    return json(await pathNodeVisitors(env.DB, siteId, period, {
+    return cachedSite('paths_dropoff', (period) => pathNodeVisitors(env.DB, siteId, period, {
       direction: q.get('direction'),
       mode: q.get('mode'),
       anchor: q.get('anchor'),
@@ -254,22 +342,22 @@ async function route(request: Request, env: Env): Promise<Response> {
       limit: parseInt(q.get('limit') ?? '50', 10),
     }, filters));
   }
-  if (resource === 'friction') return json(await frictionDiagnostics(env.DB, siteId, period, filters));
+  if (resource === 'friction') return cachedSite('friction', (period) => frictionDiagnostics(env.DB, siteId, period, filters));
   if (resource === 'retention') {
-    return json(await retentionCohorts(env.DB, siteId, period, {
+    return cachedSite('retention', (period) => retentionCohorts(env.DB, siteId, period, {
       granularity: q.get('granularity'),
       channel: q.get('channel'),
       entry_page: q.get('entry_page'),
     }));
   }
   if (resource === 'engagement') {
-    return json(await scrollAndClicks(env.DB, siteId, period, {
+    return cachedSite('engagement', (period) => scrollAndClicks(env.DB, siteId, period, {
       path: q.get('path'),
       limit: parseInt(q.get('limit') ?? '25', 10),
     }, filters));
   }
   if (resource === 'sessions' && !subId) {
-    return json(await sessionsFeed(env.DB, siteId, period, {
+    return cachedSite('sessions', (period) => sessionsFeed(env.DB, siteId, period, {
       preset: q.get('preset'),
       intent: q.get('intent'),
       path: q.get('path'),
@@ -277,57 +365,59 @@ async function route(request: Request, env: Env): Promise<Response> {
     }, filters));
   }
   if (resource === 'sessions' && subId && subResource === 'timeline') {
-    return json(await sessionTimeline(env.DB, siteId, decodeURIComponent(subId), period));
+    return cachedSite('session_timeline', (period) => sessionTimeline(env.DB, siteId, decodeURIComponent(subId), period));
   }
-  if (resource === 'revenue') return json(await revenueAnalytics(env.DB, siteId, period));
+  if (resource === 'revenue') return cachedSite('revenue', (period) => revenueAnalytics(env.DB, siteId, period));
   if (resource === 'breakdown') {
-    return json(await breakdown(env.DB, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
+    return cachedSite('breakdown', (period) => breakdown(env.DB, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
   }
-  if (resource === 'quality') return json(await quality(env.DB, siteId, period, filters));
-  if (resource === 'vitals') return json(await vitals(env.DB, siteId, period, filters));
-  if (resource === 'ctit') return json(await conversionTiming(env.DB, siteId, period));
-  if (resource === 'adguard') return json(await adguardImpact(env.DB, siteId, period));
-  if (resource === 'edge') return json(await edge(env.DB, siteId, period));
-  if (resource === 'alerts') return json(await alerts(env.DB, siteId, period, filters));
-  if (resource === 'anomalies') return json(await anomalies(env.DB, siteId));
+  if (resource === 'quality') return cachedSite('quality', (period) => quality(env.DB, siteId, period, filters));
+  if (resource === 'vitals') return cachedSite('vitals', (period) => vitals(env.DB, siteId, period, filters));
+  if (resource === 'ctit') return cachedSite('ctit', (period) => conversionTiming(env.DB, siteId, period));
+  if (resource === 'adguard') return cachedSite('adguard', (period) => adguardImpact(env.DB, siteId, period));
+  if (resource === 'edge') return cachedSite('edge', (period) => edge(env.DB, siteId, period));
+  if (resource === 'alerts') return cachedSite('alerts', (period) => alerts(env.DB, siteId, period, filters));
+  if (resource === 'anomalies') return cachedSite('anomalies', () => anomalies(env.DB, siteId));
   if (resource === 'funnels') {
-    const rows = await env.DB.prepare(
+    const rows = await withDbRetry(() => env.DB.prepare(
       'SELECT funnel_id, name, steps, created_at, updated_at FROM funnels WHERE site_id = ? ORDER BY created_at',
-    ).bind(siteId).all<{ funnel_id: string; name: string; steps: string; created_at: number; updated_at: number }>();
+    ).bind(siteId).all<{ funnel_id: string; name: string; steps: string; created_at: number; updated_at: number }>());
     return json({ funnels: rows.results.map((r) => ({ ...r, steps: parseFunnelSteps(r.steps) })) });
   }
   if (resource === 'funnel' || resource === 'funnel_dropoff') {
-    let fsteps = parseFunnelSteps(q.get('steps'));
-    const fid = q.get('funnel_id');
-    if (fid) {
-      const row = await env.DB.prepare('SELECT steps FROM funnels WHERE site_id = ? AND funnel_id = ?')
-        .bind(siteId, fid).first<{ steps: string }>();
-      if (!row) throw new ApiError(404, 'no such funnel');
-      fsteps = parseFunnelSteps(row.steps);
-    }
-    const fopts: FunnelOptions = {
-      breakdown: q.get('breakdown'),
-      order: q.get('order'),
-      window: q.get('window'),
-      traffic: q.get('traffic'),
-      visitors: q.get('visitors'),
-    };
-    if (resource === 'funnel_dropoff') {
-      return json(await funnelDropoff(env.DB, siteId, period, fsteps, parseInt(q.get('step') ?? '0', 10), filters,
-        parseInt(q.get('limit') ?? '50', 10), fopts));
-    }
-    return json(await funnel(env.DB, siteId, period, fsteps, filters, fopts));
+    return cachedSite(resource, async (period) => {
+      let fsteps = parseFunnelSteps(q.get('steps'));
+      const fid = q.get('funnel_id');
+      if (fid) {
+        const row = await env.DB.prepare('SELECT steps FROM funnels WHERE site_id = ? AND funnel_id = ?')
+          .bind(siteId, fid).first<{ steps: string }>();
+        if (!row) throw new ApiError(404, 'no such funnel');
+        fsteps = parseFunnelSteps(row.steps);
+      }
+      const fopts: FunnelOptions = {
+        breakdown: q.get('breakdown'),
+        order: q.get('order'),
+        window: q.get('window'),
+        traffic: q.get('traffic'),
+        visitors: q.get('visitors'),
+      };
+      if (resource === 'funnel_dropoff') {
+        return funnelDropoff(env.DB, siteId, period, fsteps, parseInt(q.get('step') ?? '0', 10), filters,
+          parseInt(q.get('limit') ?? '50', 10), fopts);
+      }
+      return funnel(env.DB, siteId, period, fsteps, filters, fopts);
+    });
   }
   if (resource === 'growth') {
-    return json(await growth(env.DB, siteId, period, {
+    return cachedSite('growth', (period) => growth(env.DB, siteId, period, {
       range: q.get('range'), metric: q.get('metric'), mode: q.get('mode'), scale: q.get('scale'),
     }));
   }
   if (resource === 'tracking_health') {
-    return json(await trackingHealth(env.DB, siteId, period));
+    return cachedSite('tracking_health', (period) => trackingHealth(env.DB, siteId, period));
   }
   if (resource === 'experiments') {
-    return json(await experiments(env.DB, siteId, period, {
+    return cachedSite('experiments', (period) => experiments(env.DB, siteId, period, {
       experiment: q.get('experiment'),
       goal: q.get('goal'),
       window_days: q.has('window_days') ? parseInt(q.get('window_days')!, 10) : undefined,
@@ -337,21 +427,21 @@ async function route(request: Request, env: Env): Promise<Response> {
     }));
   }
   if (resource === 'traffic') {
-    return json(await traffic(env.DB, siteId, period, {
+    return cachedSite('traffic', (period) => traffic(env.DB, siteId, period, {
       verdict: q.get('verdict'),
       minScore: q.has('min_score') ? parseInt(q.get('min_score')!, 10) : undefined,
       limit: parseInt(q.get('limit') ?? '50', 10),
     }, filters));
   }
   if (resource === 'visitors' && !subId) {
-    return json(await visitorsList(env.DB, siteId, period, {
+    return cachedSite('visitors', (period) => visitorsList(env.DB, siteId, period, {
       path: q.get('path'),
       verdict: q.get('verdict'),
       limit: parseInt(q.get('limit') ?? '50', 10),
     }));
   }
   if (resource === 'visitors' && subId && subResource === 'profile') {
-    return json(await visitorProfile(env.DB, siteId, subId, period));
+    return cachedSite('visitor_profile', (period) => visitorProfile(env.DB, siteId, subId, period));
   }
 
   return json({ error: 'not found' }, 404);

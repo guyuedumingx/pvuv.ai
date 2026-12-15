@@ -21,7 +21,7 @@
  */
 
 import { runHourlyRollup } from './rollup';
-import { runDailyBatch, isDailyBatchStale } from './batch';
+import { runDailyBatch, shouldRunStaleDailyBatch } from './batch';
 import { runRetentionPurge } from './retention';
 import { runAnomalyDetection } from './anomaly';
 import { runEdgePull } from './edge';
@@ -63,24 +63,22 @@ export default {
         } catch (err) {
           console.error('proactive alert evaluation failed', err);
         }
-        // Self-heal. The rollup above has already committed, so this can only
-        // ever add work, never put the hourly job at risk. It fires only when
-        // the daily batch's watermark has not moved for over a day, which in a
-        // healthy deployment is never — and which is exactly the state that
-        // went unnoticed for seven weeks when the daily trigger was silently
-        // rewritten. The batch is watermark-guarded and idempotent, so running
-        // it from here is safe even if the daily trigger later comes back.
-        if (await isDailyBatchStale(env.DB, Date.now())) {
-          console.error('cron: daily batch is more than a day overdue — running it from the hourly job. Check the worker\'s Cron Triggers against workers/cron/wrangler.toml.');
-          await runDailyBatch(env);
-          await runAnomalyDetection(env);
-          await runRetentionPurge(env);
+        // Self-heal with 6h cooldown: fires only when daily batch is >25h
+        // overdue AND we have not already retried within 6h, preventing an
+        // every-hour overload death spiral. Each sub-job is independently
+        // guarded so a batch failure never blocks retention purge from trimming
+        // old page_pulse / bot rows.
+        if (await shouldRunStaleDailyBatch(env.DB, Date.now())) {
+          console.error('cron: daily batch is more than a day overdue — running it from the hourly job (6h cooldown active). Check Cron Triggers against workers/cron/wrangler.toml.');
+          try { await runDailyBatch(env); } catch (err) { console.error('hourly self-heal daily batch failed', err); }
+          try { await runAnomalyDetection(env); } catch (err) { console.error('hourly self-heal anomaly detection failed', err); }
+          try { await runRetentionPurge(env); } catch (err) { console.error('hourly self-heal retention purge failed', err); }
         }
         break;
       case CRON_DAILY:
-        await runDailyBatch(env);
-        await runAnomalyDetection(env); // baseline trend anomalies → anomaly_reports
-        await runRetentionPurge(env);   // drop raw data past the retention window
+        try { await runDailyBatch(env); } catch (err) { console.error('daily batch failed', err); }
+        try { await runAnomalyDetection(env); } catch (err) { console.error('daily anomaly detection failed', err); }
+        try { await runRetentionPurge(env); } catch (err) { console.error('daily retention purge failed', err); }
         // optional, opt-in: pull edge request counts from Cloudflare. Last, and
         // guarded, because it is the only job that depends on a third-party API
         // — it must never be able to hold up or break the ones above.

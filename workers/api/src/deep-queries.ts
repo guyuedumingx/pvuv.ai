@@ -16,7 +16,7 @@ import { localYMD, localDaySpansInRange, addDays, dayStr, weekdayMon0 } from '..
 import { RESERVED_EVENTS_SQL } from '../../../shared/events';
 import { canonicalSource } from '../../../shared/source';
 import {
-  eventTables, unionOver, evFilter, seFilter, buildLocalDayCaseSql, roundRate, ApiError,
+  eventTables, unionOver, evFilter, seFilter, buildLocalDayCaseSql, roundRate, ApiError, breakdown,
   type Period, type Filter,
 } from './queries';
 
@@ -401,10 +401,11 @@ export async function frictionDiagnostics(
   const qbPred = `event = 'page_leave' AND COALESCE(quick_back_count, 0) = 0 AND duration_ms > 0 AND duration_ms < 3000 AND verdict NOT IN ('bot','crawler')${fSql}`;
   const qbU = unionOver(tables, 'path, visitor_id', siteId, period.startTs, period.endTs, qbPred, ef.binds);
 
-  // 3. Exact clean visitor denominator + per-page pv/uv via covering index idx_evYYYYMM_pv_agg
+  // 3. Clean visitor denominator via covering index idx_evYYYYMM_pv_agg +
+  //    per-page pv/uv via hybrid rollup_page_daily breakdown (avoids scanning
+  //    7d/30d raw pageview heap rows!).
   const pvPred = `event = 'pageview' AND verdict NOT IN ('bot','crawler')${fSql}`;
   const pvSiteU = unionOver(tables, 'visitor_id', siteId, period.startTs, period.endTs, pvPred, ef.binds);
-  const pvPageU = unionOver(tables, 'path, visitor_id', siteId, period.startTs, period.endTs, pvPred, ef.binds);
 
   // 4. Bounded recent sample of friction-carrying props JSON ONLY (for error
   //    message strings & dead/rage clicked element labels)
@@ -412,7 +413,8 @@ export async function frictionDiagnostics(
   const propsPred = `${frPred} AND props IS NOT NULL`;
   const propsU = unionOver(tables, 'visitor_id, path, browser, os, ts, props', siteId, period.startTs, period.endTs, propsPred, ef.binds);
 
-  const [frPageRows, frSiteRow, qbPageRows, pvSiteRow, pvPageRows, propsRows] = await Promise.all([
+  // Stage into two waves of 3 queries to avoid bursting 6 simultaneous D1 queries
+  const [frPageRows, frSiteRow, pvSiteRow] = await Promise.all([
     db.prepare(`
       SELECT COALESCE(NULLIF(path, ''), '/') AS path,
              COALESCE(SUM(COALESCE(rage_count, 0)), 0) AS rage,
@@ -429,6 +431,11 @@ export async function frictionDiagnostics(
       SELECT COUNT(DISTINCT visitor_id) AS affected_visitors
       FROM (${frU.sql})
     `).bind(...frU.binds).first<{ affected_visitors: number }>(),
+    db.prepare(`SELECT COUNT(DISTINCT visitor_id) AS uv FROM (${pvSiteU.sql})`)
+      .bind(...pvSiteU.binds).first<{ uv: number }>(),
+  ]);
+
+  const [qbPageRows, pageBd, propsRows] = await Promise.all([
     db.prepare(`
       SELECT COALESCE(NULLIF(path, ''), '/') AS path,
              COUNT(*) AS qb,
@@ -436,15 +443,7 @@ export async function frictionDiagnostics(
       FROM (${qbU.sql})
       GROUP BY 1
     `).bind(...qbU.binds).all<{ path: string; qb: number; qb_visitors: number }>(),
-    db.prepare(`SELECT COUNT(DISTINCT visitor_id) AS uv FROM (${pvSiteU.sql})`)
-      .bind(...pvSiteU.binds).first<{ uv: number }>(),
-    db.prepare(`
-      SELECT COALESCE(NULLIF(path, ''), '/') AS path,
-             COUNT(*) AS pv,
-             COUNT(DISTINCT visitor_id) AS uv
-      FROM (${pvPageU.sql})
-      GROUP BY 1 ORDER BY pv DESC LIMIT 100
-    `).bind(...pvPageU.binds).all<{ path: string; pv: number; uv: number }>(),
+    breakdown(db, siteId, 'page', period, 100, null, filters),
     db.prepare(`
       SELECT visitor_id, path, browser, os, ts, props
       FROM (${propsU.sql})
@@ -469,10 +468,11 @@ export async function frictionDiagnostics(
     return acc;
   };
 
-  for (const r of pvPageRows.results) {
-    const pg = getPage(r.path);
-    pg.pv = r.pv || 0;
-    pg.uv = r.uv || 0;
+  for (const rawRow of (pageBd.rows || []) as Array<{ path?: string; pv?: number; uv?: number; pv_clean?: number; uv_clean?: number }>) {
+    const p = rawRow.path || '/';
+    const pg = getPage(p);
+    pg.pv += Number(rawRow.pv_clean ?? rawRow.pv ?? 0);
+    pg.uv += Number(rawRow.uv_clean ?? rawRow.uv ?? 0);
   }
 
   let totalRage = 0, totalDead = 0, totalQb = 0, totalErr = 0;

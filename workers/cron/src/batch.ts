@@ -46,6 +46,10 @@ import { existingEventTables, rollupSiteDay } from './rollup';
 const PROFILE_WM_KEY = 'batch_wm_profiles_ts';
 const CLUSTER_WM_KEY = 'batch_wm_clusters_ts';
 const LEGACY_WM_KEY = 'batch_watermark_ts'; // pre-split single watermark (upgrade seam)
+const HEAL_ATTEMPT_KEY = 'batch_heal_attempt_ts';
+/** Minimum wait between hourly self-heal retries so a failing daily batch never
+ *  creates an every-hour D1 overload death spiral during peak traffic. */
+export const HEAL_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 /** Ingest→queue→consumer settle lag before we consider events final. */
 const SETTLE_LAG_MS = 5 * 60_000;
 const DAY_MS = 86_400_000;
@@ -89,6 +93,23 @@ export async function isDailyBatchStale(db: D1Database, now: number): Promise<bo
   return wm != null && now - wm > DAILY_STALE_MS;
 }
 
+/** True when the daily batch is overdue AND no hourly self-heal attempt ran
+ *  within the last HEAL_COOLDOWN_MS (6h). Stamps the attempt timestamp before
+ *  returning true so repeated hourly crashes cannot form an overload spiral. */
+export async function shouldRunStaleDailyBatch(db: D1Database, now: number): Promise<boolean> {
+  if (!(await isDailyBatchStale(db, now))) return false;
+  try {
+    const r = await db.prepare('SELECT value FROM instance_settings WHERE key = ?')
+      .bind(HEAL_ATTEMPT_KEY).first<{ value: string }>();
+    const lastAttempt = r ? parseInt(r.value, 10) : NaN;
+    if (Number.isFinite(lastAttempt) && now - lastAttempt < HEAL_COOLDOWN_MS) {
+      return false;
+    }
+    await writeWm(db, HEAL_ATTEMPT_KEY, now);
+  } catch { /* instance_settings optional */ }
+  return true;
+}
+
 export async function runDailyBatch(env: Env): Promise<void> {
   const db = env.DB;
   const now = Date.now();
@@ -98,17 +119,22 @@ export async function runDailyBatch(env: Env): Promise<void> {
 
   // ---- 1. Welford profile fold over (profile_wm, end] — ATOMIC, then advance
   //         its own watermark immediately (the only non-idempotent step).
-  const pStart = Math.max((await readWm(db, PROFILE_WM_KEY)) ?? end - DAY_MS, end - 2 * DAY_MS);
+  //         Capped to 24h (DAY_MS) so catchup runs never scan 48h at once.
+  const pStart = Math.max((await readWm(db, PROFILE_WM_KEY)) ?? end - DAY_MS, end - DAY_MS);
   if (end > pStart) {
     const pTables = tablesFor(pStart, end, existing);
-    if (pTables.length) await updateProfiles(db, pTables, pStart, end);
-    await writeWm(db, PROFILE_WM_KEY, end);
+    try {
+      if (pTables.length) await updateProfiles(db, pTables, pStart, end);
+      await writeWm(db, PROFILE_WM_KEY, end);
+    } catch (err) {
+      console.error('batch: updateProfiles failed (watermark held to avoid double-fold)', err);
+    }
   }
 
-  // ---- cluster analysis over (cluster_wm, end]: all idempotent, so its
-  //      watermark advances only at the very end and a failure is safely retried.
+  // ---- cluster analysis over (cluster_wm, end]: capped to 24h (DAY_MS) so
+  //      catching up after downtime stays inside D1's per-query budget.
   const wm = await readWm(db, CLUSTER_WM_KEY);
-  const start = Math.max(wm ?? end - DAY_MS, end - 2 * DAY_MS);
+  const start = Math.max(wm ?? end - DAY_MS, end - DAY_MS);
   if (end <= start) return;
   const tables = tablesFor(start, end, existing);
   if (tables.length === 0) {
@@ -117,15 +143,24 @@ export async function runDailyBatch(env: Env): Promise<void> {
   }
   const u = (cols: string, extra = '') => unionOver(tables, cols, start, end, extra);
 
-  // ---- 2–4. cluster detection ------------------------------------------------
+  // ---- 2–4. cluster detection (isolated per detector so one slow query can
+  //      never permanently freeze batch_wm_clusters_ts) -----------------------
   const P = CONFIG.population;
   const cap = P.max_clusters_per_run || 50;
+  const safeDetect = async (label: string, fn: () => Promise<Cluster[]>): Promise<Cluster[]> => {
+    try {
+      return await fn();
+    } catch (err) {
+      console.error(`batch: ${label} failed`, err);
+      return [];
+    }
+  };
   const clusters: Cluster[] = [
-    ...(await fpClusters(db, u, P.fp_cluster_min_visitors, cap)),
-    ...(await ip24Clusters(db, u, P.ip24_share_threshold, P.ip24_min_events, cap)),
-    ...(await cookieResetClusters(db, u, P.cookie_reset_min_visitors, P.cookie_reset_epv_max, cap)),
-    ...(await oneShotClusters(db, u, P.oneshot_min_visitors ?? 200, P.oneshot_epv_max ?? 1.5, cap)),
-    ...(await graphClusters(db, u, P.graph_min_members ?? 5, P.graph_seed_share ?? 0.6, P.graph_hop2_seed_share ?? 0.25, cap)),
+    ...(await safeDetect('fpClusters', () => fpClusters(db, u, P.fp_cluster_min_visitors, cap))),
+    ...(await safeDetect('ip24Clusters', () => ip24Clusters(db, u, P.ip24_share_threshold, P.ip24_min_events, cap))),
+    ...(await safeDetect('cookieResetClusters', () => cookieResetClusters(db, u, P.cookie_reset_min_visitors, P.cookie_reset_epv_max, cap))),
+    ...(await safeDetect('oneShotClusters', () => oneShotClusters(db, u, P.oneshot_min_visitors ?? 200, P.oneshot_epv_max ?? 1.5, cap))),
+    ...(await safeDetect('graphClusters', () => graphClusters(db, u, P.graph_min_members ?? 5, P.graph_seed_share ?? 0.6, P.graph_hop2_seed_share ?? 0.25, cap))),
   ];
 
   // ---- record evidence + write the KV blocklist (loops back to /v, /in) ------
@@ -152,46 +187,58 @@ export async function runDailyBatch(env: Env): Promise<void> {
   }
 
   // ---- 5. batch re-verdict of the window's events for blocking clusters ------
-  // fp-backed clusters (fp + cookie_reset) are global → re-verdicted in ONE
-  // pass over each table (IN-list), regardless of cluster count. Bare-IP /24
-  // clusters (opt-in, rare) are site-scoped and handled individually.
   const blocking = clusters.filter((c) => c.action === 'block');
   const fps = [...new Set(blocking.filter((c) => c.fp).map((c) => c.fp!))];
-  // site-scoped handles: bare-/24 clusters (legacy shape) plus every one-shot
-  // cluster, whose key may be a /24, an ASN or a transport fingerprint
   const scoped = [
     ...blocking.filter((c) => !c.fp && c.ip24 && !c.key)
       .map((c) => ({ siteId: c.siteId, col: 'ip24_hash' as const, val: c.ip24! })),
     ...blocking.filter((c) => c.key).map((c) => ({ siteId: c.siteId, col: c.key!.col, val: c.key!.val })),
   ];
-  const affectedSites = await reverdict(db, tables, start, end, fps, scoped);
+  const affectedSites = new Set<string>();
+  try {
+    for (const s of await reverdict(db, tables, start, end, fps, scoped)) affectedSites.add(s);
+  } catch (err) {
+    console.error('batch: reverdict failed', err);
+  }
 
-  // ---- 5b. session-drift re-verdict (FP-Inconsistent temporal check): the
-  // browser family / OS / language changed WITHIN one session_id — impossible
-  // for a real visitor (the sid cookie lives in one browser instance).
-  for (const s of await sessionDriftReverdict(db, tables, start, end, P.drift_max_sessions_per_run ?? 200)) {
-    affectedSites.add(s);
+  // ---- 5b. session-drift re-verdict (indexed by site_id + event + ts) --------
+  try {
+    for (const s of await sessionDriftReverdict(db, tables, start, end, P.drift_max_sessions_per_run ?? 200)) {
+      affectedSites.add(s);
+    }
+  } catch (err) {
+    console.error('batch: sessionDriftReverdict failed', err);
   }
 
   // ---- 6. mechanical-timing profiles: population-level escalation ------------
-  // Raise bot_score above clean_max too (not just the verdict), otherwise the
-  // consumer's profileUpsert would overwrite the verdict back to 'clean' on the
-  // visitor's very next clean-scored event (it only keeps the higher-scoring
-  // verdict). At clean_max+1 a clean event (score ≤ clean_max) can't override it.
-  await db.prepare(`
-    UPDATE visitor_profiles SET verdict = 'suspect', bot_score = MAX(bot_score, ${CONFIG.bands.clean_max + 1})
-    WHERE interval_n >= ? AND interval_mean > 0 AND interval_cv IS NOT NULL
-      AND interval_cv <= ? AND verdict = 'clean'
-  `).bind(P.interval_min_n, P.interval_cv_bot_ceiling).run();
+  // Explicit literal `interval_n > 0 AND last_seen > ?` lets SQLite match the
+  // partial index `idx_vp_interval_last_seen(last_seen) WHERE interval_n > 0`
+  // (avoiding a 151k-row full table SCAN on visitor_profiles). Only profiles
+  // with new events since `pStart` could have newly crossed the CV threshold.
+  try {
+    await db.prepare(`
+      UPDATE visitor_profiles SET verdict = 'suspect', bot_score = MAX(bot_score, ${CONFIG.bands.clean_max + 1})
+      WHERE interval_n > 0 AND last_seen > ?
+        AND interval_n >= ? AND interval_mean > 0 AND interval_cv IS NOT NULL
+        AND interval_cv <= ? AND verdict = 'clean'
+    `).bind(pStart, P.interval_min_n, P.interval_cv_bot_ceiling).run();
+  } catch (err) {
+    console.error('batch: mechanical-timing escalation failed', err);
+  }
 
   // ---- 7. recompute the daily rollups the re-verdict touched -----------------
-  await recomputeAffectedRollups(db, affectedSites, start, end, existing);
+  try {
+    await recomputeAffectedRollups(db, affectedSites, start, end, existing);
+  } catch (err) {
+    console.error('batch: recomputeAffectedRollups failed', err);
+  }
 
-  // Final settle for the previous local day of EVERY site. The hourly job only
-  // recomputes yesterday during the couple of hours in which it can still
-  // change (see SETTLE_HOURS in rollup.ts); this once-a-day pass means a missed
-  // or failed hourly run in that narrow window can never leave a day stale.
-  await settleYesterday(db, existing);
+  // Final settle for the previous local day of EVERY site, once/day.
+  try {
+    await settleYesterday(db, existing);
+  } catch (err) {
+    console.error('batch: settleYesterday failed', err);
+  }
 
   await writeWm(db, CLUSTER_WM_KEY, end);
   console.log(`batch: window=${new Date(start).toISOString()}..${new Date(end).toISOString()} clusters=${clusters.length} (block=${clusters.filter((c) => c.action === 'block').length}) sites_reverdicted=${affectedSites.size}`);
@@ -336,7 +383,7 @@ async function updateProfiles(
 async function fpClusters(
   db: D1Database, u: (cols: string, extra?: string) => Union, minVisitors: number, cap: number,
 ): Promise<Cluster[]> {
-  const uv = u('fp_hash, visitor_id, site_id', 'fp_hash IS NOT NULL');
+  const uv = u('fp_hash, visitor_id, site_id', "event = 'pageview' AND fp_hash IS NOT NULL");
   const rows = await db.prepare(`
     SELECT fp_hash, COUNT(DISTINCT visitor_id) AS members, COUNT(DISTINCT site_id) AS sites, COUNT(*) AS events
     FROM ${uv.sql} GROUP BY fp_hash
@@ -415,7 +462,9 @@ async function oneShotClusters(
 ): Promise<Cluster[]> {
   const out: Cluster[] = [];
   for (const col of ONESHOT_KEYS) {
-    const uv = u(`site_id, ${col} AS k, visitor_id, had_pointer`, `${col} IS NOT NULL`);
+    // Scope to pageview + page_leave via idx_evYYYYMM_site_ev_ts: skips 77%+
+    // high-frequency custom gameplay & page_pulse rows while keeping had_pointer.
+    const uv = u(`site_id, ${col} AS k, visitor_id, had_pointer`, `event IN ('pageview', 'page_leave') AND ${col} IS NOT NULL`);
     const rows = await db.prepare(`
       SELECT site_id, k,
              COUNT(DISTINCT visitor_id) AS members,
@@ -458,7 +507,7 @@ async function cookieResetClusters(
   // canvas hash, far too loose for a per-browser-version transport hash. The
   // transport key is handled by oneShotClusters instead, at a 20x higher bar
   // and behind the had_pointer guard.
-  const uv = u('fp_hash, ip24_hash, visitor_id, site_id', 'fp_hash IS NOT NULL AND ip24_hash IS NOT NULL');
+  const uv = u('fp_hash, ip24_hash, visitor_id, site_id', "event = 'pageview' AND fp_hash IS NOT NULL AND ip24_hash IS NOT NULL");
   const rows = await db.prepare(`
     SELECT fp_hash, ip24_hash, COUNT(DISTINCT visitor_id) AS members, COUNT(*) AS events, COUNT(DISTINCT site_id) AS sites
     FROM ${uv.sql} GROUP BY fp_hash, ip24_hash
@@ -487,7 +536,7 @@ async function graphClusters(
   db: D1Database, u: (cols: string, extra?: string) => Union,
   minMembers: number, seedShare: number, hop2Share: number, cap: number,
 ): Promise<Cluster[]> {
-  const uv = u('fp_hash, ip24_hash, visitor_id, verdict', 'fp_hash IS NOT NULL OR ip24_hash IS NOT NULL');
+  const uv = u('fp_hash, ip24_hash, visitor_id, verdict', "event = 'pageview' AND (fp_hash IS NOT NULL OR ip24_hash IS NOT NULL)");
   // thresholds are inlined as validated numerics (gen-config enforces number
   // types) — mixing numbered params with uv.sql's anonymous ?'s would misbind
   const M = Math.max(2, Math.floor(minMembers));
@@ -573,14 +622,22 @@ async function reverdict(
                        ELSE verdict END
     WHERE ${cond}`).bind(...binds);
 
-  // helper: re-verdict events + their sessions for a WHERE predicate, per table
+  // helper: re-verdict events + their sessions for a WHERE predicate, per table.
+  // Always leads with `site_id IN (SELECT site_id FROM sites)` so SQLite seeks
+  // `idx_evYYYYMM_site_ts` instead of full-scanning the entire partition.
   const pass = async (pred: string, predBinds: unknown[]) => {
     for (const t of tables) {
-      const s = await db.prepare(`SELECT DISTINCT site_id FROM ${t} WHERE ts > ? AND ts <= ? AND ${pred}`).bind(startTs, endTs, ...predBinds).all<{ site_id: string }>();
+      const s = await db.prepare(
+        `SELECT DISTINCT site_id FROM ${t} WHERE site_id IN (SELECT site_id FROM sites) AND ts > ? AND ts <= ? AND ${pred}`,
+      ).bind(startTs, endTs, ...predBinds).all<{ site_id: string }>();
       s.results.forEach((r) => affected.add(r.site_id));
       if (s.results.length === 0) continue;
-      await db.prepare(`UPDATE ${t} SET ${setClause}, score_stage = 'batch' WHERE ts > ? AND ts <= ? AND ${pred} AND (bot_flags & ${flag}) = 0 AND verdict != 'crawler'`).bind(startTs, endTs, ...predBinds).run();
-      await db.prepare(`UPDATE sessions SET ${setClause} WHERE (bot_flags & ${flag}) = 0 AND (site_id, session_id) IN (SELECT DISTINCT site_id, session_id FROM ${t} WHERE ts > ? AND ts <= ? AND ${pred})`).bind(startTs, endTs, ...predBinds).run();
+      await db.prepare(
+        `UPDATE ${t} SET ${setClause}, score_stage = 'batch' WHERE site_id IN (SELECT site_id FROM sites) AND ts > ? AND ts <= ? AND ${pred} AND (bot_flags & ${flag}) = 0 AND verdict != 'crawler'`,
+      ).bind(startTs, endTs, ...predBinds).run();
+      await db.prepare(
+        `UPDATE sessions SET ${setClause} WHERE (bot_flags & ${flag}) = 0 AND (site_id, session_id) IN (SELECT DISTINCT site_id, session_id FROM ${t} WHERE site_id IN (SELECT site_id FROM sites) AND ts > ? AND ts <= ? AND ${pred})`,
+      ).bind(startTs, endTs, ...predBinds).run();
     }
   };
 
@@ -632,11 +689,14 @@ async function sessionDriftReverdict(
                      ELSE verdict END`;
 
   for (const t of tables) {
-    // COUNT(DISTINCT CASE …) ignores NULLs, so 'unknown' values never create
-    // drift on their own — only two genuinely different known values do.
+    // Always lead with `site_id IN (SELECT site_id FROM sites) AND event = 'pageview'`
+    // so SQLite seeks idx_evYYYYMM_site_ev_ts (site_id, event, ts) instead of
+    // doing a 1.95M-row / 2GB FULL TABLE SCAN across all events!
     const drifted = await db.prepare(`
       SELECT site_id, session_id FROM ${t}
-      WHERE ts > ? AND ts <= ? AND verdict != 'crawler'
+      WHERE site_id IN (SELECT site_id FROM sites)
+        AND event = 'pageview'
+        AND ts > ? AND ts <= ? AND verdict != 'crawler'
       GROUP BY site_id, session_id
       HAVING COUNT(DISTINCT CASE WHEN browser IS NOT NULL AND browser != 'unknown' THEN browser END) > 1
           OR COUNT(DISTINCT CASE WHEN os IS NOT NULL AND os != 'unknown' THEN os END) > 1
@@ -653,7 +713,8 @@ async function sessionDriftReverdict(
       const pairBinds = chunk.flatMap((r) => [r.site_id, r.session_id]);
       await db.prepare(`
         UPDATE ${t} SET ${setClause}, score_stage = 'batch'
-        WHERE ts > ? AND ts <= ? AND (bot_flags & ${flag}) = 0 AND verdict != 'crawler'
+        WHERE site_id IN (SELECT site_id FROM sites)
+          AND ts > ? AND ts <= ? AND (bot_flags & ${flag}) = 0 AND verdict != 'crawler'
           AND (site_id, session_id) IN (VALUES ${values})
       `).bind(startTs, endTs, ...pairBinds).run();
       await db.prepare(`
@@ -682,7 +743,7 @@ async function settleYesterday(db: D1Database, existing: Set<string>): Promise<v
     const y = addDays(t.y, t.m0, t.d, -1);
     const span = localDaySpan(tz, y.y, y.m0, y.d);
     try {
-      await rollupSiteDay(db, s.site_id, span.day, span.startTs, span.endTs, existing, idleCutoff);
+      await rollupSiteDay(db, s.site_id, span.day, span.startTs, span.endTs, existing, idleCutoff, now);
     } catch (err) {
       console.error(`batch: settle rollup failed for ${s.site_id} ${span.day}`, err);
     }

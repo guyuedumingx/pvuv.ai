@@ -303,10 +303,17 @@ export async function sitesStreetSummary(
       const marks = ids.map(() => '?').join(',');
 
       // Track rolled-up days per site:
-      //  - rolledUpDays: day has core rollup_site_daily row (pv/uv/sessions/verdicts/goals/rev)
+      //  - rolledUpDays: day has core rollup_site_daily row (pv/uv/sessions/verdicts/goals/rev) + rollup_source_daily
       //  - perfRolledDays: day has v32 rollup columns (uv_clean/friction/404/vitals + rollup_site_hourly)
+      //  - v3SessRolledDays: day has v33 exact clean session bounce/dwell sums (rollup_version >= 3)
       const rolledUpDays = new Map<string, Set<string>>();
       const perfRolledDays = new Map<string, Set<string>>();
+      const v3SessRolledDays = new Map<string, Set<string>>();
+      // Sites with any rolled-up day BEFORE the 31-day fallback cap that is still
+      // rollup_version < 3 must fall back to full-period sessions aggregation for
+      // bounce/dwell so >31d history is never silently dropped during v3 rollout.
+      const preCapUnbackfilledEngSites = new Set<string>();
+      const pastFallbackStartDay = pastFallbackSpans.length > 0 ? pastFallbackSpans[0].day : null;
 
       // 1. Read rollup_site_daily FIRST (fast PK lookup) so we know EXACTLY which
       //    past days are already pre-aggregated and avoid scanning 30 days of raw
@@ -320,6 +327,7 @@ export async function sitesStreetSummary(
           quick_back_count?: number; hits_404?: number;
           lcp_sum?: number; lcp_n?: number; cls_sum?: number; cls_n?: number; inp_sum?: number; inp_n?: number;
           rollup_version?: number;
+          sess_clean?: number; sess_clean_bounces?: number; sess_clean_dur_ms?: number;
         };
         let rows: { results: RollupStreetRow[] };
         try {
@@ -343,25 +351,55 @@ export async function sitesStreetSummary(
               COALESCE(lcp_sum, 0) AS lcp_sum, COALESCE(lcp_n, 0) AS lcp_n,
               COALESCE(cls_sum, 0) AS cls_sum, COALESCE(cls_n, 0) AS cls_n,
               COALESCE(inp_sum, 0) AS inp_sum, COALESCE(inp_n, 0) AS inp_n,
-              COALESCE(rollup_version, 0) AS rollup_version
+              COALESCE(rollup_version, 0) AS rollup_version,
+              COALESCE(sess_clean, 0) AS sess_clean,
+              COALESCE(sess_clean_bounces, 0) AS sess_clean_bounces,
+              COALESCE(sess_clean_dur_ms, 0) AS sess_clean_dur_ms
             FROM rollup_site_daily
             WHERE site_id IN (${marks}) AND day BETWEEN ? AND ?
           `).bind(...ids, split.pastStart, split.pastEnd).all<RollupStreetRow>();
         } catch {
-          rows = await db.prepare(`
-            SELECT site_id, day,
-              COALESCE(pv, 0) AS pv,
-              COALESCE(uv, 0) AS uv,
-              COALESCE(sessions, 0) AS sessions,
-              COALESCE(clean_count, 0) AS clean_count,
-              COALESCE(suspect_count, 0) AS suspect_count,
-              COALESCE(bot_count, 0) AS bot_count,
-              COALESCE(crawler_count, 0) AS crawler_count,
-              COALESCE(conversions, 0) AS conversions,
-              COALESCE(revenue_usd, 0) AS revenue_usd
-            FROM rollup_site_daily
-            WHERE site_id IN (${marks}) AND day BETWEEN ? AND ?
-          `).bind(...ids, split.pastStart, split.pastEnd).all<RollupStreetRow>();
+          try {
+            rows = await db.prepare(`
+              SELECT site_id, day,
+                COALESCE(pv, 0) AS pv,
+                COALESCE(uv, 0) AS uv,
+                COALESCE(sessions, 0) AS sessions,
+                COALESCE(clean_count, 0) AS clean_count,
+                COALESCE(suspect_count, 0) AS suspect_count,
+                COALESCE(bot_count, 0) AS bot_count,
+                COALESCE(crawler_count, 0) AS crawler_count,
+                COALESCE(conversions, 0) AS conversions,
+                COALESCE(revenue_usd, 0) AS revenue_usd,
+                COALESCE(uv_clean, 0) AS uv_clean,
+                COALESCE(rage_count, 0) AS rage_count,
+                COALESCE(dead_count, 0) AS dead_count,
+                COALESCE(err_count, 0) AS err_count,
+                COALESCE(quick_back_count, 0) AS quick_back_count,
+                COALESCE(hits_404, 0) AS hits_404,
+                COALESCE(lcp_sum, 0) AS lcp_sum, COALESCE(lcp_n, 0) AS lcp_n,
+                COALESCE(cls_sum, 0) AS cls_sum, COALESCE(cls_n, 0) AS cls_n,
+                COALESCE(inp_sum, 0) AS inp_sum, COALESCE(inp_n, 0) AS inp_n,
+                COALESCE(rollup_version, 0) AS rollup_version
+              FROM rollup_site_daily
+              WHERE site_id IN (${marks}) AND day BETWEEN ? AND ?
+            `).bind(...ids, split.pastStart, split.pastEnd).all<RollupStreetRow>();
+          } catch {
+            rows = await db.prepare(`
+              SELECT site_id, day,
+                COALESCE(pv, 0) AS pv,
+                COALESCE(uv, 0) AS uv,
+                COALESCE(sessions, 0) AS sessions,
+                COALESCE(clean_count, 0) AS clean_count,
+                COALESCE(suspect_count, 0) AS suspect_count,
+                COALESCE(bot_count, 0) AS bot_count,
+                COALESCE(crawler_count, 0) AS crawler_count,
+                COALESCE(conversions, 0) AS conversions,
+                COALESCE(revenue_usd, 0) AS revenue_usd
+              FROM rollup_site_daily
+              WHERE site_id IN (${marks}) AND day BETWEEN ? AND ?
+            `).bind(...ids, split.pastStart, split.pastEnd).all<RollupStreetRow>();
+          }
         }
         for (const r of rows.results) {
           const a = accMap.get(r.site_id);
@@ -390,12 +428,33 @@ export async function sitesStreetSummary(
           } else {
             a.uv_clean += r.pv > 0 ? Math.round(r.uv * (r.clean_count / r.pv)) : 0;
           }
+          if ((r.rollup_version ?? 0) >= 3) {
+            let sSet = v3SessRolledDays.get(r.site_id);
+            if (!sSet) { sSet = new Set(); v3SessRolledDays.set(r.site_id, sSet); }
+            sSet.add(r.day);
+            const sc = r.sess_clean || 0;
+            a.bounce_num += r.sess_clean_bounces || 0;
+            a.bounce_den += sc;
+            a.dur_num += r.sess_clean_dur_ms || 0;
+            a.dur_den += sc;
+          } else if (pastFallbackStartDay && r.day < pastFallbackStartDay) {
+            preCapUnbackfilledEngSites.add(r.site_id);
+          }
+        }
+        // Reset partial v3 engagement sums for sites that will use full-period sessions fallback.
+        for (const sid of preCapUnbackfilledEngSites) {
+          const a = accMap.get(sid);
+          if (!a) continue;
+          a.bounce_num = 0;
+          a.bounce_den = 0;
+          a.dur_num = 0;
+          a.dur_den = 0;
         }
       }
 
       const tasks: Array<Promise<void>> = [];
 
-      // 1b. Read pre-aggregated hourly buckets from rollup_site_hourly for v32 days
+      // 1b. Read pre-aggregated hourly buckets from rollup_site_hourly for v32+ past days
       if (split.hasPast && perfRolledDays.size > 0) {
         tasks.push((async () => {
           try {
@@ -422,6 +481,30 @@ export async function sitesStreetSummary(
         })());
       }
 
+      // 1c. Read pre-aggregated top sources from rollup_source_daily for rolled-up past days
+      if (split.hasPast && rolledUpDays.size > 0) {
+        tasks.push((async () => {
+          try {
+            const rsRows = await db.prepare(`
+              SELECT site_id, day, COALESCE(source, '(direct)') AS src,
+                COALESCE(SUM(uv_clean), 0) AS uv
+              FROM rollup_source_daily
+              WHERE site_id IN (${marks}) AND day BETWEEN ? AND ?
+              GROUP BY site_id, day, src
+            `).bind(...ids, split.pastStart, split.pastEnd).all<{
+              site_id: string; day: string; src: string; uv: number;
+            }>();
+            for (const r of rsRows.results) {
+              if (!rolledUpDays.get(r.site_id)?.has(r.day)) continue;
+              const a = accMap.get(r.site_id);
+              if (!a) continue;
+              const canon = r.src === '(direct)' ? '(direct)' : (canonicalSource(r.src) || r.src);
+              a.sources.set(canon, (a.sources.get(canon) || 0) + (r.uv || 0));
+            }
+          } catch { /* fallback handled by raw scan */ }
+        })());
+      }
+
       // 2. Revenue ledger (SDK + Stripe/webhook)
       tasks.push((async () => {
         try {
@@ -438,49 +521,165 @@ export async function sitesStreetSummary(
         } catch { /* pre-0023 table missing */ }
       })());
 
-      // 3. Sessions table: engagement (bounce/dwell) + top sources in ONE pass
-      tasks.push((async () => {
-        const [engRows, srcRows] = await Promise.all([
-          db.prepare(`
-            SELECT site_id,
+      // 3. Sessions table: ONLY scan live spans NOT already served from
+      //    rollup_site_daily (v3 engagement sums) or rollup_source_daily (sources).
+      //    Cuts 7d/30d sessions scan from 157k+ rows down to today only (~12k)!
+      if (period.subDay) {
+        tasks.push((async () => {
+          const [engRows, srcRows] = await Promise.all([
+            db.prepare(`
+              SELECT site_id,
+                COUNT(*) AS n,
+                COALESCE(SUM(CASE WHEN is_bounce = 1 THEN 1 ELSE 0 END), 0) AS bounces,
+                COALESCE(SUM(${sessionEngagedDurationSql()}), 0) AS dur_sum,
+                COUNT(*) AS dur_n
+              FROM sessions
+              WHERE site_id IN (${marks}) AND started_at >= ? AND started_at < ?
+                AND verdict NOT IN ('bot','crawler')
+              GROUP BY site_id
+            `).bind(...ids, period.startTs, period.endTs).all<{
+              site_id: string; n: number; bounces: number; dur_sum: number; dur_n: number;
+            }>(),
+            db.prepare(`
+              SELECT site_id, COALESCE(source, '(direct)') AS src,
+                COUNT(DISTINCT visitor_id) AS uv
+              FROM sessions
+              WHERE site_id IN (${marks}) AND started_at >= ? AND started_at < ?
+                AND verdict NOT IN ('bot','crawler')
+              GROUP BY site_id, src
+            `).bind(...ids, period.startTs, period.endTs).all<{
+              site_id: string; src: string; uv: number;
+            }>(),
+          ]);
+
+          for (const r of engRows.results) {
+            const a = accMap.get(r.site_id);
+            if (!a) continue;
+            a.bounce_num += r.bounces || 0;
+            a.bounce_den += r.n || 0;
+            a.dur_num += r.dur_sum || 0;
+            a.dur_den += r.dur_n || 0;
+          }
+          for (const r of srcRows.results) {
+            const a = accMap.get(r.site_id);
+            if (!a) continue;
+            const canon = r.src === '(direct)' ? '(direct)' : (canonicalSource(r.src) || r.src);
+            a.sources.set(canon, (a.sources.get(canon) || 0) + (r.uv || 0));
+          }
+        })());
+      } else {
+        const runLiveEng = async (targetIds: string[], spans: Array<{ day: string; startTs: number; endTs: number }>, isToday: boolean) => {
+          if (targetIds.length === 0 || spans.length === 0) return;
+          const loTs = spans[0].startTs;
+          const hiTs = spans[spans.length - 1].endTs;
+          const tMarks = targetIds.map(() => '?').join(',');
+          const dayCase = buildLocalDayCaseSql(spans, 'started_at');
+          const engRows = await db.prepare(`
+            SELECT site_id, ${dayCase} AS local_day,
               COUNT(*) AS n,
               COALESCE(SUM(CASE WHEN is_bounce = 1 THEN 1 ELSE 0 END), 0) AS bounces,
-              COALESCE(SUM(${sessionEngagedDurationSql()}), 0) AS dur_sum,
-              COUNT(*) AS dur_n
+              COALESCE(SUM(${sessionEngagedDurationSql()}), 0) AS dur_sum
             FROM sessions
-            WHERE site_id IN (${marks}) AND started_at >= ? AND started_at < ?
+            WHERE site_id IN (${tMarks}) AND started_at >= ? AND started_at < ?
               AND verdict NOT IN ('bot','crawler')
-            GROUP BY site_id
-          `).bind(...ids, period.startTs, period.endTs).all<{
-            site_id: string; n: number; bounces: number; dur_sum: number; dur_n: number;
-          }>(),
-          db.prepare(`
-            SELECT site_id, COALESCE(source, '(direct)') AS src,
+            GROUP BY site_id, local_day
+          `).bind(...targetIds, loTs, hiTs).all<{
+            site_id: string; local_day: string | null; n: number; bounces: number; dur_sum: number;
+          }>();
+          for (const r of engRows.results) {
+            if (!r.local_day) continue;
+            if (!isToday && v3SessRolledDays.get(r.site_id)?.has(r.local_day)) continue;
+            const a = accMap.get(r.site_id);
+            if (!a) continue;
+            a.bounce_num += r.bounces || 0;
+            a.bounce_den += r.n || 0;
+            a.dur_num += r.dur_sum || 0;
+            a.dur_den += r.n || 0;
+          }
+        };
+
+        const runLiveSrc = async (targetIds: string[], spans: Array<{ day: string; startTs: number; endTs: number }>, isToday: boolean) => {
+          if (targetIds.length === 0 || spans.length === 0) return;
+          const loTs = spans[0].startTs;
+          const hiTs = spans[spans.length - 1].endTs;
+          const tMarks = targetIds.map(() => '?').join(',');
+          const dayCase = buildLocalDayCaseSql(spans, 'started_at');
+          const srcRows = await db.prepare(`
+            SELECT site_id, ${dayCase} AS local_day, COALESCE(source, '(direct)') AS src,
               COUNT(DISTINCT visitor_id) AS uv
             FROM sessions
-            WHERE site_id IN (${marks}) AND started_at >= ? AND started_at < ?
+            WHERE site_id IN (${tMarks}) AND started_at >= ? AND started_at < ?
               AND verdict NOT IN ('bot','crawler')
-            GROUP BY site_id, src
-          `).bind(...ids, period.startTs, period.endTs).all<{
-            site_id: string; src: string; uv: number;
-          }>(),
-        ]);
+            GROUP BY site_id, local_day, src
+          `).bind(...targetIds, loTs, hiTs).all<{
+            site_id: string; local_day: string | null; src: string; uv: number;
+          }>();
+          for (const r of srcRows.results) {
+            if (!r.local_day) continue;
+            if (!isToday && rolledUpDays.get(r.site_id)?.has(r.local_day)) continue;
+            const a = accMap.get(r.site_id);
+            if (!a) continue;
+            const canon = r.src === '(direct)' ? '(direct)' : (canonicalSource(r.src) || r.src);
+            a.sources.set(canon, (a.sources.get(canon) || 0) + (r.uv || 0));
+          }
+        };
 
-        for (const r of engRows.results) {
-          const a = accMap.get(r.site_id);
-          if (!a) continue;
-          a.bounce_num += r.bounces || 0;
-          a.bounce_den += r.n || 0;
-          a.dur_num += r.dur_sum || 0;
-          a.dur_den += r.dur_n || 0;
+        const fullEngIds = ids.filter((sid) => preCapUnbackfilledEngSites.has(sid));
+        const hybridEngIds = ids.filter((sid) => !preCapUnbackfilledEngSites.has(sid));
+
+        if (fullEngIds.length > 0) {
+          tasks.push((async () => {
+            const fMarks = fullEngIds.map(() => '?').join(',');
+            const engRows = await db.prepare(`
+              SELECT site_id,
+                COUNT(*) AS n,
+                COALESCE(SUM(CASE WHEN is_bounce = 1 THEN 1 ELSE 0 END), 0) AS bounces,
+                COALESCE(SUM(${sessionEngagedDurationSql()}), 0) AS dur_sum
+              FROM sessions
+              WHERE site_id IN (${fMarks}) AND started_at >= ? AND started_at < ?
+                AND verdict NOT IN ('bot','crawler')
+              GROUP BY site_id
+            `).bind(...fullEngIds, period.startTs, period.endTs).all<{
+              site_id: string; n: number; bounces: number; dur_sum: number;
+            }>();
+            for (const r of engRows.results) {
+              const a = accMap.get(r.site_id);
+              if (!a) continue;
+              a.bounce_num += r.bounces || 0;
+              a.bounce_den += r.n || 0;
+              a.dur_num += r.dur_sum || 0;
+              a.dur_den += r.n || 0;
+            }
+          })());
         }
-        for (const r of srcRows.results) {
-          const a = accMap.get(r.site_id);
-          if (!a) continue;
-          const canon = r.src === '(direct)' ? '(direct)' : (canonicalSource(r.src) || r.src);
-          a.sources.set(canon, (a.sources.get(canon) || 0) + (r.uv || 0));
+
+        if (split.today) {
+          if (hybridEngIds.length > 0) tasks.push(runLiveEng(hybridEngIds, [split.today], true));
+          tasks.push(runLiveSrc(ids, [split.today], true));
         }
-      })());
+        const engPastGroups = groupMissingSpansBySiteSet(pastFallbackSpans, (sp) =>
+          hybridEngIds.filter((sid) => {
+            if (v3SessRolledDays.get(sid)?.has(sp.day)) return false;
+            const created = createdAtMap.get(sid);
+            if (created != null && sp.endTs <= created) return false;
+            return true;
+          }),
+        );
+        for (const grp of engPastGroups) {
+          tasks.push(runLiveEng(grp.siteIds, grp.spans, false));
+        }
+        const srcPastGroups = groupMissingSpansBySiteSet(pastFallbackSpans, (sp) =>
+          ids.filter((sid) => {
+            if (rolledUpDays.get(sid)?.has(sp.day)) return false;
+            const created = createdAtMap.get(sid);
+            if (created != null && sp.endTs <= created) return false;
+            return true;
+          }),
+        );
+        for (const grp of srcPastGroups) {
+          tasks.push(runLiveSrc(grp.siteIds, grp.spans, false));
+        }
+      }
 
       // Helper to run targeted partial-index raw scans ONLY for a specific set
       // of sites and local day spans (today, or specific unrolled past days).
@@ -490,6 +689,10 @@ export async function sitesStreetSummary(
       //   - 'today':  local today ONLY
       //   - 'unrolled': past days with NO rollup_site_daily row
       //   - 'perf_only': past days WITH rollup_site_daily row whose rollup_version < 2
+      //
+      // When `todaySettledUntilTs` is set (v33 settled hours on today's 24h day),
+      // the merged goal+hourly-goal query and hrPvRows scan ONLY `[settledUntil, endTs)`
+      // (typically <= 1h instead of 24h, cutting 1.14M rows_read down to ~25k!).
       const runLiveSpan = async (
         targetIds: string[],
         spans: Array<{ day: string; startTs: number; endTs: number }>,
@@ -498,6 +701,8 @@ export async function sitesStreetSummary(
           needPerf: boolean;
           isSubDay: boolean;
           perfScope: 'subday' | 'today' | 'unrolled' | 'perf_only';
+          todaySettledUntilTs?: number;
+          todaySettledHours?: number;
         },
       ) => {
         if (targetIds.length === 0 || (!mode.isSubDay && spans.length === 0)) return;
@@ -508,65 +713,71 @@ export async function sitesStreetSummary(
 
         const subChunk = Math.max(1, Math.min(targetIds.length, Math.floor(90 / Math.max(1, tables.length)) - 2));
         const dayCase = mode.isSubDay ? 'NULL' : buildLocalDayCaseSql(spans);
+        const settledUntil = mode.todaySettledUntilTs && mode.todaySettledUntilTs > loTs && mode.todaySettledUntilTs < hiTs
+          ? mode.todaySettledUntilTs : null;
+        const settledHours = settledUntil ? (mode.todaySettledHours ?? 0) : 0;
+        const tailLoTs = settledUntil ?? loTs;
+        const tailTables = settledUntil ? await eventTables(db, tailLoTs, hiTs) : tables;
+        // Exact 0..23 local hour index when scanning today's 24h window with settled hours
+        const hourExpr = settledUntil
+          ? `MIN(23, MAX(0, CAST(((ts - ${Math.trunc(loTs)}) / 3600000) AS INTEGER)))`
+          : `(CAST(((ts + ${Math.trunc(offsetMs)}) / 3600000) AS INTEGER) % 24)`;
 
         for (let j = 0; j < targetIds.length; j += subChunk) {
           const sub = targetIds.slice(j, j + subChunk);
           const subMarks = sub.map(() => '?').join(',');
           const subTasks: Array<Promise<void>> = [];
 
-          // A. Core pageviews + goals (covering partial index idx_evYYYYMM_pv_agg for pageviews!)
+          const acceptCoreDay = (sid: string, localDay: string | null): boolean => {
+            if (mode.perfScope === 'subday') return true;
+            if (!localDay) return false;
+            if (mode.perfScope === 'today') return !!split.today && localDay === split.today.day;
+            if (mode.perfScope === 'unrolled') {
+              return split.hasPast && localDay >= split.pastStart && localDay <= split.pastEnd
+                && !rolledUpDays.get(sid)?.has(localDay);
+            }
+            return false;
+          };
+
+          const acceptPerfDay = (sid: string, localDay: string | null): boolean => {
+            if (mode.perfScope === 'subday') return true;
+            if (!localDay) return false;
+            if (mode.perfScope === 'today') return !!split.today && localDay === split.today.day;
+            const isPastInRange = split.hasPast && localDay >= split.pastStart && localDay <= split.pastEnd;
+            if (!isPastInRange) return false;
+            const hasCore = !!rolledUpDays.get(sid)?.has(localDay);
+            const hasPerf = !!perfRolledDays.get(sid)?.has(localDay);
+            if (mode.perfScope === 'unrolled') return !hasCore;
+            if (mode.perfScope === 'perf_only') return hasCore && !hasPerf;
+            return false;
+          };
+
+          // A. Core pageviews (covering partial index idx_evYYYYMM_pv_agg!)
           if (mode.needCore) {
             subTasks.push((async () => {
               const pvUnion = tables.map(
                 (t) => `SELECT site_id, ts, visitor_id, session_id, verdict FROM ${t} WHERE site_id IN (${subMarks}) AND event = 'pageview' AND ts >= ? AND ts < ?`,
               );
               const pvBinds = tables.flatMap(() => [...sub, loTs, hiTs]);
-              const goalUnion = tables.map(
-                (t) => `SELECT site_id, ts, event, revenue_usd FROM ${t} WHERE site_id IN (${subMarks}) AND verdict NOT IN ('bot','crawler') AND (event NOT IN (${RESERVED_EVENTS_SQL}) OR revenue_usd IS NOT NULL) AND ts >= ? AND ts < ?`,
-              );
-              const goalBinds = tables.flatMap(() => [...sub, loTs, hiTs]);
-              const [pvRows, goalRows] = await Promise.all([
-                db.prepare(`
-                  SELECT site_id, ${dayCase} AS local_day,
-                    COUNT(*) AS live_pv,
-                    COUNT(DISTINCT visitor_id) AS live_uv,
-                    COUNT(DISTINCT CASE WHEN verdict = 'clean' THEN visitor_id END) AS live_uv_clean,
-                    COUNT(DISTINCT session_id) AS live_sessions,
-                    COALESCE(SUM(verdict = 'clean'), 0) AS live_clean,
-                    COALESCE(SUM(verdict = 'suspect'), 0) AS live_suspect,
-                    COALESCE(SUM(verdict = 'bot'), 0) AS live_bot,
-                    COALESCE(SUM(verdict = 'crawler'), 0) AS live_crawler
-                  FROM (${pvUnion.join(' UNION ALL ')})
-                  GROUP BY site_id, local_day
-                `).bind(...pvBinds).all<{
-                  site_id: string; local_day: string | null;
-                  live_pv: number; live_uv: number; live_uv_clean: number; live_sessions: number;
-                  live_clean: number; live_suspect: number; live_bot: number; live_crawler: number;
-                }>(),
-                db.prepare(`
-                  SELECT site_id, ${dayCase} AS local_day,
-                    COALESCE(SUM(CASE WHEN event NOT IN (${RESERVED_EVENTS_SQL}) THEN 1 ELSE 0 END), 0) AS live_goals,
-                    COALESCE(SUM(COALESCE(revenue_usd, 0)), 0) AS live_rev
-                  FROM (${goalUnion.join(' UNION ALL ')})
-                  GROUP BY site_id, local_day
-                `).bind(...goalBinds).all<{
-                  site_id: string; local_day: string | null; live_goals: number; live_rev: number;
-                }>(),
-              ]);
-
-              const acceptDay = (sid: string, localDay: string | null): boolean => {
-                if (mode.perfScope === 'subday') return true;
-                if (!localDay) return false;
-                if (mode.perfScope === 'today') return !!split.today && localDay === split.today.day;
-                if (mode.perfScope === 'unrolled') {
-                  return split.hasPast && localDay >= split.pastStart && localDay <= split.pastEnd
-                    && !rolledUpDays.get(sid)?.has(localDay);
-                }
-                return false;
-              };
-
+              const pvRows = await db.prepare(`
+                SELECT site_id, ${dayCase} AS local_day,
+                  COUNT(*) AS live_pv,
+                  COUNT(DISTINCT visitor_id) AS live_uv,
+                  COUNT(DISTINCT CASE WHEN verdict = 'clean' THEN visitor_id END) AS live_uv_clean,
+                  COUNT(DISTINCT session_id) AS live_sessions,
+                  COALESCE(SUM(verdict = 'clean'), 0) AS live_clean,
+                  COALESCE(SUM(verdict = 'suspect'), 0) AS live_suspect,
+                  COALESCE(SUM(verdict = 'bot'), 0) AS live_bot,
+                  COALESCE(SUM(verdict = 'crawler'), 0) AS live_crawler
+                FROM (${pvUnion.join(' UNION ALL ')})
+                GROUP BY site_id, local_day
+              `).bind(...pvBinds).all<{
+                site_id: string; local_day: string | null;
+                live_pv: number; live_uv: number; live_uv_clean: number; live_sessions: number;
+                live_clean: number; live_suspect: number; live_bot: number; live_crawler: number;
+              }>();
               for (const r of pvRows.results) {
-                if (!acceptDay(r.site_id, r.local_day)) continue;
+                if (!acceptCoreDay(r.site_id, r.local_day)) continue;
                 const a = accMap.get(r.site_id);
                 if (!a) continue;
                 a.pv += r.live_pv; a.uv += r.live_uv; a.uv_clean += r.live_uv_clean;
@@ -574,36 +785,51 @@ export async function sitesStreetSummary(
                 a.clean_count += r.live_clean; a.suspect_count += r.live_suspect;
                 a.bot_count += r.live_bot; a.crawler_count += r.live_crawler;
               }
+            })());
+          }
+
+          // A2. SINGLE merged goals + revenue + hourly conversions query!
+          //     Replaces the previous TWO duplicate 570k-row scans (goalUnion + hrGoalRows)
+          //     AND restricts to `[settledUntil, endTs)` when today has v33 settled hours.
+          if ((mode.needCore || mode.needPerf) && tailTables.length > 0) {
+            subTasks.push((async () => {
+              const goalUnion = tailTables.map(
+                (t) => `SELECT site_id, ts, event, revenue_usd FROM ${t} WHERE site_id IN (${subMarks}) AND verdict NOT IN ('bot','crawler') AND (event NOT IN (${RESERVED_EVENTS_SQL}) OR revenue_usd IS NOT NULL) AND ts >= ? AND ts < ?`,
+              );
+              const goalBinds = tailTables.flatMap(() => [...sub, tailLoTs, hiTs]);
+              const goalRows = await db.prepare(`
+                SELECT site_id, ${dayCase} AS local_day,
+                  ${hourExpr} AS hour_slot,
+                  COALESCE(SUM(CASE WHEN event NOT IN (${RESERVED_EVENTS_SQL}) THEN 1 ELSE 0 END), 0) AS live_goals,
+                  COALESCE(SUM(COALESCE(revenue_usd, 0)), 0) AS live_rev
+                FROM (${goalUnion.join(' UNION ALL ')})
+                GROUP BY site_id, local_day, hour_slot
+              `).bind(...goalBinds).all<{
+                site_id: string; local_day: string | null; hour_slot: number; live_goals: number; live_rev: number;
+              }>();
               for (const r of goalRows.results) {
-                if (!acceptDay(r.site_id, r.local_day)) continue;
+                const idx = ((Number(r.hour_slot) % 24) + 24) % 24;
+                if (settledUntil && idx < settledHours) continue;
                 const a = accMap.get(r.site_id);
                 if (!a) continue;
-                a.goals_count += r.live_goals;
-                a.event_revenue += r.live_rev;
+                if (mode.needCore && acceptCoreDay(r.site_id, r.local_day)) {
+                  a.goals_count += r.live_goals || 0;
+                  a.event_revenue += r.live_rev || 0;
+                }
+                if (mode.needPerf && acceptPerfDay(r.site_id, r.local_day)) {
+                  a.hourlyByClock[idx].conversions += r.live_goals || 0;
+                }
               }
             })());
           }
 
-          // B. Friction, 404, Vitals & Hourly buckets — each uses its dedicated
-          //    partial covering index (idx_evYYYYMM_friction / _404 / _vitals)
-          //    and ONLY scans unrolled days (typically JUST today!).
+          // B. Friction, 404, Vitals & Hourly PV buckets — each uses its dedicated
+          //    partial covering index (idx_evYYYYMM_friction / _404 / _vitals / _pv_agg).
           if (mode.needPerf) {
             for (const table of tables) {
               subTasks.push((async () => {
-                const acceptPerfDay = (sid: string, localDay: string | null): boolean => {
-                  if (mode.perfScope === 'subday') return true;
-                  if (!localDay) return false;
-                  if (mode.perfScope === 'today') return !!split.today && localDay === split.today.day;
-                  const isPastInRange = split.hasPast && localDay >= split.pastStart && localDay <= split.pastEnd;
-                  if (!isPastInRange) return false;
-                  const hasCore = !!rolledUpDays.get(sid)?.has(localDay);
-                  const hasPerf = !!perfRolledDays.get(sid)?.has(localDay);
-                  if (mode.perfScope === 'unrolled') return !hasCore;
-                  if (mode.perfScope === 'perf_only') return hasCore && !hasPerf;
-                  return false;
-                };
-
-                const [frRows, h404Rows, vitRows, hrPvRows, hrGoalRows] = await Promise.all([
+                const needHrPvOnTable = !settledUntil || tailTables.includes(table);
+                const [frRows, h404Rows, vitRows, hrPvRows] = await Promise.all([
                   db.prepare(`
                     SELECT site_id, ${dayCase} AS local_day,
                       COALESCE(SUM(COALESCE(rage_count, 0)), 0) AS rage_count,
@@ -649,32 +875,21 @@ export async function sitesStreetSummary(
                     site_id: string; local_day: string | null;
                     lcp_sum: number; lcp_n: number; cls_sum: number; cls_n: number; inp_sum: number; inp_n: number;
                   }>(),
-                  db.prepare(`
-                    SELECT site_id, ${dayCase} AS local_day,
-                      (CAST(((ts + ?) / 3600000) AS INTEGER) % 24) AS hour_slot,
-                      COUNT(DISTINCT CASE WHEN verdict NOT IN ('bot','crawler') THEN visitor_id END) AS visitors,
-                      COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS pageviews,
-                      COALESCE(SUM(CASE WHEN verdict IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS bots
-                    FROM ${table}
-                    WHERE site_id IN (${subMarks}) AND event = 'pageview' AND ts >= ? AND ts < ?
-                    GROUP BY site_id, local_day, hour_slot
-                  `).bind(offsetMs, ...sub, loTs, hiTs).all<{
-                    site_id: string; local_day: string | null; hour_slot: number;
-                    visitors: number; pageviews: number; bots: number;
-                  }>(),
-                  db.prepare(`
-                    SELECT site_id, ${dayCase} AS local_day,
-                      (CAST(((ts + ?) / 3600000) AS INTEGER) % 24) AS hour_slot,
-                      COUNT(*) AS conversions
-                    FROM ${table}
-                    WHERE site_id IN (${subMarks})
-                      AND event NOT IN (${RESERVED_EVENTS_SQL})
-                      AND verdict NOT IN ('bot','crawler')
-                      AND ts >= ? AND ts < ?
-                    GROUP BY site_id, local_day, hour_slot
-                  `).bind(offsetMs, ...sub, loTs, hiTs).all<{
-                    site_id: string; local_day: string | null; hour_slot: number; conversions: number;
-                  }>(),
+                  needHrPvOnTable
+                    ? db.prepare(`
+                        SELECT site_id, ${dayCase} AS local_day,
+                          ${hourExpr} AS hour_slot,
+                          COUNT(DISTINCT CASE WHEN verdict NOT IN ('bot','crawler') THEN visitor_id END) AS visitors,
+                          COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS pageviews,
+                          COALESCE(SUM(CASE WHEN verdict IN ('bot','crawler') THEN 1 ELSE 0 END), 0) AS bots
+                        FROM ${table}
+                        WHERE site_id IN (${subMarks}) AND event = 'pageview' AND ts >= ? AND ts < ?
+                        GROUP BY site_id, local_day, hour_slot
+                      `).bind(...sub, tailLoTs, hiTs).all<{
+                        site_id: string; local_day: string | null; hour_slot: number;
+                        visitors: number; pageviews: number; bots: number;
+                      }>()
+                    : Promise.resolve({ results: [] as Array<{ site_id: string; local_day: string | null; hour_slot: number; visitors: number; pageviews: number; bots: number }> }),
                 ]);
 
                 for (const r of frRows.results) {
@@ -699,20 +914,14 @@ export async function sitesStreetSummary(
                 }
                 for (const hr of hrPvRows.results) {
                   if (!acceptPerfDay(hr.site_id, hr.local_day)) continue;
+                  const idx = ((Number(hr.hour_slot) % 24) + 24) % 24;
+                  if (settledUntil && idx < settledHours) continue;
                   const a = accMap.get(hr.site_id);
                   if (!a) continue;
-                  const idx = ((Number(hr.hour_slot) % 24) + 24) % 24;
                   const slot = a.hourlyByClock[idx];
                   slot.visitors += hr.visitors || 0;
                   slot.pageviews += hr.pageviews || 0;
                   slot.bots += hr.bots || 0;
-                }
-                for (const hr of hrGoalRows.results) {
-                  if (!acceptPerfDay(hr.site_id, hr.local_day)) continue;
-                  const a = accMap.get(hr.site_id);
-                  if (!a) continue;
-                  const idx = ((Number(hr.hour_slot) % 24) + 24) % 24;
-                  a.hourlyByClock[idx].conversions += hr.conversions || 0;
                 }
               })());
             }
@@ -730,7 +939,87 @@ export async function sitesStreetSummary(
         tasks.push(runLiveSpan(ids, [], { needCore: true, needPerf: true, isSubDay: true, perfScope: 'subday' }));
       } else {
         if (split.today) {
-          tasks.push(runLiveSpan(ids, [split.today], { needCore: true, needPerf: true, isSubDay: false, perfScope: 'today' }));
+          const todaySpan = split.today;
+          // Check v33 settled-hour watermark on today's 24h non-DST window so
+          // settled hours read from rollup_site_hourly (<1ms) and live goal+hourly
+          // scans cover ONLY the unsettled tail (~1h instead of 24h!).
+          const settledGroups = new Map<number, string[]>();
+          const unsettledTodayIds: string[] = [];
+          const settledHoursBySite = new Map<string, number>();
+          if (todaySpan.endTs - todaySpan.startTs === 86_400_000) {
+            try {
+              const tMeta = await db.prepare(`
+                SELECT site_id, COALESCE(rollup_version, 0) AS rollup_version,
+                       COALESCE(hourly_settled_until_ts, 0) AS settled_until
+                FROM rollup_site_daily
+                WHERE site_id IN (${marks}) AND day = ?
+              `).bind(...ids, todaySpan.day).all<{ site_id: string; rollup_version: number; settled_until: number }>();
+              const metaBySite = new Map(tMeta.results.map((r) => [r.site_id, r]));
+              for (const sid of ids) {
+                const m = metaBySite.get(sid);
+                const su = m?.settled_until ?? 0;
+                if (
+                  m && m.rollup_version >= 3
+                  && su > todaySpan.startTs && su < todaySpan.endTs
+                  && (su - todaySpan.startTs) % 3_600_000 === 0
+                ) {
+                  const sh = Math.floor((su - todaySpan.startTs) / 3_600_000);
+                  if (sh >= 1 && sh <= 23) {
+                    settledHoursBySite.set(sid, sh);
+                    let arr = settledGroups.get(su);
+                    if (!arr) { arr = []; settledGroups.set(su, arr); }
+                    arr.push(sid);
+                    continue;
+                  }
+                }
+                unsettledTodayIds.push(sid);
+              }
+            } catch {
+              unsettledTodayIds.push(...ids);
+            }
+          } else {
+            unsettledTodayIds.push(...ids);
+          }
+
+          if (settledHoursBySite.size > 0) {
+            const settledIds = [...settledHoursBySite.keys()];
+            const sMarks = settledIds.map(() => '?').join(',');
+            tasks.push((async () => {
+              const hRows = await db.prepare(`
+                SELECT site_id, hour, visitors, pageviews, conversions, bots, COALESCE(revenue_usd, 0) AS revenue_usd
+                FROM rollup_site_hourly
+                WHERE site_id IN (${sMarks}) AND day = ?
+              `).bind(...settledIds, todaySpan.day).all<{
+                site_id: string; hour: number;
+                visitors: number; pageviews: number; conversions: number; bots: number; revenue_usd: number;
+              }>();
+              for (const hr of hRows.results) {
+                const sh = settledHoursBySite.get(hr.site_id);
+                if (sh == null || hr.hour < 0 || hr.hour >= sh) continue;
+                const a = accMap.get(hr.site_id);
+                if (!a) continue;
+                a.goals_count += hr.conversions || 0;
+                a.event_revenue += hr.revenue_usd || 0;
+                const slot = a.hourlyByClock[hr.hour];
+                if (slot) {
+                  slot.visitors += hr.visitors || 0;
+                  slot.pageviews += hr.pageviews || 0;
+                  slot.conversions += hr.conversions || 0;
+                  slot.bots += hr.bots || 0;
+                }
+              }
+            })());
+            for (const [su, sids] of settledGroups) {
+              const sh = Math.floor((su - todaySpan.startTs) / 3_600_000);
+              tasks.push(runLiveSpan(sids, [todaySpan], {
+                needCore: true, needPerf: true, isSubDay: false, perfScope: 'today',
+                todaySettledUntilTs: su, todaySettledHours: sh,
+              }));
+            }
+          }
+          if (unsettledTodayIds.length > 0) {
+            tasks.push(runLiveSpan(unsettledTodayIds, [todaySpan], { needCore: true, needPerf: true, isSubDay: false, perfScope: 'today' }));
+          }
         }
         const coreGroups = groupMissingSpansBySiteSet(pastFallbackSpans, (sp) =>
           ids.filter((sid) => {
@@ -1027,16 +1316,17 @@ export async function siteBriefing(
   precomputed?: SiteBriefingPrecomputed,
 ): Promise<SiteBriefingResponse> {
   const isSingleDay = period.start === period.end || !!period.subDay;
-  // Run lighter queries first and avoid duplicating heavy work when precomputed
-  // (e.g. from getSiteDiagnosisBundle). Even standalone, every sub-query now
-  // uses partial covering indexes / single-pass bounds so D1 never overloads.
-  const [ov, fr, vt, srcBd, p404Bd, tsSeries] = await Promise.all([
+  // Stage into two gentle waves of 3 queries instead of 6 concurrent heavy scans
+  // so a standalone /briefing call stays well within D1's concurrency budget.
+  const [ov, srcBd, tsSeries] = await Promise.all([
     precomputed?.ov ? Promise.resolve(precomputed.ov) : overview(db, site.site_id, period, [], true),
+    breakdown(db, site.site_id, 'source', period, 8, null, []),
+    timeseries(db, site.site_id, 'uv_clean', period, isSingleDay ? 'hour' : 'day', [], false),
+  ]);
+  const [fr, vt, p404Bd] = await Promise.all([
     precomputed?.fr ? Promise.resolve(precomputed.fr) : frictionDiagnostics(db, site.site_id, period, []),
     precomputed?.vt ? Promise.resolve(precomputed.vt) : vitals(db, site.site_id, period, []),
-    breakdown(db, site.site_id, 'source', period, 8, null, []),
     precomputed?.p404Bd ? Promise.resolve(precomputed.p404Bd) : breakdown(db, site.site_id, 'page_404', period, 5, null, []),
-    timeseries(db, site.site_id, 'uv_clean', period, isSingleDay ? 'hour' : 'day', [], false),
   ]);
 
   const hits404 = (p404Bd.rows || []).reduce((acc, r) => acc + (Number((r as { pv?: number }).pv) || 0), 0);

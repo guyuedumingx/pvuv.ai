@@ -401,9 +401,13 @@
   }
 
   async function loadFunnels() {
+    var runQ = (C && C.runQueuedApi) || window.__pvRunQueuedApi || function (fn) { return fn(); };
     try {
-      var res = await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/funnels'));
-      funnels = (await res.json()).funnels || [];
+      var d = await runQ(async function () {
+        var res = await C.guard(await fetch('/api/sites/' + encodeURIComponent(C.site) + '/funnels'));
+        return res.json();
+      });
+      funnels = (d && d.funnels) || [];
     } catch (e) { funnels = []; }
     if (funnels.length && currentFunnelId === null && !localStorage.getItem(FUNNEL_KEY)) {
       applyFunnel(funnels[0].funnel_id, true);

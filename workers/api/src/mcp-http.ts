@@ -64,6 +64,27 @@ import {
   deleteRoadmapStep,
 } from './site-roadmaps';
 import type { AgentScope } from '../../../shared/agent-keys';
+import { invalidateSiteCache, invalidateAllCache } from './response-cache';
+
+/** MCP tools that mutate persistent state and must immediately invalidate cached read responses. */
+const MCP_WRITE_TOOLS = new Set([
+  'set_site_status',
+  'create_annotation',
+  'create_optimization_item',
+  'update_optimization_item',
+  'create_site_and_onboarding_spec',
+  'upsert_alert_rule',
+  'import_gsc_data',
+  'create_segment',
+  'create_site_memo',
+  'update_site_memo',
+  'delete_site_memo',
+  'upsert_site_roadmap_profile',
+  'create_roadmap_step',
+  'update_roadmap_step',
+  'reorder_roadmap_steps',
+  'delete_roadmap_step',
+]);
 
 export const MCP_PROTOCOL_VERSION = '2025-03-26';
 export const MCP_SERVER_INFO = { name: 'pvuv.ai', version: '0.6.0' };
@@ -949,6 +970,7 @@ export async function executeMcpTool(
   env: McpEnv,
   requestOrigin: string,
   now: number = Date.now(),
+  ctx?: ExecutionContext,
 ): Promise<unknown> {
   const def = TOOL_MAP.get(name);
   if (!def) throw new ApiError(400, `unknown tool: ${name}`);
@@ -1545,6 +1567,14 @@ export async function executeMcpTool(
         throw new ApiError(400, `unknown tool: ${name}`);
     }
 
+    if (MCP_WRITE_TOOLS.has(name)) {
+      if (siteIdArg && name !== 'create_site_and_onboarding_spec' && siteIdArg !== '*') {
+        invalidateSiteCache(db, siteIdArg, ctx);
+      } else {
+        invalidateAllCache(db, ctx);
+      }
+    }
+
     if (def.audited) {
       const summary = name === 'query_readonly_sql'
         ? String(args.sql ?? '').slice(0, 240)
@@ -1577,6 +1607,7 @@ async function dispatchJsonRpc(
   env: McpEnv,
   origin: string,
   now: number,
+  ctx?: ExecutionContext,
 ): Promise<Record<string, unknown> | null> {
   if (!msg || typeof msg !== 'object' || typeof msg.method !== 'string') {
     return { jsonrpc: '2.0', id: msg?.id ?? null, error: { code: -32600, message: 'Invalid Request' } };
@@ -1620,7 +1651,7 @@ async function dispatchJsonRpc(
         ? (params.arguments as Record<string, unknown>)
         : {};
       try {
-        const data = await executeMcpTool(toolName, toolArgs, caller, env, origin, now);
+        const data = await executeMcpTool(toolName, toolArgs, caller, env, origin, now, ctx);
         return {
           jsonrpc: '2.0',
           id: id ?? null,
@@ -1668,6 +1699,7 @@ export async function handleMcpHttp(
   request: Request,
   env: McpEnv,
   now: number = Date.now(),
+  ctx?: ExecutionContext,
 ): Promise<Response> {
   if (request.method === 'OPTIONS') {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
@@ -1743,7 +1775,7 @@ export async function handleMcpHttp(
     }
     const responses: Record<string, unknown>[] = [];
     for (const item of payload.slice(0, 20)) {
-      const res = await dispatchJsonRpc(item as JsonRpcRequest, caller, env, origin, now);
+      const res = await dispatchJsonRpc(item as JsonRpcRequest, caller, env, origin, now, ctx);
       if (res !== null) responses.push(res);
     }
     if (responses.length === 0) {
@@ -1752,7 +1784,7 @@ export async function handleMcpHttp(
     return mcpJsonResponse(responses, 200);
   }
 
-  const res = await dispatchJsonRpc(payload as JsonRpcRequest, caller, env, origin, now);
+  const res = await dispatchJsonRpc(payload as JsonRpcRequest, caller, env, origin, now, ctx);
   if (res === null) {
     return new Response(null, { status: 202, headers: CORS_HEADERS });
   }
