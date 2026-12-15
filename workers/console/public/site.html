@@ -374,6 +374,12 @@
   .seg-row { display: flex; align-items: center; gap: 2px; }
   .share-toggles { display: grid; gap: 8px; margin: 12px 0 14px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
   .share-toggles label { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; color: var(--text-2); }
+
+  /* Stabilize above-the-fold Overview heights so below-the-fold lazy blocks
+     never collapse into the 1440x900 zero-scroll viewport before data loads. */
+  #chart { min-height: 270px; }
+  #sources, #pages { min-height: 360px; }
+  #countries, #devices, #utm, #goalsPanel, #autoEventsBody { min-height: 180px; }
 </style>
 </head>
 <body>
@@ -529,10 +535,10 @@
     <div class="alerts" id="alerts"></div>
     <div class="anomalies" id="anomalies"></div>
   </div>
+  <div id="ovBusyBanner" hidden style="margin-bottom:10px"></div>
 
   <!-- ══ 1. OVERVIEW (unified workspace) ═════════════════════════════════ -->
   <section class="sec" data-sec="overview" hidden>
-    <div id="ovBusyBanner" hidden style="margin-bottom:10px"></div>
     <div class="cards" id="cards"></div>
     <div id="revStrip" class="rev-strip compact" hidden></div>
 
@@ -1040,6 +1046,7 @@ function runQueuedApi(fn) {
     else apiWaitQueue.push(start);
   });
 }
+window.__pvRunQueuedApi = runQueuedApi;
 
 const get = async (p, qs = '') => runQueuedApi(async () => {
   const url = `/api/sites/${site}/${p}?period=${encodeURIComponent(activePeriod)}${qs}${filterQS()}`;
@@ -2234,8 +2241,10 @@ function anomalyText(a) {
 async function loadAnomalies() {
   const el = document.getElementById('anomalies');
   let list = [];
-  try { list = (await (await guard(await fetch(`/api/sites/${site}/anomalies`))).json()).anomalies || []; }
-  catch { el.innerHTML = ''; anomalyCount = 0; updateAnomBadge(); return; }
+  try {
+    const d = await runQueuedApi(async () => (await guard(await fetch(`/api/sites/${site}/anomalies`))).json());
+    list = (d && d.anomalies) || [];
+  } catch { el.innerHTML = ''; anomalyCount = 0; updateAnomBadge(); return; }
   anomalyCount = list.length;
   updateAnomBadge();
   el.innerHTML = list.length
@@ -2271,7 +2280,7 @@ function renderReport(rep) {
 async function loadAiReport() {
   const btn = document.getElementById('aiGen');
   try {
-    const d = await (await guard(await fetch(`/api/sites/${site}/ai_report`))).json();
+    const d = await runQueuedApi(async () => (await guard(await fetch(`/api/sites/${site}/ai_report`))).json());
     if (!d.configured) {
       btn.disabled = true;
       document.getElementById('aiReport').innerHTML =
@@ -2543,7 +2552,7 @@ function armOverviewLazyBlocks(gen) {
         triggerOverviewBlock(id, gen);
       }
     }
-  }, { rootMargin: '250px 0px' });
+  }, { rootMargin: '60px 0px' });
   for (const id of blockIds) {
     const el = document.getElementById(id);
     if (el) ovLazyObserver.observe(el);
@@ -2554,11 +2563,15 @@ const SECTION_LOADERS = {
   overview: async () => {
     const gen = dataGen;
     // Above the fold ONLY: chart first, then Sources & Pages right underneath.
-    // All 4 below-the-fold rows wait for IntersectionObserver (zero burst!).
+    // Arm below-the-fold IntersectionObserver ONLY AFTER sources & pages render
+    // and paint so placeholder collapse never triggers lower blocks at scrollY=0.
     await loadChart();
     if (gen !== dataGen) return;
-    armOverviewLazyBlocks(gen);
     await Promise.all([loadPanel('sources'), loadPanel('pages')]);
+    if (gen !== dataGen) return;
+    await new Promise((res) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(res) : setTimeout(res, 0)));
+    if (gen !== dataGen) return;
+    armOverviewLazyBlocks(gen);
   },
   behavior: () => window.PVDeep.loadBehavior(),
   growth: async () => {
@@ -2615,8 +2628,10 @@ function renderSecNav() {
   if (rBtn) rBtn.classList.toggle('active', activeSec === 'roadmap');
   const mBtn = document.getElementById('memosNavBtn');
   if (mBtn) mBtn.classList.toggle('active', activeSec === 'memos');
-  if (window.PVRoadmap) window.PVRoadmap.refreshBadge();
-  if (window.PVMemos) window.PVMemos.refreshBadge();
+  // Purely synchronous DOM badge sync from in-memory state — NEVER issue network
+  // requests inside renderSecNav() (avoids duplicate fetches & 503 burst).
+  if (window.PVRoadmap && typeof window.PVRoadmap.syncBadge === 'function') window.PVRoadmap.syncBadge();
+  if (window.PVMemos && typeof window.PVMemos.syncBadge === 'function') window.PVMemos.syncBadge();
 }
 
 async function showSection(sec, { push = true, skipLoader = false } = {}) {
@@ -2659,12 +2674,15 @@ async function showSection(sec, { push = true, skipLoader = false } = {}) {
   }
 }
 
-function showOverviewBusyBanner(show) {
+function showOverviewBusyBanner(show, cold = false) {
   const banner = document.getElementById('ovBusyBanner');
   if (!banner) return;
   if (!show) { banner.hidden = true; banner.innerHTML = ''; return; }
+  const msg = cold
+    ? te('Temporarily busy — click Retry')
+    : te('Temporarily busy — showing previous data. Click Retry to refresh.');
   banner.innerHTML = `<div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 14px">`
-    + `<span>⚠️ ${te('Temporarily busy — showing previous data. Click Retry to refresh.')}</span>`
+    + `<span>⚠️ ${msg}</span>`
     + `<button type="button" class="btn sm" id="ovBannerRetryBtn">${te('Retry')}</button></div>`;
   banner.hidden = false;
   const rb = document.getElementById('ovBannerRetryBtn');
@@ -2688,23 +2706,16 @@ async function load() {
     if (err && err.message === 'auth') return;
     if (gen !== dataGen) return;
     // CRITICAL: Always reveal the active section even on 503 so the user NEVER
-    // gets trapped on a permanently hidden blank page!
+    // gets trapped on a permanently hidden blank page! Mount the retry banner in
+    // the shared top slot (#ovBusyBanner) so deep-linked non-overview tabs
+    // (e.g. #behavior) also see it immediately.
     renderSecNav();
     await showSection(activeSec, { push: false, skipLoader: true });
-    if (hasRenderedOverview) {
-      showOverviewBusyBanner(true);
-    } else {
-      const host = document.getElementById('cards');
-      if (host) {
-        host.innerHTML = `<div class="card" style="grid-column:1/-1;display:flex;align-items:center;justify-content:space-between;gap:12px">`
-          + `<span>⚠️ ${te('Temporarily busy — click Retry')}</span>`
-          + `<button type="button" class="btn sm" id="ovRetryBtn">${te('Retry')}</button></div>`;
-        const rb = document.getElementById('ovRetryBtn');
-        if (rb) rb.addEventListener('click', load);
-      }
+    showOverviewBusyBanner(true, !hasRenderedOverview);
+    if (!hasRenderedOverview && activeSec === 'overview') {
       // Still attempt to load the trend chart so one transient overview error
       // doesn't leave the entire workspace blank.
-      if (activeSec === 'overview') loadChart();
+      loadChart();
     }
     return;
   }
@@ -2717,11 +2728,12 @@ async function load() {
   if (gen !== dataGen) return;
   // Defer secondary chrome (alerts, briefing, roadmap right rail, memo badge,
   // anomalies, realtime) until AFTER above-the-fold overview & chart settle.
+  // All requests flow through runQueuedApi (strictly <= 3 concurrent).
   if (!secondaryChromeBooted) {
     secondaryChromeBooted = true;
     pollRealtime();
     loadAnomalies();
-    if (window.PVMemos) window.PVMemos.refreshBadge();
+    if (window.PVMemos && activeSec !== 'memos') window.PVMemos.refreshBadge();
     if (window.PVRoadmap && activeSec !== 'roadmap') window.PVRoadmap.load();
   }
   await loadAlerts();
@@ -2733,10 +2745,13 @@ async function load() {
 async function pollRealtime() {
   if (document.hidden) return;
   try {
-    const r = await fetch(`/api/sites/${site}/realtime`);
-    if (r.status === 401) { location.href = '/login.html'; return; }
-    if (!r.ok) return;
-    const d = await r.json();
+    const d = await runQueuedApi(async () => {
+      const r = await fetch(`/api/sites/${site}/realtime`);
+      if (r.status === 401) { location.href = '/login.html'; return null; }
+      if (!r.ok) return null;
+      return r.json();
+    });
+    if (!d) return;
     const online5 = d.online_5m != null ? d.online_5m : (d.online || 0);
     document.getElementById('rtCount').textContent = fmt(online5);
     document.getElementById('realtimePill').title =
@@ -2751,7 +2766,10 @@ function setTitle() {
   document.title = `${label ? label + ' - ' : ''}${siteName} - ${brandName}`;
 }
 async function loadBrand() {
-  try { const b = await (await fetch('/api/home')).json(); if (b && b.name) brandName = b.name; } catch { /* ignore */ }
+  try {
+    const b = await runQueuedApi(async () => (await fetch('/api/home')).json());
+    if (b && b.name) brandName = b.name;
+  } catch { /* ignore */ }
   setTitle();
 }
 function savePrefs() {
@@ -2969,7 +2987,7 @@ document.getElementById('menuSetParked').addEventListener('click', () => { close
 
 async function loadSiteName() {
   try {
-    const { sites } = await (await guard(await fetch('/api/sites'))).json();
+    const { sites } = await runQueuedApi(async () => (await guard(await fetch('/api/sites'))).json());
     allSites = sites || [];
     const s = allSites.find((x) => x.site_id === site);
     if (s) {
@@ -2990,7 +3008,7 @@ let ingestHostCache = null;
 async function ingestHost() {
   if (ingestHostCache === null) {
     let h = '';
-    try { h = ((await (await fetch('/api/me')).json()).ingest_host) || ''; } catch { /* ignore */ }
+    try { h = ((await runQueuedApi(async () => (await fetch('/api/me')).json())).ingest_host) || ''; } catch { /* ignore */ }
     ingestHostCache = h || 'in.' + location.hostname.replace(/^(www|console|analytics)\./, '');
   }
   return ingestHostCache;
@@ -3164,7 +3182,7 @@ window.addEventListener('hashchange', () => showSection(location.hash.slice(1), 
 
 // Expose shared helpers for site-modules.js, site-deep.js & site-briefing.js
 window.PVSiteCtx = {
-  site, get, guard, esc, t, te, fmt, pctf, pctCompact, dur, money, moneyCompact,
+  site, get, runQueuedApi, guard, esc, t, te, fmt, pctf, pctCompact, dur, money, moneyCompact,
   sourceLabel, canonicalSource, flagEmoji, openModal, closeModal,
   closePopovers, showSection,
   getPeriod: () => activePeriod,

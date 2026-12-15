@@ -1198,7 +1198,7 @@ async function fetchBatchedCadenceMaps(
             accBySite.set(r.site_id, a);
           }
           const totV = r.clean_count + r.suspect_count + r.bot_count + r.crawler_count;
-          const cleanUv = (r.rollup_version ?? 0) >= 2 && (r.uv_clean ?? 0) > 0
+          const cleanUv = (r.rollup_version ?? 0) >= 2
             ? (r.uv_clean ?? 0)
             : (totV > 0 && r.pv > 0
                 ? Math.round(r.uv * Math.min(1.0, (r.clean_count + r.suspect_count) / r.pv))

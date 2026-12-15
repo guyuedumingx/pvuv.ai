@@ -55,9 +55,9 @@ export default {
         if (!pathname.endsWith('/sql') && !pathname.startsWith('/mcp')) {
           const sm = pathname.match(/^\/v1\/sites\/([A-Za-z0-9_-]{3,24})(?:\/|$)/);
           if (sm && sm[1] !== 'summary' && sm[1] !== 'street' && sm[1] !== 'street-summary') {
-            invalidateSiteCache(env.DB, sm[1]);
+            invalidateSiteCache(env.DB, sm[1], ctx);
           } else {
-            invalidateAllCache(env.DB);
+            invalidateAllCache(env.DB, ctx);
           }
         }
       }
@@ -80,9 +80,14 @@ export default {
 async function route(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
   const url = new URL(request.url);
 
+  // Never allow direct external access to internal Zone edge-cache namespace
+  if (url.pathname.startsWith('/__pvuv_cache/')) {
+    return json({ error: 'not found' }, 404);
+  }
+
   // Remote Streamable-HTTP MCP server
   if (url.pathname === '/mcp' || url.pathname === '/mcp/') {
-    return handleMcpHttp(request, env);
+    return handleMcpHttp(request, env, Date.now(), ctx);
   }
 
   // Payment webhook endpoint (signature-verified per site; no bearer API token required)
@@ -169,6 +174,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext): Promis
       endpoint: 'v1:ranking',
       queryKey: canonicalQueryString(url.searchParams),
       ...ttl,
+      cacheOrigin: url.origin,
       ctx,
       compute: () => ranking(env.DB, period, limit, undefined, periodParam),
     });
@@ -221,6 +227,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext): Promis
       endpoint: 'v1:sites-summary',
       queryKey: canonicalQueryString(url.searchParams),
       ...ttl,
+      cacheOrigin: url.origin,
       ctx,
       compute: async () => {
         const f = callerSiteSqlFilter(caller);
@@ -246,6 +253,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext): Promis
       endpoint: 'v1:street-summary',
       queryKey: canonicalQueryString(url.searchParams),
       ...ttl,
+      cacheOrigin: url.origin,
       ctx,
       compute: async () => {
         const lc = buildLifecycleWhereClause({
@@ -292,6 +300,7 @@ async function route(request: Request, env: Env, ctx?: ExecutionContext): Promis
       queryKey: canonicalQueryString(q),
       ...ttl,
       useEdgeCache,
+      cacheOrigin: url.origin,
       ctx,
       compute: async () => {
         const period = parsePeriod(periodToken, await siteTimezone(env.DB, siteId));

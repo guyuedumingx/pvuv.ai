@@ -164,6 +164,21 @@ function getEdgeCache(): Cache | null {
   }
 }
 
+/** Validate that a cache origin is a real routable HTTP(S) Zone origin (not a
+ *  synthetic `.internal` host, which Cloudflare `caches.default` silently drops). */
+export function normalizeZoneCacheOrigin(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
+    const h = u.hostname.toLowerCase();
+    if (!h || h.endsWith('.internal') || h.endsWith('.invalid') || h.endsWith('.local')) return null;
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
 function resolveDbTag(db: object): string {
   // In Cloudflare Workers runtime (caches.default present), all requests on this
   // worker share the same bound D1 database even if `env.DB` proxy identities vary.
@@ -219,16 +234,20 @@ function trackEdgeUrl(url: string, siteId: string | null, isMultiSite: boolean):
   }
 }
 
-function purgeEdgeUrls(urls: Iterable<string>): void {
+function purgeEdgeUrls(urls: Iterable<string>, ctx?: ExecutionContext): void {
   const edge = getEdgeCache();
   if (!edge) return;
+  const deletes: Array<Promise<boolean>> = [];
   for (const u of urls) {
-    edge.delete(new Request(u)).catch(() => {});
+    deletes.push(edge.delete(new Request(u)).catch(() => false));
   }
+  if (deletes.length === 0) return;
+  const settled = Promise.allSettled(deletes);
+  if (ctx?.waitUntil) ctx.waitUntil(settled);
 }
 
 /** Invalidate cached read responses for one site (plus multi-site summaries). */
-export function invalidateSiteCache(db: object, siteId: string): void {
+export function invalidateSiteCache(db: object, siteId: string, ctx?: ExecutionContext): void {
   const dbTag = resolveDbTag(db);
   const sk = `${dbTag}|${siteId}`;
   siteEpochs.set(sk, (siteEpochs.get(sk) ?? 0) + 1);
@@ -240,21 +259,27 @@ export function invalidateSiteCache(db: object, siteId: string): void {
     }
   }
 
+  const toPurge: string[] = [];
   const siteUrls = edgeUrlsBySite.get(siteId);
   if (siteUrls) {
-    purgeEdgeUrls(siteUrls);
-    for (const u of siteUrls) edgeUrlsAll.delete(u);
+    for (const u of siteUrls) {
+      toPurge.push(u);
+      edgeUrlsAll.delete(u);
+    }
     edgeUrlsBySite.delete(siteId);
   }
   if (edgeUrlsMultiSite.size > 0) {
-    purgeEdgeUrls(edgeUrlsMultiSite);
-    for (const u of edgeUrlsMultiSite) edgeUrlsAll.delete(u);
+    for (const u of edgeUrlsMultiSite) {
+      toPurge.push(u);
+      edgeUrlsAll.delete(u);
+    }
     edgeUrlsMultiSite.clear();
   }
+  if (toPurge.length > 0) purgeEdgeUrls(toPurge, ctx);
 }
 
 /** Invalidate all cached read responses (e.g. after backfill, purge, site create/delete). */
-export function invalidateAllCache(db: object): void {
+export function invalidateAllCache(db: object, ctx?: ExecutionContext): void {
   const dbTag = resolveDbTag(db);
   globalEpochs.set(dbTag, (globalEpochs.get(dbTag) ?? 0) + 1);
   multiSiteEpochs.set(dbTag, (multiSiteEpochs.get(dbTag) ?? 0) + 1);
@@ -262,10 +287,11 @@ export function invalidateAllCache(db: object): void {
     if (v.dbTag === dbTag) memCache.delete(k);
   }
   if (edgeUrlsAll.size > 0) {
-    purgeEdgeUrls(edgeUrlsAll);
+    const urls = [...edgeUrlsAll];
     edgeUrlsAll.clear();
     edgeUrlsBySite.clear();
     edgeUrlsMultiSite.clear();
+    purgeEdgeUrls(urls, ctx);
   }
 }
 
@@ -297,6 +323,9 @@ export interface CachedJsonOptions {
   staleMs: number;
   /** Use Cloudflare `caches.default` as a PoP-level tier-2 cache (default true). */
   useEdgeCache?: boolean;
+  /** Real Cloudflare Zone origin (e.g. `new URL(request.url).origin`) used to
+   *  construct `<origin>/__pvuv_cache/v1/<hash>` keys for `caches.default`. */
+  cacheOrigin?: string | null;
   /** HTTP `Cache-Control` header returned to the client (default `private, no-store`). */
   cacheControl?: string;
   /** Optional Workers ExecutionContext for non-blocking SWR background refreshes. */
@@ -393,11 +422,14 @@ export async function cachedJsonResponse(opts: CachedJsonOptions): Promise<Respo
   const ep = epochFor(dbTag, siteId, isMultiSite);
   const rawKey = `${dbTag}|${ep}|${opts.scopeKey}|${opts.endpoint}|${opts.queryKey}`;
 
-  // Build synthetic edge URL only when Cloudflare Cache API is present
+  // Build real Zone-origin cache URL ONLY when Cloudflare Cache API is present
+  // AND a valid routable Zone origin was supplied (non-Zone `.internal` URLs
+  // are silently dropped by Cloudflare's `caches.default`).
+  const zoneOrigin = normalizeZoneCacheOrigin(opts.cacheOrigin);
   let edgeUrl: string | null = null;
-  if (edge) {
+  if (edge && zoneOrigin) {
     const hash = await sha256Hex(rawKey);
-    edgeUrl = `https://pvuv-cache.internal/v1/${hash}`;
+    edgeUrl = `${zoneOrigin}/__pvuv_cache/v1/${hash}`;
   }
 
   // Helper that computes fresh data via single-flight + transient D1 retry

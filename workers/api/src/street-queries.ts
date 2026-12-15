@@ -309,6 +309,11 @@ export async function sitesStreetSummary(
       const rolledUpDays = new Map<string, Set<string>>();
       const perfRolledDays = new Map<string, Set<string>>();
       const v3SessRolledDays = new Map<string, Set<string>>();
+      // Sites with any rolled-up day BEFORE the 31-day fallback cap that is still
+      // rollup_version < 3 must fall back to full-period sessions aggregation for
+      // bounce/dwell so >31d history is never silently dropped during v3 rollout.
+      const preCapUnbackfilledEngSites = new Set<string>();
+      const pastFallbackStartDay = pastFallbackSpans.length > 0 ? pastFallbackSpans[0].day : null;
 
       // 1. Read rollup_site_daily FIRST (fast PK lookup) so we know EXACTLY which
       //    past days are already pre-aggregated and avoid scanning 30 days of raw
@@ -432,7 +437,18 @@ export async function sitesStreetSummary(
             a.bounce_den += sc;
             a.dur_num += r.sess_clean_dur_ms || 0;
             a.dur_den += sc;
+          } else if (pastFallbackStartDay && r.day < pastFallbackStartDay) {
+            preCapUnbackfilledEngSites.add(r.site_id);
           }
+        }
+        // Reset partial v3 engagement sums for sites that will use full-period sessions fallback.
+        for (const sid of preCapUnbackfilledEngSites) {
+          const a = accMap.get(sid);
+          if (!a) continue;
+          a.bounce_num = 0;
+          a.bounce_den = 0;
+          a.dur_num = 0;
+          a.dur_den = 0;
         }
       }
 
@@ -608,12 +624,41 @@ export async function sitesStreetSummary(
           }
         };
 
+        const fullEngIds = ids.filter((sid) => preCapUnbackfilledEngSites.has(sid));
+        const hybridEngIds = ids.filter((sid) => !preCapUnbackfilledEngSites.has(sid));
+
+        if (fullEngIds.length > 0) {
+          tasks.push((async () => {
+            const fMarks = fullEngIds.map(() => '?').join(',');
+            const engRows = await db.prepare(`
+              SELECT site_id,
+                COUNT(*) AS n,
+                COALESCE(SUM(CASE WHEN is_bounce = 1 THEN 1 ELSE 0 END), 0) AS bounces,
+                COALESCE(SUM(${sessionEngagedDurationSql()}), 0) AS dur_sum
+              FROM sessions
+              WHERE site_id IN (${fMarks}) AND started_at >= ? AND started_at < ?
+                AND verdict NOT IN ('bot','crawler')
+              GROUP BY site_id
+            `).bind(...fullEngIds, period.startTs, period.endTs).all<{
+              site_id: string; n: number; bounces: number; dur_sum: number;
+            }>();
+            for (const r of engRows.results) {
+              const a = accMap.get(r.site_id);
+              if (!a) continue;
+              a.bounce_num += r.bounces || 0;
+              a.bounce_den += r.n || 0;
+              a.dur_num += r.dur_sum || 0;
+              a.dur_den += r.n || 0;
+            }
+          })());
+        }
+
         if (split.today) {
-          tasks.push(runLiveEng(ids, [split.today], true));
+          if (hybridEngIds.length > 0) tasks.push(runLiveEng(hybridEngIds, [split.today], true));
           tasks.push(runLiveSrc(ids, [split.today], true));
         }
         const engPastGroups = groupMissingSpansBySiteSet(pastFallbackSpans, (sp) =>
-          ids.filter((sid) => {
+          hybridEngIds.filter((sid) => {
             if (v3SessRolledDays.get(sid)?.has(sp.day)) return false;
             const created = createdAtMap.get(sid);
             if (created != null && sp.endTs <= created) return false;

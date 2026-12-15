@@ -194,6 +194,12 @@ const PARTITION_TTL_MS = 60_000;
 /** Partitions whose late columns (0013..0022) have been verified in this isolate. */
 const ensuredPartitions = new Set<string>();
 
+/** Clear in-isolate partition discovery cache (used by tests creating fresh in-memory DBs). */
+export function resetPartitionCacheForTests(): void {
+  partitionCache = null;
+  ensuredPartitions.clear();
+}
+
 /** Existing events_YYYYMM tables overlapping a UTC [startTs, endTs) span. */
 export async function eventTables(db: D1Database, startTs: number, endTs: number): Promise<string[]> {
   const now = Date.now();
@@ -495,11 +501,16 @@ export function buildLocalDayCaseSql(spans: readonly LocalDaySpan[], tsCol = 'ts
   return `CASE ${clauses.join(' ')} ELSE NULL END`;
 }
 
-/** Local day spans within [pastStart, pastEnd] that fall inside the live raw fallback cap. */
-function recentPastSpans(period: Period, pastStart: string, pastEnd: string): LocalDaySpan[] {
+/** Earliest local day covered by `recentPastSpans` (31-day live fallback cap). */
+function fallbackCapStartDay(period: Period): string {
   const capStartTs = Math.max(period.startTs, period.endTs - MISSING_ROLLUP_FALLBACK_DAYS * 86_400_000);
   const capYmd = localYMD(capStartTs, period.tz);
-  const capDay = dayStr(capYmd.y, capYmd.m0, capYmd.d);
+  return dayStr(capYmd.y, capYmd.m0, capYmd.d);
+}
+
+/** Local day spans within [pastStart, pastEnd] that fall inside the live raw fallback cap. */
+function recentPastSpans(period: Period, pastStart: string, pastEnd: string): LocalDaySpan[] {
+  const capDay = fallbackCapStartDay(period);
   const effectiveStart = capDay > pastStart ? capDay : pastStart;
   if (effectiveStart > pastEnd) return [];
   return localDaySpansInRange(period.tz, effectiveStart, pastEnd);
@@ -682,7 +693,7 @@ async function sessionAggHybrid(
     return sessionAgg(db, siteId, period.startTs, period.endTs);
   }
 
-  let v3Rows: Array<{
+  let rollRows: Array<{
     day: string; rollup_version: number;
     sess_total: number; sess_bounces: number; sess_bounces_single: number;
     sess_dur_ms: number; sess_visit_dur_ms: number;
@@ -696,17 +707,25 @@ async function sessionAggHybrid(
              COALESCE(sess_dur_ms, 0) AS sess_dur_ms,
              COALESCE(sess_visit_dur_ms, 0) AS sess_visit_dur_ms
       FROM rollup_site_daily
-      WHERE site_id = ? AND day BETWEEN ? AND ? AND COALESCE(rollup_version, 0) >= 3
+      WHERE site_id = ? AND day BETWEEN ? AND ?
     `).bind(siteId, split.pastStart, split.pastEnd).all<{
       day: string; rollup_version: number;
       sess_total: number; sess_bounces: number; sess_bounces_single: number;
       sess_dur_ms: number; sess_visit_dur_ms: number;
     }>();
-    v3Rows = res.results;
+    rollRows = res.results;
   } catch {
     return sessionAgg(db, siteId, period.startTs, period.endTs);
   }
 
+  // Guard partial v3 rollout on >31d queries (90d / this_year): if any rolled-up
+  // day older than the 31-day live fallback cap is still < v3, fall back safely
+  // to the full sessions scan so historical days are never silently dropped.
+  const capDay = fallbackCapStartDay(period);
+  if (rollRows.some((r) => r.rollup_version < 3 && r.day < capDay)) {
+    return sessionAgg(db, siteId, period.startTs, period.endTs);
+  }
+  const v3Rows = rollRows.filter((r) => r.rollup_version >= 3);
   if (v3Rows.length === 0) {
     return sessionAgg(db, siteId, period.startTs, period.endTs);
   }
@@ -2032,15 +2051,18 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
     let v3Days: Set<string>;
     let rollRows: Array<{ day: string; key: string; pv: number; uv: number; pv_clean: number }>;
     try {
-      const [v3Res, dimRes] = await Promise.all([
+      const [allRollRes, dimRes] = await Promise.all([
         db.prepare(
-          'SELECT day FROM rollup_site_daily WHERE site_id = ? AND day BETWEEN ? AND ? AND COALESCE(rollup_version, 0) >= 3',
-        ).bind(siteId, split.pastStart, split.pastEnd).all<{ day: string }>(),
+          'SELECT day, COALESCE(rollup_version, 0) AS rollup_version FROM rollup_site_daily WHERE site_id = ? AND day BETWEEN ? AND ?',
+        ).bind(siteId, split.pastStart, split.pastEnd).all<{ day: string; rollup_version: number }>(),
         db.prepare(
           'SELECT day, value AS key, pv, uv, pv_clean FROM rollup_dim_daily WHERE site_id = ? AND dim = ? AND day BETWEEN ? AND ?',
         ).bind(siteId, dimName, split.pastStart, split.pastEnd).all<{ day: string; key: string; pv: number; uv: number; pv_clean: number }>(),
       ]);
-      v3Days = new Set(v3Res.results.map((r) => r.day));
+      // Guard partial v3 rollout on >31d queries: never silently drop <v3 days older than 31d cap
+      const capDay = fallbackCapStartDay(period);
+      if (allRollRes.results.some((r) => r.rollup_version < 3 && r.day < capDay)) return null;
+      v3Days = new Set(allRollRes.results.filter((r) => r.rollup_version >= 3).map((r) => r.day));
       if (v3Days.size === 0) return null;
       rollRows = dimRes.results;
     } catch {
@@ -2300,17 +2322,21 @@ export async function breakdown(db: D1Database, siteId: string, dim: string, per
       const split = hybridSplit(period);
       if (split.hasPast) {
         try {
-          const [v3Res, goalRes] = await Promise.all([
+          const [allRollRes, goalRes] = await Promise.all([
             db.prepare(
-              'SELECT day FROM rollup_site_daily WHERE site_id = ? AND day BETWEEN ? AND ? AND COALESCE(rollup_version, 0) >= 3',
-            ).bind(siteId, split.pastStart, split.pastEnd).all<{ day: string }>(),
+              'SELECT day, COALESCE(rollup_version, 0) AS rollup_version FROM rollup_site_daily WHERE site_id = ? AND day BETWEEN ? AND ?',
+            ).bind(siteId, split.pastStart, split.pastEnd).all<{ day: string; rollup_version: number }>(),
             db.prepare(
               'SELECT day, event AS key, count AS pv, uv, count_clean AS pv_clean, revenue_usd AS revenue FROM rollup_goal_daily WHERE site_id = ? AND day BETWEEN ? AND ?',
             ).bind(siteId, split.pastStart, split.pastEnd).all<{
               day: string; key: string; pv: number; uv: number; pv_clean: number; revenue: number;
             }>(),
           ]);
-          const v3Days = new Set(v3Res.results.map((r) => r.day));
+          const capDay = fallbackCapStartDay(period);
+          const hasPreCapNonV3 = allRollRes.results.some((r) => r.rollup_version < 3 && r.day < capDay);
+          const v3Days = hasPreCapNonV3
+            ? new Set<string>()
+            : new Set(allRollRes.results.filter((r) => r.rollup_version >= 3).map((r) => r.day));
           if (v3Days.size > 0) {
             const acc = new Map<string, { key: string; pv: number; uv: number; pv_clean: number; revenue: number }>();
             const addGoal = (r: { key: string; pv: number; uv: number; pv_clean: number; revenue: number }) => {

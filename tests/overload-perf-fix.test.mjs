@@ -248,6 +248,26 @@ test('1. Migration 0033 is strictly additive, preserves rows, and critical queri
       `[${phase}] updateProfiles CV must hit partial index idx_vp_interval_last_seen, got: ${vpPlan}`,
     );
 
+    // C2. batch.ts Step 6 mechanical timing verdict promotion (P1-2 regression guard:
+    //     EXACT SQL from workers/cron/src/batch.ts — MUST include literal interval_n > 0 AND last_seen > ?
+    //     so SQLite hits idx_vp_interval_last_seen and never full-scans visitor_profiles!)
+    const vpStep6Plan = pre.prepare(`
+      EXPLAIN QUERY PLAN
+      UPDATE visitor_profiles SET verdict = 'suspect', bot_score = MAX(bot_score, 31)
+      WHERE interval_n > 0 AND last_seen > ?
+        AND interval_n >= ? AND interval_mean > 0 AND interval_cv IS NOT NULL
+        AND interval_cv <= ? AND verdict = 'clean'
+    `).all(1797300000000, 6, 0.12).map((r) => r.detail).join(' | ');
+    assert.ok(
+      vpStep6Plan.includes('SEARCH visitor_profiles USING INDEX idx_vp_interval_last_seen'),
+      `[${phase}] batch Step 6 mechanical timing promotion must hit idx_vp_interval_last_seen, got: ${vpStep6Plan}`,
+    );
+    assert.doesNotMatch(
+      vpStep6Plan,
+      /\bSCAN visitor_profiles\b/,
+      `[${phase}] batch Step 6 must NEVER full-scan visitor_profiles, got: ${vpStep6Plan}`,
+    );
+
     // D. bot_category query must hit index SEARCH (never full table SCAN)
     const botCatPlan = pre.prepare(`
       EXPLAIN QUERY PLAN
@@ -723,6 +743,9 @@ test('6. Console frontend syntax valid, blank-page 503 bug fixed, IntersectionOb
     'workers/console/public/site-roadmap.js',
     'workers/console/public/site-memos.js',
     'workers/console/public/site-briefing.js',
+    'workers/console/public/site-deep.js',
+    'workers/console/public/site-pro.js',
+    'workers/console/public/site-modules.js',
     'workers/console/public/i18n.js',
   ]) {
     const src = fs.readFileSync(path.resolve(rel), 'utf8');
@@ -731,16 +754,258 @@ test('6. Console frontend syntax valid, blank-page 503 bug fixed, IntersectionOb
 
   const siteHtml = fs.readFileSync(path.resolve('workers/console/public/site.html'), 'utf8');
   assert.match(siteHtml, /MAX_API_CONCURRENCY\s*=\s*[23]/, 'site.html must cap concurrent API requests');
+  assert.match(siteHtml, /window\.__pvRunQueuedApi\s*=\s*runQueuedApi;/, 'site.html must expose shared runQueuedApi queue');
   assert.match(siteHtml, /new IntersectionObserver\(/, 'site.html must lazy-load below-the-fold Overview blocks');
+  assert.match(siteHtml, /rootMargin:\s*'60px 0px'/, 'Overview lazy observer must use tight 60px rootMargin so zero-scroll 1440x900 stays quiet');
   assert.match(siteHtml, /'ov-geo-devices'[\s\S]*'ov-utm-goals'[\s\S]*'ov-auto-events'[\s\S]*'ov-ai-quality'/, 'all 4 below-the-fold Overview blocks registered for lazy-loading');
   assert.match(siteHtml, /showSection\(activeSec,\s*\{\s*push:\s*false,\s*skipLoader:\s*true\s*\}\)/, 'site.html must unhide active section even when overview fails with 503');
   assert.match(siteHtml, /if \(document\.hidden\) return;/, 'pollRealtime must pause in hidden tabs');
   assert.match(siteHtml, /setInterval\(\(\)\s*=>\s*\{\s*if\s*\(!document\.hidden\)\s*pollRealtime\(\);\s*\},\s*30000\)/, 'realtime polling interval must be >= 30s and visibility-aware');
   assert.doesNotMatch(siteHtml, /setInterval\(pollRealtime,\s*15000\)/, 'must not poll realtime every 15s unconditionally');
 
+  // P1-1 guards: renderSecNav() must NEVER issue network fetches; armOverviewLazyBlocks runs AFTER sources & pages
+  const renderSecNavBlock = siteHtml.slice(siteHtml.indexOf('function renderSecNav()'), siteHtml.indexOf('async function showSection('));
+  assert.doesNotMatch(renderSecNavBlock, /\.refreshBadge\(/, 'renderSecNav() must NOT call network-fetching refreshBadge()');
+  assert.match(renderSecNavBlock, /\.syncBadge\(/, 'renderSecNav() must call synchronous syncBadge() only');
+  const secLoadersPos = siteHtml.indexOf('const SECTION_LOADERS = {');
+  const ovLoaderBlock = siteHtml.slice(secLoadersPos, siteHtml.indexOf('behavior:', secLoadersPos));
+  const sourcesIdx = ovLoaderBlock.indexOf("loadPanel('sources')");
+  const armIdx = ovLoaderBlock.indexOf('armOverviewLazyBlocks(gen)');
+  assert.ok(sourcesIdx > 0 && armIdx > sourcesIdx, 'armOverviewLazyBlocks(gen) must run AFTER loadPanel(sources/pages)');
+
+  // P2-3 guard: #ovBusyBanner must live outside <section data-sec="overview"> in shared <main>
+  const bannerPos = siteHtml.indexOf('id="ovBusyBanner"');
+  const overviewSecPos = siteHtml.indexOf('<section class="sec" data-sec="overview"');
+  assert.ok(bannerPos > 0 && overviewSecPos > bannerPos, '#ovBusyBanner must be mounted in shared top slot BEFORE overview section');
+
   const sitesHtml = fs.readFileSync(path.resolve('workers/console/public/sites.html'), 'utf8');
   assert.match(sitesHtml, /settingsLoadedOnce/, 'sites.html must defer settings fetches until settings panel opens');
   const startupTail = sitesHtml.slice(sitesHtml.lastIndexOf('loadHomeSettings()'));
   assert.doesNotMatch(startupTail, /loadAiSettings\(\)|loadCfSettings\(\)|loadBotdir\(\)/, 'sites.html startup must not fire hidden AI/CF/Botdir settings queries');
   assert.match(startupTail, /await loadSites\(\);\s*loadRanking\(\);/, 'sites.html must sequence loadRanking after loadSites finishes');
+});
+
+// ============================================================================
+// 7. P1-3: Real-Zone Origin Edge Cache, ctx.waitUntil(edge.delete) & /mcp Write Invalidation
+// ============================================================================
+test('7. Edge cache uses real zone origin (never .internal), blocks /__pvuv_cache/* externally, tracks edge.delete via waitUntil, and invalidates on /mcp writes', async () => {
+  mod.resetResponseCacheForTests();
+  assert.equal(mod.normalizeZoneCacheOrigin('https://analytics.yohoyes.site'), 'https://analytics.yohoyes.site');
+  assert.equal(mod.normalizeZoneCacheOrigin('https://api.example.com/v1/foo'), 'https://api.example.com');
+  assert.equal(mod.normalizeZoneCacheOrigin('https://pvuv-cache.internal'), null, 'must reject non-routable .internal host');
+  assert.equal(mod.normalizeZoneCacheOrigin('https://foo.local'), null, 'must reject .local host');
+
+  const db = createD1(['202612']);
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  db.sqlite.prepare("INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES ('mcpSite', 'admin', 'MCP Site', '[\"mcp.example\"]', 'UTC', 'active', ?)").run(now - 86_400_000 * 10);
+  const minted = await mod.mintAgentKey({
+    ownerId: 'admin', name: 'MCP RW Key',
+    scopes: ['read', 'annotate', 'manage'], siteIds: ['mcpSite'], now,
+  });
+  db.sqlite.prepare(`
+    INSERT INTO agent_api_keys (id, owner_id, name, key_prefix, key_hash, scopes_json, site_ids_json, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(minted.row.id, minted.row.owner_id, minted.row.name, minted.row.key_prefix, minted.row.key_hash, minted.row.scopes_json, minted.row.site_ids_json, minted.row.created_at);
+  const env = { DB: db, HMAC_KEY: 'test-hmac', API_TOKEN: 'master-tok' };
+
+  // External probing of internal cache namespace must ALWAYS return 404
+  const probeApi = await mod.apiWorker.fetch(new Request('https://api.example.com/__pvuv_cache/v1/deadbeef'), env);
+  assert.equal(probeApi.status, 404, 'apiWorker must block external /__pvuv_cache/* with 404');
+  const probeConsole = await mod.consoleWorker.fetch(new Request('https://analytics.yohoyes.site/__pvuv_cache/v1/deadbeef'), env);
+  assert.equal(probeConsole.status, 404, 'consoleWorker must block external /__pvuv_cache/* with 404');
+
+  // Install mock globalThis.caches.default + ctx.waitUntil spy
+  const edgeStore = new Map();
+  const edgeDeletes = [];
+  const edgePuts = [];
+  const waitUntilPromises = [];
+  const fakeCtx = {
+    waitUntil(p) { waitUntilPromises.push(Promise.resolve(p)); },
+    passThroughOnException() {},
+  };
+  const prevCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(req) {
+        const u = typeof req === 'string' ? req : req.url;
+        const hit = edgeStore.get(u);
+        return hit ? hit.clone() : undefined;
+      },
+      async put(req, res) {
+        const u = typeof req === 'string' ? req : req.url;
+        edgePuts.push(u);
+        edgeStore.set(u, res.clone());
+      },
+      async delete(req) {
+        const u = typeof req === 'string' ? req : req.url;
+        edgeDeletes.push(u);
+        return edgeStore.delete(u);
+      },
+    },
+  };
+
+  try {
+    // Warm GET /v1/sites/mcpSite/overview via apiWorker with real origin + ctx
+    const rWarm = await mod.apiWorker.fetch(
+      new Request('https://api.example.com/v1/sites/mcpSite/overview?period=7d', {
+        headers: { authorization: `Bearer ${minted.plaintext}` },
+      }),
+      env,
+      fakeCtx,
+    );
+    assert.equal(rWarm.status, 200);
+    assert.equal(rWarm.headers.get('x-pvuv-cache'), 'MISS');
+    await Promise.all(waitUntilPromises.splice(0));
+
+    assert.equal(edgePuts.length, 1, 'must write to caches.default once');
+    assert.ok(edgePuts[0].startsWith('https://api.example.com/__pvuv_cache/v1/'), `edge key must use real zone origin, got: ${edgePuts[0]}`);
+    assert.ok(!edgePuts[0].includes('.internal'), 'edge key must NEVER use .internal domain');
+
+    // Confirm warm HIT
+    const rHit = await mod.apiWorker.fetch(
+      new Request('https://api.example.com/v1/sites/mcpSite/overview?period=7d', {
+        headers: { authorization: `Bearer ${minted.plaintext}` },
+      }),
+      env,
+      fakeCtx,
+    );
+    assert.equal(rHit.headers.get('x-pvuv-cache'), 'HIT');
+
+    // Call /mcp write tool (create_annotation) -> MUST invalidate read cache AND waitUntil(edge.delete)
+    const mcpWrite = await mod.apiWorker.fetch(
+      new Request('https://api.example.com/mcp', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${minted.plaintext}`, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: {
+            name: 'create_annotation',
+            arguments: { site_id: 'mcpSite', event_date: '2026-12-15', title: 'MCP release', category: 'release' },
+          },
+        }),
+      }),
+      env,
+      fakeCtx,
+    );
+    assert.equal(mcpWrite.status, 200);
+    const mcpBody = await mcpWrite.json();
+    assert.ok(!mcpBody.error && !mcpBody.result?.isError, `MCP create_annotation must succeed: ${JSON.stringify(mcpBody)}`);
+    assert.ok(waitUntilPromises.length >= 1, 'invalidateSiteCache must register edge.delete work via ctx.waitUntil');
+    await Promise.all(waitUntilPromises.splice(0));
+    assert.ok(edgeDeletes.includes(edgePuts[0]), 'ctx.waitUntil must have deleted the real-origin edge cache entry');
+
+    // Subsequent GET MUST be a fresh MISS (proving both in-isolate and edge caches were invalidated!)
+    const rAfterMcp = await mod.apiWorker.fetch(
+      new Request('https://api.example.com/v1/sites/mcpSite/overview?period=7d', {
+        headers: { authorization: `Bearer ${minted.plaintext}` },
+      }),
+      env,
+      fakeCtx,
+    );
+    assert.equal(rAfterMcp.headers.get('x-pvuv-cache'), 'MISS', '/mcp write tool must invalidate cached overview');
+  } finally {
+    globalThis.caches = prevCaches;
+  }
+});
+
+// ============================================================================
+// 8. P1-4 & P2-4: Partial v3 Rollout >31d History Guard, v0/v1/v2 Backfill & Roadmap uv_clean=0
+// ============================================================================
+test('8. Partial v3 rollout preserves >31d v2 history (overview, breakdown, street-summary), backfill promotes v0/v1/v2 -> v3, and roadmap trusts v2 uv_clean=0', async () => {
+  mod.resetPartitionCacheForTests();
+  const db = createD1(['202610', '202611', '202612']);
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  const siteId = 'histSite';
+  db.sqlite.prepare("INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES (?, 'admin', 'Hist Site', '[\"hist.example\"]', 'UTC', 'active', ?)").run(siteId, now - 100 * 86_400_000);
+
+  // Day A: 45 days ago (2026-10-31, BEFORE the 31-day fallback cap!), rollup_version = 2 (NOT yet v3!)
+  const oldTs = Date.parse('2026-10-31T10:00:00Z');
+  db.sqlite.prepare(`
+    INSERT INTO events_202610 (eid, site_id, event, visitor_id, session_id, url, hostname, path, country, verdict, ts, created_at)
+    VALUES ('old_pv1', ?, 'pageview', 'v_old1', 's_old1', 'https://hist.example/', 'hist.example', '/', 'DE', 'clean', ?, ?)
+  `).run(siteId, oldTs, oldTs);
+  db.sqlite.prepare(`
+    INSERT INTO events_202610 (eid, site_id, event, visitor_id, session_id, url, hostname, path, country, verdict, revenue_usd, ts, created_at)
+    VALUES ('old_g1', ?, 'legacy_signup', 'v_old1', 's_old1', 'https://hist.example/', 'hist.example', '/', 'DE', 'clean', 15, ?, ?)
+  `).run(siteId, oldTs + 5000, oldTs + 5000);
+  db.sqlite.prepare(`
+    INSERT INTO sessions (session_id, site_id, visitor_id, started_at, last_active_at, pageviews, duration_ms, is_bounce, verdict, source, country)
+    VALUES ('s_old1', ?, 'v_old1', ?, ?, 2, 45000, 0, 'clean', 'google.com', 'DE')
+  `).run(siteId, oldTs, oldTs + 45000);
+  db.sqlite.prepare(`
+    INSERT INTO rollup_site_daily (site_id, day, pv, uv, uv_clean, sessions, clean_count, conversions, revenue_usd, rollup_version)
+    VALUES (?, '2026-10-31', 1, 1, 1, 1, 1, 1, 15, 2)
+  `).run(siteId);
+
+  // Day B: 2 days ago (2026-12-13, INSIDE 31-day cap), rollup_version = 3!
+  const recTs = Date.parse('2026-12-13T10:00:00Z');
+  db.sqlite.prepare(`
+    INSERT INTO events_202612 (eid, site_id, event, visitor_id, session_id, url, hostname, path, country, verdict, ts, created_at)
+    VALUES ('rec_pv1', ?, 'pageview', 'v_rec1', 's_rec1', 'https://hist.example/', 'hist.example', '/', 'US', 'clean', ?, ?)
+  `).run(siteId, recTs, recTs);
+  db.sqlite.prepare(`
+    INSERT INTO events_202612 (eid, site_id, event, visitor_id, session_id, url, hostname, path, country, verdict, revenue_usd, ts, created_at)
+    VALUES ('rec_g1', ?, 'new_signup', 'v_rec1', 's_rec1', 'https://hist.example/', 'hist.example', '/', 'US', 'clean', 20, ?, ?)
+  `).run(siteId, recTs + 2000, recTs + 2000);
+  db.sqlite.prepare(`
+    INSERT INTO sessions (session_id, site_id, visitor_id, started_at, last_active_at, pageviews, duration_ms, is_bounce, verdict, source, country)
+    VALUES ('s_rec1', ?, 'v_rec1', ?, ?, 1, 10000, 1, 'clean', 'bing.com', 'US')
+  `).run(siteId, recTs, recTs + 10000);
+  db.sqlite.prepare(`
+    INSERT INTO rollup_site_daily (site_id, day, pv, uv, uv_clean, sessions, clean_count, conversions, revenue_usd, rollup_version, sess_total, sess_bounces, sess_bounces_single, sess_dur_ms, sess_visit_dur_ms, sess_clean, sess_clean_bounces, sess_clean_dur_ms)
+    VALUES (?, '2026-12-13', 1, 1, 1, 1, 1, 1, 20, 3, 1, 1, 1, 10000, 10000, 1, 1, 10000)
+  `).run(siteId);
+  db.sqlite.prepare(`
+    INSERT INTO rollup_goal_daily (site_id, day, event, count, uv, count_clean, revenue_usd)
+    VALUES (?, '2026-12-13', 'new_signup', 1, 1, 1, 20)
+  `).run(siteId);
+  db.sqlite.prepare(`
+    INSERT INTO rollup_dim_daily (site_id, day, dim, value, pv, pv_clean, uv)
+    VALUES (?, '2026-12-13', 'country', 'US', 1, 1, 1)
+  `).run(siteId);
+
+  // Query 90d while 2026-10-31 is still v2 -> MUST NOT silently drop >31d v2 history!
+  const p90d = mod.parsePeriod('90d', 'UTC', now);
+  const [ov90, goal90, ctry90, st90] = await Promise.all([
+    mod.overview(db, siteId, p90d),
+    mod.breakdown(db, siteId, 'goal', p90d),
+    mod.breakdown(db, siteId, 'country', p90d),
+    mod.sitesStreetSummary(db, [{ site_id: siteId, name: 'Hist Site', allowed_domains: '["hist.example"]', timezone: 'UTC' }], '90d', now),
+  ]);
+
+  // Both sessions (s_old1: 0 bounce, 45000ms + s_rec1: 1 bounce, 10000ms) => bounce_rate = 0.5, avg_duration_ms = 27500!
+  assert.equal(ov90.bounce_rate, 0.5, '90d overview must preserve >31d v2 session in bounce_rate (0.5, not 1.0)');
+  assert.equal(ov90.avg_duration_ms, 27500, '90d overview must preserve >31d v2 session in avg_duration_ms');
+  assert.ok(goal90.rows.some((r) => r.key === 'legacy_signup'), '90d goal breakdown must NOT drop >31d v2 legacy_signup');
+  assert.ok(goal90.rows.some((r) => r.key === 'new_signup'), '90d goal breakdown must include recent v3 new_signup');
+  assert.ok(ctry90.rows.some((r) => r.key === 'DE'), '90d country breakdown must NOT drop >31d v2 country DE');
+  assert.ok(ctry90.rows.some((r) => r.key === 'US'), '90d country breakdown must include recent v3 country US');
+  assert.ok(st90.sites[0].sub_scores.engagement > 50, `90d street-summary engagement (${st90.sites[0].sub_scores.engagement}) must reflect preserved >31d v2 45s non-bounce session`);
+
+  // First backfill the existing v2 row (2026-10-31) -> v3 and confirm 100% parity with pre-backfill!
+  db.sqlite.prepare("DELETE FROM instance_settings WHERE key LIKE 'rollup_v33_%'").run();
+  await mod.backfillV33RollupsOnce({ DB: db, BLOCKLIST: makeKv() });
+  const st90After = await mod.sitesStreetSummary(db, [{ site_id: siteId, name: 'Hist Site', allowed_domains: '["hist.example"]', timezone: 'UTC' }], '90d', now);
+  assert.equal(st90After.sites[0].sub_scores.engagement, st90.sites[0].sub_scores.engagement, 'pre-backfill & post-backfill 90d street engagement must match 100%');
+
+  // Test backfillV33RollupsOnce also upgrades v0 and v1 rows uniformly to v3 (no cursor reset loop!)
+  db.sqlite.prepare("INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions, clean_count, rollup_version) VALUES (?, '2026-12-10', 10, 5, 5, 10, 0)").run(siteId);
+  db.sqlite.prepare("INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions, clean_count, rollup_version) VALUES (?, '2026-12-11', 12, 6, 6, 12, 1)").run(siteId);
+  db.sqlite.prepare("DELETE FROM instance_settings WHERE key LIKE 'rollup_v33_%'").run();
+  await mod.backfillV33RollupsOnce({ DB: db, BLOCKLIST: makeKv() });
+  const vers = db.sqlite.prepare("SELECT day, rollup_version FROM rollup_site_daily WHERE site_id = ? ORDER BY day").all(siteId);
+  for (const r of vers) {
+    assert.equal(r.rollup_version, 3, `backfillV33RollupsOnce must promote ${r.day} (v0/v1/v2) cleanly to rollup_version=3`);
+  }
+  const doneFlag = db.sqlite.prepare("SELECT value FROM instance_settings WHERE key = 'rollup_v33_backfilled'").get();
+  assert.equal(doneFlag?.value, '1', 'backfillV33RollupsOnce must mark rollup_v33_backfilled=1 when no <3 rows remain');
+
+  // P2-4: site-roadmaps trusts r.uv_clean === 0 directly on rollup_version >= 2 (no proportional fallback!)
+  const botSite = 'allSuspectSite';
+  db.sqlite.prepare("INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES (?, 'admin', 'Suspect Site', '[\"s.example\"]', 'UTC', 'active', ?)").run(botSite, now - 20 * 86_400_000);
+  db.sqlite.prepare("INSERT INTO rollup_site_daily (site_id, day, pv, uv, uv_clean, sessions, clean_count, suspect_count, rollup_version) VALUES (?, '2026-12-14', 50, 50, 0, 50, 0, 50, 2)").run(botSite);
+  const rmBot = await mod.getSiteRoadmap(db, botSite, {}, now);
+  assert.equal(rmBot.cadence.effect_7d.uv_clean_7d, 0, 'P2-4: rollup_version >= 2 must trust uv_clean=0 directly');
 });

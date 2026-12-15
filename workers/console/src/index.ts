@@ -98,6 +98,10 @@ const SDK_SWR = 86400;    // then background-refresh for up to a day
 export default {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    // Block external probing of our private Zone edge-cache namespace
+    if (url.pathname.startsWith('/__pvuv_cache/')) {
+      return json({ error: 'not found' }, 404);
+    }
     // Transparent S2S proxy: allow posting /v1/s2s/event(s) directly to console origin
     if (url.pathname === '/v1/s2s/event' || url.pathname === '/v1/s2s/events') {
       const ingestHost = env.INGEST_HOST || url.hostname.replace(/^(www|console|analytics)\./, 'in.');
@@ -114,7 +118,7 @@ export default {
       if (rawTok && !looksLikeAgentKey(rawTok) && !env.API_TOKEN) {
         // Handle locally if it's a valid legacy api_tokens token; otherwise transparently
         // forward to sibling api.<domain>/mcp so deployment-wide master API_TOKEN works too.
-        const resp = await handleMcpHttp(request.clone(), env);
+        const resp = await handleMcpHttp(request.clone(), env, Date.now(), ctx);
         if (resp.status === 401) {
           const apiHost = url.hostname.replace(/^(www|console|analytics)\./, 'api.');
           if (apiHost !== url.hostname) {
@@ -125,7 +129,7 @@ export default {
         }
         return resp;
       }
-      return handleMcpHttp(request, env);
+      return handleMcpHttp(request, env, Date.now(), ctx);
     }
     if (url.pathname.startsWith('/api/')) {
       let resp: Response;
@@ -141,9 +145,9 @@ export default {
         ) {
           const sm = url.pathname.match(/^\/api\/sites\/([A-Za-z0-9_-]{3,24})(?:\/|$)/);
           if (sm && sm[1] !== 'summary' && sm[1] !== 'street' && sm[1] !== 'street-summary' && sm[1] !== 'trash') {
-            invalidateSiteCache(env.DB, sm[1]);
+            invalidateSiteCache(env.DB, sm[1], ctx);
           } else {
-            invalidateAllCache(env.DB);
+            invalidateAllCache(env.DB, ctx);
           }
         }
       } catch (err) {
@@ -318,6 +322,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       freshMs: 60_000,
       staleMs: 10 * 60_000,
       cacheControl: 'public, max-age=60',
+      cacheOrigin: url.origin,
       ctx,
       compute: async () => {
         const s = await instanceSettings(env.DB);
@@ -372,9 +377,10 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
         scopeKey: pubScope,
         siteId,
         endpoint: `public:${resName}`,
-        queryKey: canonicalQueryString(q),
+        queryKey: `${canonicalQueryString(q)}|p=${period.start}..${period.end}`,
         ...ttl,
         cacheControl: 'public, max-age=60',
+        cacheOrigin: url.origin,
         ctx,
         compute,
       });
@@ -546,8 +552,9 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       scopeKey: `owner:${user}|sites:*`,
       isMultiSite: true,
       endpoint: 'console:ranking',
-      queryKey: canonicalQueryString(url.searchParams),
+      queryKey: `${canonicalQueryString(url.searchParams)}|p=${period.start}..${period.end}`,
       ...ttl,
+      cacheOrigin: url.origin,
       ctx,
       compute: () => ranking(env.DB, period, 200, user, periodParam),
     });
@@ -831,6 +838,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       endpoint: 'console:sites-summary',
       queryKey: canonicalQueryString(url.searchParams),
       ...ttl,
+      cacheOrigin: url.origin,
       ctx,
       compute: async () => {
         const rows = await env.DB.prepare(
@@ -852,6 +860,7 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
       endpoint: 'console:street-summary',
       queryKey: canonicalQueryString(url.searchParams),
       ...ttl,
+      cacheOrigin: url.origin,
       ctx,
       compute: async () => {
         const lc = buildLifecycleWhereClause({
@@ -1220,9 +1229,10 @@ async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext)
         scopeKey: `site:${siteId}`,
         siteId,
         endpoint: `console:${resName}${subId ? `/${subId}/${subResource ?? ''}` : ''}`,
-        queryKey: canonicalQueryString(q),
+        queryKey: `${canonicalQueryString(q)}|p=${period.start}..${period.end}`,
         ...ttl,
         useEdgeCache,
+        cacheOrigin: url.origin,
         ctx,
         compute,
       });

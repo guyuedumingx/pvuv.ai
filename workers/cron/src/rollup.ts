@@ -469,17 +469,21 @@ export async function backfillV33RollupsOnce(env: Env): Promise<void> {
   } catch { return; }
 
   const existing = await existingEventTables(env.DB);
-  let rows: { results: Array<{ site_id: string; day: string; timezone: string }> };
+  let rows: { results: Array<{ site_id: string; day: string; timezone: string; rollup_version: number }> };
   try {
-    // Probe v33 schema via sess_total column so pre-0033 DBs return quietly
+    // Probe v33 schema via sess_total column so pre-0033 DBs return quietly.
+    // Unified with the remaining-count check (`COALESCE(rollup_version, 0) < 3`)
+    // so any 0/1/2 row advances cleanly to v3 without ever resetting the cursor infinitely.
     rows = await env.DB.prepare(`
-      SELECT r.site_id AS site_id, r.day AS day, COALESCE(s.timezone, 'UTC') AS timezone
+      SELECT r.site_id AS site_id, r.day AS day,
+             COALESCE(s.timezone, 'UTC') AS timezone,
+             COALESCE(r.rollup_version, 0) AS rollup_version
       FROM rollup_site_daily r LEFT JOIN sites s ON s.site_id = r.site_id
-      WHERE COALESCE(r.rollup_version, 0) = 2
+      WHERE COALESCE(r.rollup_version, 0) < 3
         AND r.sess_total >= 0
         AND r.site_id || '|' || r.day > ?
       ORDER BY r.site_id, r.day LIMIT ?
-    `).bind(cursor, V33_BACKFILL_DAYS_PER_RUN).all<{ site_id: string; day: string; timezone: string }>();
+    `).bind(cursor, V33_BACKFILL_DAYS_PER_RUN).all<{ site_id: string; day: string; timezone: string; rollup_version: number }>();
   } catch {
     return; // pre-0033 schema
   }
@@ -496,6 +500,25 @@ export async function backfillV33RollupsOnce(env: Env): Promise<void> {
       const tables = tablesForSpan(span.startTs, span.endTs, existing);
       if (tables.length > 0) {
         try {
+          // If this row was still < v2, populate v32 perf columns first so promoting to v3 never leaves uv_clean/friction/vitals zeroed
+          if (row.rollup_version < 2) {
+            const ev = eventSpan(
+              tables,
+              'site_id, ts, event, visitor_id, verdict, rage_count, dead_count, err_count, quick_back_count, http_status, lcp_ms, cls, inp_ms',
+              row.site_id,
+              span.startTs,
+              span.endTs,
+            );
+            await env.DB.prepare(`
+              UPDATE rollup_site_daily SET
+                (uv_clean, uv_suspect, uv_bot, uv_crawler,
+                 rage_count, dead_count, err_count, quick_back_count, hits_404,
+                 lcp_sum, lcp_n, cls_sum, cls_n, inp_sum, inp_n, rollup_version) = (
+                  SELECT ${PERF_COLS_SQL}, 2 FROM ${ev.sql}
+                )
+              WHERE site_id = ? AND day = ?
+            `).bind(...ev.binds, row.site_id, row.day).run();
+          }
           await env.DB.batch(hourlyRollupStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs, true));
           await env.DB.batch(goalAndDimRollupStmts(env.DB, tables, row.site_id, row.day, span.startTs, span.endTs));
           await env.DB.prepare(`

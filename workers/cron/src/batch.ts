@@ -211,12 +211,17 @@ export async function runDailyBatch(env: Env): Promise<void> {
   }
 
   // ---- 6. mechanical-timing profiles: population-level escalation ------------
+  // Explicit literal `interval_n > 0 AND last_seen > ?` lets SQLite match the
+  // partial index `idx_vp_interval_last_seen(last_seen) WHERE interval_n > 0`
+  // (avoiding a 151k-row full table SCAN on visitor_profiles). Only profiles
+  // with new events since `pStart` could have newly crossed the CV threshold.
   try {
     await db.prepare(`
       UPDATE visitor_profiles SET verdict = 'suspect', bot_score = MAX(bot_score, ${CONFIG.bands.clean_max + 1})
-      WHERE interval_n >= ? AND interval_mean > 0 AND interval_cv IS NOT NULL
+      WHERE interval_n > 0 AND last_seen > ?
+        AND interval_n >= ? AND interval_mean > 0 AND interval_cv IS NOT NULL
         AND interval_cv <= ? AND verdict = 'clean'
-    `).bind(P.interval_min_n, P.interval_cv_bot_ceiling).run();
+    `).bind(pStart, P.interval_min_n, P.interval_cv_bot_ceiling).run();
   } catch (err) {
     console.error('batch: mechanical-timing escalation failed', err);
   }
