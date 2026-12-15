@@ -222,19 +222,19 @@
     var period = C.getPeriod();
     var pop = document.getElementById('briefPop');
     lastFailed = false;
+    var prevBriefing = cachedBriefing;
     if (period !== cachedPeriod) {
       cachedPeriod = period;
       cachedBriefing = null;
-      updatePill(null);
     }
-    if (pop && !pop.hidden && !cachedBriefing) renderDrawerBody(null);
+    if (pop && !pop.hidden && !cachedBriefing && !prevBriefing) renderDrawerBody(null);
 
     var url = '/api/sites/' + encodeURIComponent(C.site) + '/briefing?period=' + encodeURIComponent(period);
-    for (var attempt = 0; attempt < 2; attempt++) {
+    for (var attempt = 0; attempt < 3; attempt++) {
       try {
         var res = await C.guard(await fetch(url));
-        if (res.status === 503 && attempt === 0) {
-          await new Promise(function (r) { setTimeout(r, 900); });
+        if ((res.status === 503 || res.status === 429) && attempt < 2) {
+          await new Promise(function (r) { setTimeout(r, (attempt + 1) * 850 + Math.floor(Math.random() * 200)); });
           continue;
         }
         if (!res.ok) break;
@@ -248,11 +248,17 @@
         return;
       } catch (e) {
         if (e && e.message === 'auth') return;
+        if (attempt < 2) {
+          await new Promise(function (r) { setTimeout(r, (attempt + 1) * 850); });
+          continue;
+        }
         break;
       }
     }
     if (seq !== reqSeq) return;
     lastFailed = true;
+    // Keep previous briefing visible if available instead of wiping pill to '–'
+    if (prevBriefing && !cachedBriefing) cachedBriefing = prevBriefing;
     if (!cachedBriefing) updatePill(null);
     if (pop && !pop.hidden && !cachedBriefing) renderDrawerBody(null);
   }

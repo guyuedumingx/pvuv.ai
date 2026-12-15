@@ -23,7 +23,7 @@ import {
   normalizeSiteLifecycle,
   type SiteLifecycleFields,
 } from './site-lifecycle';
-import { addDays, dayStr, localYMD, parseDayStr, safeTimezone } from '../../../shared/tz';
+import { addDays, dayStr, localDaySpan, localYMD, parseDayStr, safeTimezone } from '../../../shared/tz';
 
 export const ROADMAP_CATEGORIES = [
   'product',
@@ -1119,112 +1119,249 @@ async function fetchBatchedCadenceMaps(
     }
   })();
 
-  // 2. Batched rollup_site_daily 7d vs prev-7d clean UV & PV (GROUP BY site_id)
+  // 2. Batched rollup_site_daily 7d vs prev-7d clean UV, PV & v32+ JS errors
+  //    (single lightweight PK range read; avoids scanning 14d of raw events!)
+  const rollupErrorReady = new Set<string>();
+  const siteTzMap = new Map<string, string>();
+  for (const s of sites) siteTzMap.set(s.site_id, safeTimezone(s.timezone));
+
   const effectTask = (async () => {
     for (const [todayYmd, groupIds] of sitesByToday.entries()) {
       const curStart = shiftYmd(todayYmd, -6);
       const prevStart = shiftYmd(todayYmd, -13);
       const prevEnd = shiftYmd(todayYmd, -7);
+      const ydayYmd = shiftYmd(todayYmd, -1);
       for (let i = 0; i < groupIds.length; i += CHUNK) {
         const chunk = groupIds.slice(i, i + CHUNK);
         const ph = chunk.map(() => '?').join(',');
+        type DailyRow = {
+          site_id: string; day: string;
+          pv: number; uv: number;
+          clean_count: number; suspect_count: number; bot_count: number; crawler_count: number;
+          uv_clean?: number; err_count?: number; rollup_version?: number;
+        };
+        let dailyRows: DailyRow[] = [];
         try {
           const res = await db
             .prepare(
-              `SELECT site_id,
-                      COALESCE(SUM(CASE WHEN day >= ? AND day <= ? THEN COALESCE(pv, 0) ELSE 0 END), 0) AS pv_7d,
-                      COALESCE(SUM(CASE WHEN day >= ? AND day <= ? THEN COALESCE(pv, 0) ELSE 0 END), 0) AS pv_prev_7d,
-                      COALESCE(SUM(CASE WHEN day >= ? AND day <= ? THEN
-                        CASE
-                          WHEN (COALESCE(clean_count, 0) + COALESCE(suspect_count, 0) + COALESCE(bot_count, 0) + COALESCE(crawler_count, 0)) > 0
-                               AND COALESCE(pv, 0) > 0
-                            THEN ROUND(COALESCE(uv, 0) * MIN(1.0, (1.0 * (COALESCE(clean_count, 0) + COALESCE(suspect_count, 0))) / COALESCE(pv, 1)))
-                          ELSE COALESCE(uv, 0)
-                        END
-                      ELSE 0 END), 0) AS uv_clean_7d,
-                      COALESCE(SUM(CASE WHEN day >= ? AND day <= ? THEN
-                        CASE
-                          WHEN (COALESCE(clean_count, 0) + COALESCE(suspect_count, 0) + COALESCE(bot_count, 0) + COALESCE(crawler_count, 0)) > 0
-                               AND COALESCE(pv, 0) > 0
-                            THEN ROUND(COALESCE(uv, 0) * MIN(1.0, (1.0 * (COALESCE(clean_count, 0) + COALESCE(suspect_count, 0))) / COALESCE(pv, 1)))
-                          ELSE COALESCE(uv, 0)
-                        END
-                      ELSE 0 END), 0) AS uv_clean_prev_7d
+              `SELECT site_id, day,
+                      COALESCE(pv, 0) AS pv, COALESCE(uv, 0) AS uv,
+                      COALESCE(clean_count, 0) AS clean_count,
+                      COALESCE(suspect_count, 0) AS suspect_count,
+                      COALESCE(bot_count, 0) AS bot_count,
+                      COALESCE(crawler_count, 0) AS crawler_count,
+                      COALESCE(uv_clean, 0) AS uv_clean,
+                      COALESCE(err_count, 0) AS err_count,
+                      COALESCE(rollup_version, 0) AS rollup_version
                  FROM rollup_site_daily
                 WHERE site_id IN (${ph})
-                  AND day >= ? AND day <= ?
-                GROUP BY site_id`,
+                  AND day >= ? AND day <= ?`,
             )
-            .bind(
-              curStart, todayYmd,
-              prevStart, prevEnd,
-              curStart, todayYmd,
-              prevStart, prevEnd,
-              ...chunk,
-              prevStart, todayYmd,
-            )
-            .all<RollupEffectAggRow>();
-          for (const r of res.results) effectMap.set(r.site_id, r);
+            .bind(...chunk, prevStart, todayYmd)
+            .all<DailyRow>();
+          dailyRows = res.results;
         } catch {
-          /* best-effort */
-        }
-      }
-    }
-  })();
-
-  // 3. Safe batched JS error counts from covering events_YYYYMM partitions (GROUP BY site_id)
-  const errorTask = (async () => {
-    try {
-      const tables = await eventTables(db, prev7StartTs, now + 1);
-      if (!tables.length) return;
-      for (const table of tables) {
-        for (let i = 0; i < allSiteIds.length; i += CHUNK) {
-          const chunk = allSiteIds.slice(i, i + CHUNK);
-          const ph = chunk.map(() => '?').join(',');
           try {
             const res = await db
               .prepare(
-                `SELECT site_id,
-                        COALESCE(SUM(CASE WHEN ts >= ? AND ts <= ? THEN COALESCE(err_count, 0) ELSE 0 END), 0) AS errors_7d,
-                        COALESCE(SUM(CASE WHEN ts >= ? AND ts < ? THEN COALESCE(err_count, 0) ELSE 0 END), 0) AS errors_prev_7d
-                   FROM ${table}
+                `SELECT site_id, day,
+                        COALESCE(pv, 0) AS pv, COALESCE(uv, 0) AS uv,
+                        COALESCE(clean_count, 0) AS clean_count,
+                        COALESCE(suspect_count, 0) AS suspect_count,
+                        COALESCE(bot_count, 0) AS bot_count,
+                        COALESCE(crawler_count, 0) AS crawler_count
+                   FROM rollup_site_daily
                   WHERE site_id IN (${ph})
-                    AND ts >= ? AND ts <= ?
-                    AND verdict NOT IN ('bot', 'crawler')
-                    AND err_count > 0
-                  GROUP BY site_id`,
+                    AND day >= ? AND day <= ?`,
               )
-              .bind(
-                cur7StartTs, now,
-                prev7StartTs, cur7StartTs,
-                ...chunk,
-                prev7StartTs, now,
-              )
-              .all<ErrorAggRow>();
-            for (const r of res.results) {
-              const prev = errorMap.get(r.site_id);
-              if (!prev) {
-                errorMap.set(r.site_id, {
-                  site_id: r.site_id,
-                  errors_7d: Number(r.errors_7d) || 0,
-                  errors_prev_7d: Number(r.errors_prev_7d) || 0,
-                });
-              } else {
-                prev.errors_7d += Number(r.errors_7d) || 0;
-                prev.errors_prev_7d += Number(r.errors_prev_7d) || 0;
-              }
-            }
+              .bind(...chunk, prevStart, todayYmd)
+              .all<DailyRow>();
+            dailyRows = res.results;
           } catch {
-            /* safe fallback to 0 if partition lacks err_count column */
+            /* best-effort */
+          }
+        }
+
+        const accBySite = new Map<string, {
+          pv_7d: number; pv_prev_7d: number; uv_clean_7d: number; uv_clean_prev_7d: number;
+          err_past_7d: number; err_prev_7d: number;
+          v2PastDays: number; nonV2PastDays: number; hasV2Yday: boolean;
+        }>();
+        for (const r of dailyRows) {
+          let a = accBySite.get(r.site_id);
+          if (!a) {
+            a = {
+              pv_7d: 0, pv_prev_7d: 0, uv_clean_7d: 0, uv_clean_prev_7d: 0,
+              err_past_7d: 0, err_prev_7d: 0,
+              v2PastDays: 0, nonV2PastDays: 0, hasV2Yday: false,
+            };
+            accBySite.set(r.site_id, a);
+          }
+          const totV = r.clean_count + r.suspect_count + r.bot_count + r.crawler_count;
+          const cleanUv = (r.rollup_version ?? 0) >= 2 && (r.uv_clean ?? 0) > 0
+            ? (r.uv_clean ?? 0)
+            : (totV > 0 && r.pv > 0
+                ? Math.round(r.uv * Math.min(1.0, (r.clean_count + r.suspect_count) / r.pv))
+                : r.uv);
+          if (r.day >= curStart && r.day <= todayYmd) {
+            a.pv_7d += r.pv;
+            a.uv_clean_7d += cleanUv;
+          } else if (r.day >= prevStart && r.day <= prevEnd) {
+            a.pv_prev_7d += r.pv;
+            a.uv_clean_prev_7d += cleanUv;
+          }
+          // Accumulate v32+ rolled-up past-day JS errors (< todayYmd)
+          if (r.day < todayYmd) {
+            if ((r.rollup_version ?? 0) >= 2) {
+              a.v2PastDays++;
+              if (r.day === ydayYmd) a.hasV2Yday = true;
+              if (r.day >= curStart) a.err_past_7d += Number(r.err_count) || 0;
+              else if (r.day >= prevStart && r.day <= prevEnd) a.err_prev_7d += Number(r.err_count) || 0;
+            } else {
+              a.nonV2PastDays++;
+            }
+          }
+        }
+
+        for (const [sid, a] of accBySite) {
+          effectMap.set(sid, {
+            site_id: sid,
+            pv_7d: a.pv_7d,
+            pv_prev_7d: a.pv_prev_7d,
+            uv_clean_7d: a.uv_clean_7d,
+            uv_clean_prev_7d: a.uv_clean_prev_7d,
+          });
+          if (a.v2PastDays > 0 && a.nonV2PastDays === 0 && a.hasV2Yday) {
+            rollupErrorReady.add(sid);
+            errorMap.set(sid, {
+              site_id: sid,
+              errors_7d: a.err_past_7d,
+              errors_prev_7d: a.err_prev_7d,
+            });
           }
         }
       }
-    } catch {
-      /* safe fallback */
     }
   })();
 
-  await Promise.all([releaseTask, effectTask, errorTask]);
+  // Run effectTask first so errorTask knows which sites already have v32+
+  // rolled-up past JS errors (only needing a tiny today scan via COVERING INDEX
+  // idx_evYYYYMM_friction instead of a 14-day full-partition scan!).
+  await Promise.all([releaseTask, effectTask]);
+
+  // 3. Covering-index JS error scan:
+  //    - For v32+ rolled-up sites: scan ONLY today's live window via
+  //      COVERING INDEX idx_evYYYYMM_friction (~2ms).
+  //    - For pre-v32 / test fixtures without v2 rollups: scan [prev7StartTs, now]
+  //      via COVERING INDEX idx_evYYYYMM_friction (exact predicate match!).
+  const scanErrorWindow = async (
+    targetIds: string[],
+    winStartTs: number,
+    winEndTs: number,
+    todayOnly: boolean,
+  ): Promise<void> => {
+    if (targetIds.length === 0 || winEndTs < winStartTs) return;
+    const tables = await eventTables(db, winStartTs, winEndTs + 1);
+    if (!tables.length) return;
+    for (const table of tables) {
+      for (let i = 0; i < targetIds.length; i += CHUNK) {
+        const chunk = targetIds.slice(i, i + CHUNK);
+        const ph = chunk.map(() => '?').join(',');
+        const runCovering = () => db
+          .prepare(
+            `SELECT site_id,
+                    COALESCE(SUM(CASE WHEN ts >= ? AND ts <= ? THEN COALESCE(err_count, 0) ELSE 0 END), 0) AS errors_7d,
+                    COALESCE(SUM(CASE WHEN ts >= ? AND ts < ? THEN COALESCE(err_count, 0) ELSE 0 END), 0) AS errors_prev_7d
+               FROM ${table}
+              WHERE site_id IN (${ph})
+                AND event IN ('page_leave', 'page_pulse')
+                AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0)
+                AND err_count > 0
+                AND verdict NOT IN ('bot', 'crawler')
+                AND ts >= ? AND ts <= ?
+              GROUP BY site_id`,
+          )
+          .bind(
+            todayOnly ? winStartTs : cur7StartTs, winEndTs,
+            todayOnly ? winStartTs : prev7StartTs, todayOnly ? winStartTs : cur7StartTs,
+            ...chunk,
+            winStartTs, winEndTs,
+          )
+          .all<ErrorAggRow>();
+        const runLegacy = () => db
+          .prepare(
+            `SELECT site_id,
+                    COALESCE(SUM(CASE WHEN ts >= ? AND ts <= ? THEN COALESCE(err_count, 0) ELSE 0 END), 0) AS errors_7d,
+                    COALESCE(SUM(CASE WHEN ts >= ? AND ts < ? THEN COALESCE(err_count, 0) ELSE 0 END), 0) AS errors_prev_7d
+               FROM ${table}
+              WHERE site_id IN (${ph})
+                AND event IN ('page_leave', 'page_pulse')
+                AND err_count > 0
+                AND verdict NOT IN ('bot', 'crawler')
+                AND ts >= ? AND ts <= ?
+              GROUP BY site_id`,
+          )
+          .bind(
+            todayOnly ? winStartTs : cur7StartTs, winEndTs,
+            todayOnly ? winStartTs : prev7StartTs, todayOnly ? winStartTs : cur7StartTs,
+            ...chunk,
+            winStartTs, winEndTs,
+          )
+          .all<ErrorAggRow>();
+        try {
+          let res: { results: ErrorAggRow[] };
+          try {
+            res = await runCovering();
+          } catch {
+            res = await runLegacy();
+          }
+          for (const r of res.results) {
+            const prev = errorMap.get(r.site_id);
+            if (!prev) {
+              errorMap.set(r.site_id, {
+                site_id: r.site_id,
+                errors_7d: Number(r.errors_7d) || 0,
+                errors_prev_7d: Number(r.errors_prev_7d) || 0,
+              });
+            } else {
+              prev.errors_7d += Number(r.errors_7d) || 0;
+              prev.errors_prev_7d += Number(r.errors_prev_7d) || 0;
+            }
+          }
+        } catch {
+          /* safe fallback to 0 if partition lacks err_count column */
+        }
+      }
+    }
+  };
+
+  try {
+    const fallbackIds: string[] = [];
+    const todayGroups = new Map<number, string[]>();
+    for (const sid of allSiteIds) {
+      if (rollupErrorReady.has(sid)) {
+        const tz = siteTzMap.get(sid) || 'UTC';
+        const ymd = localYMD(now, tz);
+        const span = localDaySpan(tz, ymd.y, ymd.m0, ymd.d);
+        let arr = todayGroups.get(span.startTs);
+        if (!arr) { arr = []; todayGroups.set(span.startTs, arr); }
+        arr.push(sid);
+      } else {
+        fallbackIds.push(sid);
+      }
+    }
+    const errTasks: Array<Promise<void>> = [];
+    for (const [todayStartTs, groupIds] of todayGroups) {
+      errTasks.push(scanErrorWindow(groupIds, todayStartTs, now, true));
+    }
+    if (fallbackIds.length > 0) {
+      errTasks.push(scanErrorWindow(fallbackIds, prev7StartTs, now, false));
+    }
+    await Promise.all(errTasks);
+  } catch {
+    /* safe fallback */
+  }
+
   return { releaseMap, effectMap, errorMap };
 }
 

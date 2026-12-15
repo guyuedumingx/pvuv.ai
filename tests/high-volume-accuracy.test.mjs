@@ -312,13 +312,13 @@ test('3. High-volume Hy9hdxr5-profile accuracy: rollups skip raw past scans, RPV
   const bf = await mod.backfillRollups(db, { days: ['2026-12-06', '2026-12-07'], siteIds: ['Hy9hdxr5'], now });
   assert.deepEqual(bf.errors, []);
 
-  // Confirm rollup_site_daily has rollup_version=2 and exact uv_clean + err_count + rollup_site_hourly populated
+  // Confirm rollup_site_daily has rollup_version>=2 (v33 promotes to 3) and exact uv_clean + err_count + rollup_site_hourly populated
   const rDec6 = db.sqlite.prepare("SELECT pv, uv, uv_clean, err_count, rollup_version FROM rollup_site_daily WHERE site_id='Hy9hdxr5' AND day='2026-12-06'").get();
   assert.equal(rDec6.pv, 330);
   assert.equal(rDec6.uv, 330);
   assert.equal(rDec6.uv_clean, 300);
   assert.equal(rDec6.err_count, 60);
-  assert.equal(rDec6.rollup_version, 2);
+  assert.ok(rDec6.rollup_version >= 2, `expected rollup_version >= 2, got ${rDec6.rollup_version}`);
   const hrDec6 = db.sqlite.prepare("SELECT SUM(visitors) AS v, SUM(conversions) AS c, SUM(bots) AS b FROM rollup_site_hourly WHERE site_id='Hy9hdxr5' AND day='2026-12-06'").get();
   assert.equal(hrDec6.v, 310);
   assert.equal(hrDec6.c, 1200);

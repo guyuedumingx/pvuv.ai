@@ -30,6 +30,10 @@ import { parseBotDirectory } from '../../../shared/botdir';
 import { createToken, bearerFrom, looksLikeApiToken } from '../../../shared/tokens';
 import { looksLikeAgentKey } from '../../../shared/agent-keys';
 import { verifySession, SESSION_COOKIE, authenticateRequest, authorizeSiteCaller, recordAgentAudit, isTransientDbError } from '../../api/src/auth';
+import {
+  cachedJsonResponse, canonicalQueryString, ttlForAnalytics,
+  invalidateSiteCache, invalidateAllCache, withDbRetry,
+} from '../../api/src/response-cache';
 import { handleMcpHttp } from '../../api/src/mcp-http';
 import { handleAgentRoutes } from '../../api/src/agent-routes';
 import { handleProRoutes } from '../../api/src/pro-routes';
@@ -92,7 +96,7 @@ const SDK_MAX_AGE = 3600; // 1h browser/edge freshness
 const SDK_SWR = 86400;    // then background-refresh for up to a day
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     // Transparent S2S proxy: allow posting /v1/s2s/event(s) directly to console origin
     if (url.pathname === '/v1/s2s/event' || url.pathname === '/v1/s2s/events') {
@@ -126,7 +130,22 @@ export default {
     if (url.pathname.startsWith('/api/')) {
       let resp: Response;
       try {
-        resp = await api(request, env, url);
+        resp = await api(request, env, url, ctx);
+        // Automatically invalidate read caches after any successful mutating API call
+        if (
+          (request.method === 'POST' || request.method === 'PUT' || request.method === 'PATCH' || request.method === 'DELETE')
+          && resp.status >= 200 && resp.status < 300
+          && url.pathname !== '/api/logout'
+          && !url.pathname.endsWith('/sql')
+          && !url.pathname.startsWith('/api/diagnostics/')
+        ) {
+          const sm = url.pathname.match(/^\/api\/sites\/([A-Za-z0-9_-]{3,24})(?:\/|$)/);
+          if (sm && sm[1] !== 'summary' && sm[1] !== 'street' && sm[1] !== 'street-summary' && sm[1] !== 'trash') {
+            invalidateSiteCache(env.DB, sm[1]);
+          } else {
+            invalidateAllCache(env.DB);
+          }
+        }
       } catch (err) {
         if (err instanceof ApiError) {
           const extra: Record<string, string> | undefined = err.status === 503 ? { 'retry-after': '2' } : undefined;
@@ -286,15 +305,27 @@ function escapeHtml(s: string): string {
   ));
 }
 
-async function api(request: Request, env: Env, url: URL): Promise<Response> {
+async function api(request: Request, env: Env, url: URL, ctx?: ExecutionContext): Promise<Response> {
   const path = url.pathname;
 
   // public: homepage text (also used by sites.html to prefill the form)
   if (request.method === 'GET' && path === '/api/home') {
-    const s = await instanceSettings(env.DB);
-    return json({
-      name: s.site_name, description: s.site_description, primary_domain: s.primary_domain,
-      logo_light: s.logo_light, logo_dark: s.logo_dark, favicon: s.favicon,
+    return cachedJsonResponse({
+      db: env.DB,
+      scopeKey: 'public:home',
+      endpoint: 'console:home',
+      queryKey: '',
+      freshMs: 60_000,
+      staleMs: 10 * 60_000,
+      cacheControl: 'public, max-age=60',
+      ctx,
+      compute: async () => {
+        const s = await instanceSettings(env.DB);
+        return {
+          name: s.site_name, description: s.site_description, primary_domain: s.primary_domain,
+          logo_light: s.logo_light, logo_dark: s.logo_dark, favicon: s.favicon,
+        };
+      },
     });
   }
 
@@ -330,47 +361,81 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       ? (await hmacSign(env.HMAC_KEY, tok)) === (await hmacSign(env.HMAC_KEY, site.public_token)) : false;
     if (!site || site.status !== 'active' || !match) throw new ApiError(404, 'not found');
     const cfg = normalizePublicConfig(site.public_config);
-    const period = parsePeriod(url.searchParams.get('period'), site.timezone || 'UTC');
+    const periodToken = url.searchParams.get('period');
+    const period = parsePeriod(periodToken, site.timezone || 'UTC');
     const q = url.searchParams;
-    let resp: Response | null = null;
+    const pubScope = `public:${siteId}:${JSON.stringify(cfg)}`;
+    const cachedPub = (resName: string, compute: () => Promise<unknown>): Promise<Response> => {
+      const ttl = ttlForAnalytics(resName, periodToken);
+      return cachedJsonResponse({
+        db: env.DB,
+        scopeKey: pubScope,
+        siteId,
+        endpoint: `public:${resName}`,
+        queryKey: canonicalQueryString(q),
+        ...ttl,
+        cacheControl: 'public, max-age=60',
+        ctx,
+        compute,
+      });
+    };
     if (resource === 'meta') {
-      let grade: { letter: string; score: number } | null = null;
-      if (cfg.show_grade) {
-        try {
-          const br = await siteBriefing(env.DB, { site_id: siteId, name: site.name, allowed_domains: site.allowed_domains }, period);
-          grade = { letter: br.business_grade, score: br.grade_score };
-        } catch { grade = null; }
-      }
-      resp = json({ name: site.name, timezone: site.timezone, config: cfg, grade });
+      return cachedPub('meta', async () => {
+        let grade: { letter: string; score: number } | null = null;
+        if (cfg.show_grade) {
+          try {
+            const br = await siteBriefing(env.DB, { site_id: siteId, name: site.name, allowed_domains: site.allowed_domains }, period);
+            grade = { letter: br.business_grade, score: br.grade_score };
+          } catch { grade = null; }
+        }
+        return { name: site.name, timezone: site.timezone, config: cfg, grade };
+      });
     } else if (resource === 'realtime') {
-      const rt = await realtime(env.DB, siteId, Date.now());
-      resp = json({ online_5m: rt.online_5m ?? rt.online ?? 0, online: rt.online ?? 0 });
+      return cachedPub('realtime', async () => {
+        const rt = await realtime(env.DB, siteId, Date.now());
+        return { online_5m: rt.online_5m ?? rt.online ?? 0, online: rt.online ?? 0 };
+      });
     } else if (resource === 'overview') {
-      const ov = await overview(env.DB, siteId, period, [], true);
-      resp = json(maskPublicOverview(ov as unknown as Record<string, unknown>, cfg));
+      return cachedPub('overview', async () => {
+        const ov = await overview(env.DB, siteId, period, [], true);
+        return maskPublicOverview(ov as unknown as Record<string, unknown>, cfg);
+      });
     } else if (resource === 'timeseries') {
-      const ts = await timeseries(env.DB, siteId, q.get('metric') ?? 'uv', period, q.get('interval') ?? 'day');
-      resp = json(maskPublicTimeseries(ts as unknown as { points?: Array<Record<string, unknown>> }, cfg));
+      return cachedPub('timeseries', async () => {
+        const ts = await timeseries(env.DB, siteId, q.get('metric') ?? 'uv', period, q.get('interval') ?? 'day');
+        return maskPublicTimeseries(ts as unknown as { points?: Array<Record<string, unknown>> }, cfg);
+      });
     } else if (resource === 'quality') {
-      if (cfg.hide_bots) resp = json({ hidden: true });
-      else resp = json(await quality(env.DB, siteId, period));
+      if (cfg.hide_bots) {
+        const r = json({ hidden: true });
+        r.headers.set('cache-control', 'public, max-age=60');
+        return r;
+      }
+      return cachedPub('quality', () => quality(env.DB, siteId, period));
     } else if (resource === 'vitals') {
-      if (!cfg.show_vitals) resp = json({ hidden: true, samples: 0 });
-      else resp = json(await vitals(env.DB, siteId, period));
+      if (!cfg.show_vitals) {
+        const r = json({ hidden: true, samples: 0 });
+        r.headers.set('cache-control', 'public, max-age=60');
+        return r;
+      }
+      return cachedPub('vitals', () => vitals(env.DB, siteId, period));
     } else if (resource === 'growth') {
-      if (!cfg.show_growth) resp = json({ hidden: true, series: [] });
-      else resp = json(await growth(env.DB, siteId, period, { range: q.get('range') ?? '90d', metric: 'uv', mode: 'daily' }));
+      if (!cfg.show_growth) {
+        const r = json({ hidden: true, series: [] });
+        r.headers.set('cache-control', 'public, max-age=60');
+        return r;
+      }
+      return cachedPub('growth', () => growth(env.DB, siteId, period, { range: q.get('range') ?? '90d', metric: 'uv', mode: 'daily' }));
     } else if (resource === 'breakdown') {
       const dim = q.get('dim') ?? 'page';
       // aggregate dimensions only — nothing session/visitor-granular
       if (!['page', 'source', 'channel', 'country', 'device'].includes(dim)) throw new ApiError(400, 'dim not public');
-      const bd = await breakdown(env.DB, siteId, dim, period, parseInt(q.get('limit') ?? '20', 10));
-      resp = json(maskPublicBreakdown(bd as unknown as { rows?: Array<Record<string, unknown>> }, cfg));
+      return cachedPub('breakdown', async () => {
+        const bd = await breakdown(env.DB, siteId, dim, period, parseInt(q.get('limit') ?? '20', 10));
+        return maskPublicBreakdown(bd as unknown as { rows?: Array<Record<string, unknown>> }, cfg);
+      });
     }
-    if (!resp) throw new ApiError(404, 'not found');
-    // modest shared cache: public pages may be embedded/linked widely
-    resp.headers.set('cache-control', 'public, max-age=60');
-    return resp;
+    throw new ApiError(404, 'not found');
   }
 
   // Phase 5 Agent Collaboration routes (accepts console session OR scoped pvuv_ak_... keys!)
@@ -475,7 +540,17 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   if (request.method === 'GET' && path === '/api/ranking') {
     const periodParam = url.searchParams.get('period');
     const period = parsePeriod(periodParam, 'UTC');
-    return json(await ranking(env.DB, period, 200, user, periodParam));
+    const ttl = ttlForAnalytics('ranking', periodParam);
+    return cachedJsonResponse({
+      db: env.DB,
+      scopeKey: `owner:${user}|sites:*`,
+      isMultiSite: true,
+      endpoint: 'console:ranking',
+      queryKey: canonicalQueryString(url.searchParams),
+      ...ttl,
+      ctx,
+      compute: () => ranking(env.DB, period, 200, user, periodParam),
+    });
   }
 
   // user default timezone for new sites (users.timezone)
@@ -747,27 +822,53 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   // one batched row per site for the site grid (see sitesSummary): the list used
   // to fire one /overview per site, each a whole-period raw scan
   if (path === '/api/sites/summary' && request.method === 'GET') {
-    const rows = await env.DB.prepare(
-      "SELECT site_id, timezone, created_at FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest'",
-    ).bind(user).all<{ site_id: string; timezone: string | null; created_at: number | null }>();
-    return json(await sitesSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
+    const periodParam = url.searchParams.get('period');
+    const ttl = ttlForAnalytics('sites-summary', periodParam);
+    return cachedJsonResponse({
+      db: env.DB,
+      scopeKey: `owner:${user}|sites:*`,
+      isMultiSite: true,
+      endpoint: 'console:sites-summary',
+      queryKey: canonicalQueryString(url.searchParams),
+      ...ttl,
+      ctx,
+      compute: async () => {
+        const rows = await env.DB.prepare(
+          "SELECT site_id, timezone, created_at FROM sites WHERE owner_id = ? AND deleted_at IS NULL AND status != 'deleted' AND name != '__pvuv_selftest'",
+        ).bind(user).all<{ site_id: string; timezone: string | null; created_at: number | null }>();
+        return sitesSummary(env.DB, rows.results, periodParam);
+      },
+    });
   }
 
   // Concept C / Site Town 2.0: batched street/town summary in ONE fast call (visitors, bots, friction, hourly24h, grade, level)
   if ((path === '/api/sites/street-summary' || path === '/api/sites/street') && request.method === 'GET') {
-    const lc = buildLifecycleWhereClause({
-      lifecycleStatus: url.searchParams.get('lifecycle_status'),
-      includeParked: url.searchParams.get('include_parked'),
+    const periodParam = url.searchParams.get('period');
+    const ttl = ttlForAnalytics('street-summary', periodParam);
+    return cachedJsonResponse({
+      db: env.DB,
+      scopeKey: `owner:${user}|sites:*`,
+      isMultiSite: true,
+      endpoint: 'console:street-summary',
+      queryKey: canonicalQueryString(url.searchParams),
+      ...ttl,
+      ctx,
+      compute: async () => {
+        const lc = buildLifecycleWhereClause({
+          lifecycleStatus: url.searchParams.get('lifecycle_status'),
+          includeParked: url.searchParams.get('include_parked'),
+        });
+        const where = ['owner_id = ?', 'deleted_at IS NULL', "status != 'deleted'", "name != '__pvuv_selftest'", ...lc.clauses];
+        const rows = await env.DB.prepare(
+          `SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
+        ).bind(user, ...lc.binds).all<{
+          site_id: string; name: string; allowed_domains: string | null; timezone: string | null; created_at: number | null;
+          lifecycle_status: string | null; status_changed_at: number | null;
+          parked: number | null; parked_at: number | null;
+        }>();
+        return sitesStreetSummary(env.DB, rows.results, periodParam);
+      },
     });
-    const where = ['owner_id = ?', 'deleted_at IS NULL', "status != 'deleted'", "name != '__pvuv_selftest'", ...lc.clauses];
-    const rows = await env.DB.prepare(
-      `SELECT site_id, name, allowed_domains, timezone, created_at, lifecycle_status, status_changed_at, parked, parked_at FROM sites WHERE ${where.join(' AND ')} ORDER BY created_at DESC`,
-    ).bind(user, ...lc.binds).all<{
-      site_id: string; name: string; allowed_domains: string | null; timezone: string | null; created_at: number | null;
-      lifecycle_status: string | null; status_changed_at: number | null;
-      parked: number | null; parked_at: number | null;
-    }>();
-    return json(await sitesStreetSummary(env.DB, rows.results, new URL(request.url).searchParams.get('period')));
   }
 
   // recycle bin: soft-deleted sites
@@ -1101,21 +1202,38 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
   const m = path.match(/^\/api\/sites\/([A-Za-z0-9]{4,16})\/([a-z_]+)(?:\/([^/]+)\/([a-z_]+))?$/);
   if (m && request.method === 'GET') {
     const [, siteId, resource, subId, subResource] = m;
-    const site = await env.DB.prepare('SELECT owner_id, name, allowed_domains, timezone FROM sites WHERE site_id = ?')
-      .bind(siteId).first<{ owner_id: string; name: string; allowed_domains: string | null; timezone: string }>();
+    const site = await withDbRetry(() => env.DB.prepare('SELECT owner_id, name, allowed_domains, timezone FROM sites WHERE site_id = ?')
+      .bind(siteId).first<{ owner_id: string; name: string; allowed_domains: string | null; timezone: string }>());
     if (!site || site.owner_id !== user) throw new ApiError(403, 'not your site');
 
     // period resolved in the site's own timezone (rollups are keyed on it)
-    const period = parsePeriod(url.searchParams.get('period'), site.timezone || 'UTC');
+    const periodToken = url.searchParams.get('period');
+    const period = parsePeriod(periodToken, site.timezone || 'UTC');
     const q = url.searchParams;
     const filters = parseFilters(q.get('filters'));
     const compare = q.get('compare') === '1' || q.get('compare') === 'true';
-    if (resource === 'realtime') return json(await realtime(env.DB, siteId, Date.now()));
-    if (resource === 'overview') return json(await overview(env.DB, siteId, period, filters, compare));
-    if (resource === 'briefing') return json(await siteBriefing(env.DB, { site_id: siteId, name: site.name, allowed_domains: site.allowed_domains }, period));
-    if (resource === 'timeseries') return json(await timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters, compare));
+    // Cache read-only analytics STRICTLY AFTER session + site ownership verified above
+    const cachedSite = (resName: string, compute: () => Promise<unknown>, useEdgeCache = true): Promise<Response> => {
+      const ttl = ttlForAnalytics(resName, periodToken);
+      return cachedJsonResponse({
+        db: env.DB,
+        scopeKey: `site:${siteId}`,
+        siteId,
+        endpoint: `console:${resName}${subId ? `/${subId}/${subResource ?? ''}` : ''}`,
+        queryKey: canonicalQueryString(q),
+        ...ttl,
+        useEdgeCache,
+        ctx,
+        compute,
+      });
+    };
+
+    if (resource === 'realtime') return cachedSite('realtime', () => realtime(env.DB, siteId, Date.now()));
+    if (resource === 'overview') return cachedSite('overview', () => overview(env.DB, siteId, period, filters, compare));
+    if (resource === 'briefing') return cachedSite('briefing', () => siteBriefing(env.DB, { site_id: siteId, name: site.name, allowed_domains: site.allowed_domains }, period));
+    if (resource === 'timeseries') return cachedSite('timeseries', () => timeseries(env.DB, siteId, q.get('metric') ?? 'pv', period, q.get('interval') ?? 'day', filters, compare));
     if (resource === 'paths') {
-      return json(await userPaths(env.DB, siteId, period, {
+      return cachedSite('paths', () => userPaths(env.DB, siteId, period, {
         direction: q.get('direction'),
         mode: q.get('mode'),
         anchor: q.get('anchor'),
@@ -1124,7 +1242,7 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       }, filters));
     }
     if (resource === 'paths_dropoff') {
-      return json(await pathNodeVisitors(env.DB, siteId, period, {
+      return cachedSite('paths_dropoff', () => pathNodeVisitors(env.DB, siteId, period, {
         direction: q.get('direction'),
         mode: q.get('mode'),
         anchor: q.get('anchor'),
@@ -1134,22 +1252,22 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
         limit: parseInt(q.get('limit') ?? '50', 10),
       }, filters));
     }
-    if (resource === 'friction') return json(await frictionDiagnostics(env.DB, siteId, period, filters));
+    if (resource === 'friction') return cachedSite('friction', () => frictionDiagnostics(env.DB, siteId, period, filters));
     if (resource === 'retention') {
-      return json(await retentionCohorts(env.DB, siteId, period, {
+      return cachedSite('retention', () => retentionCohorts(env.DB, siteId, period, {
         granularity: q.get('granularity'),
         channel: q.get('channel'),
         entry_page: q.get('entry_page'),
       }));
     }
     if (resource === 'engagement') {
-      return json(await scrollAndClicks(env.DB, siteId, period, {
+      return cachedSite('engagement', () => scrollAndClicks(env.DB, siteId, period, {
         path: q.get('path'),
         limit: parseInt(q.get('limit') ?? '25', 10),
       }, filters));
     }
     if (resource === 'sessions' && !subId) {
-      return json(await sessionsFeed(env.DB, siteId, period, {
+      return cachedSite('sessions', () => sessionsFeed(env.DB, siteId, period, {
         preset: q.get('preset'),
         intent: q.get('intent'),
         path: q.get('path'),
@@ -1157,33 +1275,35 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       }, filters));
     }
     if (resource === 'sessions' && subId && subResource === 'timeline') {
-      return json(await sessionTimeline(env.DB, siteId, decodeURIComponent(subId), period));
+      return cachedSite('session_timeline', () => sessionTimeline(env.DB, siteId, decodeURIComponent(subId), period));
     }
     if (resource === 'revenue') {
-      const data = await revenueAnalytics(env.DB, siteId, period);
-      const ingestHost = env.INGEST_HOST || 'in.pvuv.ai';
-      return json({ ...data, webhook_url: `https://${ingestHost}/v1/webhooks/revenue/${siteId}` });
+      return cachedSite('revenue', async () => {
+        const data = await revenueAnalytics(env.DB, siteId, period);
+        const ingestHost = env.INGEST_HOST || 'in.pvuv.ai';
+        return { ...data, webhook_url: `https://${ingestHost}/v1/webhooks/revenue/${siteId}` };
+      });
     }
     if (resource === 'breakdown') {
-      return json(await breakdown(env.DB, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
+      return cachedSite('breakdown', () => breakdown(env.DB, siteId, q.get('dim') ?? 'page', period, parseInt(q.get('limit') ?? '20', 10), q.get('key'), filters));
     }
-    if (resource === 'quality') return json(await quality(env.DB, siteId, period, filters));
-    if (resource === 'vitals') return json(await vitals(env.DB, siteId, period, filters));
-    if (resource === 'ctit') return json(await conversionTiming(env.DB, siteId, period));
-    if (resource === 'adguard') return json(await adguardImpact(env.DB, siteId, period));
-    if (resource === 'edge') return json(await edge(env.DB, siteId, period));
-    if (resource === 'alerts') return json(await alerts(env.DB, siteId, period, filters));
-    if (resource === 'anomalies') return json(await anomalies(env.DB, siteId));
+    if (resource === 'quality') return cachedSite('quality', () => quality(env.DB, siteId, period, filters));
+    if (resource === 'vitals') return cachedSite('vitals', () => vitals(env.DB, siteId, period, filters));
+    if (resource === 'ctit') return cachedSite('ctit', () => conversionTiming(env.DB, siteId, period));
+    if (resource === 'adguard') return cachedSite('adguard', () => adguardImpact(env.DB, siteId, period));
+    if (resource === 'edge') return cachedSite('edge', () => edge(env.DB, siteId, period));
+    if (resource === 'alerts') return cachedSite('alerts', () => alerts(env.DB, siteId, period, filters));
+    if (resource === 'anomalies') return cachedSite('anomalies', () => anomalies(env.DB, siteId));
     if (resource === 'growth') {
-      return json(await growth(env.DB, siteId, period, {
+      return cachedSite('growth', () => growth(env.DB, siteId, period, {
         range: q.get('range'), metric: q.get('metric'), mode: q.get('mode'), scale: q.get('scale'),
       }));
     }
     if (resource === 'tracking_health') {
-      return json(await trackingHealth(env.DB, siteId, period));
+      return cachedSite('tracking_health', () => trackingHealth(env.DB, siteId, period));
     }
     if (resource === 'experiments') {
-      return json(await experiments(env.DB, siteId, period, {
+      return cachedSite('experiments', () => experiments(env.DB, siteId, period, {
         experiment: q.get('experiment'),
         goal: q.get('goal'),
         window_days: q.has('window_days') ? parseInt(q.get('window_days')!, 10) : undefined,
@@ -1193,36 +1313,38 @@ async function api(request: Request, env: Env, url: URL): Promise<Response> {
       }));
     }
     if (resource === 'funnel' || resource === 'funnel_dropoff') {
-      const fsteps = await resolveFunnelSteps(env.DB, siteId, q);
-      const fopts: FunnelOptions = {
-        breakdown: q.get('breakdown'),
-        order: q.get('order'),
-        window: q.get('window'),
-        traffic: q.get('traffic'),
-        visitors: q.get('visitors'),
-      };
-      if (resource === 'funnel_dropoff') {
-        return json(await funnelDropoff(env.DB, siteId, period, fsteps, parseInt(q.get('step') ?? '0', 10), filters,
-          parseInt(q.get('limit') ?? '50', 10), fopts));
-      }
-      return json(await funnel(env.DB, siteId, period, fsteps, filters, fopts));
+      return cachedSite(resource, async () => {
+        const fsteps = await resolveFunnelSteps(env.DB, siteId, q);
+        const fopts: FunnelOptions = {
+          breakdown: q.get('breakdown'),
+          order: q.get('order'),
+          window: q.get('window'),
+          traffic: q.get('traffic'),
+          visitors: q.get('visitors'),
+        };
+        if (resource === 'funnel_dropoff') {
+          return funnelDropoff(env.DB, siteId, period, fsteps, parseInt(q.get('step') ?? '0', 10), filters,
+            parseInt(q.get('limit') ?? '50', 10), fopts);
+        }
+        return funnel(env.DB, siteId, period, fsteps, filters, fopts);
+      });
     }
     if (resource === 'traffic') {
-      return json(await traffic(env.DB, siteId, period, {
+      return cachedSite('traffic', () => traffic(env.DB, siteId, period, {
         verdict: q.get('verdict'),
         minScore: q.has('min_score') ? parseInt(q.get('min_score')!, 10) : undefined,
         limit: parseInt(q.get('limit') ?? '50', 10),
       }, filters));
     }
     if (resource === 'visitors' && !subId) {
-      return json(await visitorsList(env.DB, siteId, period, {
+      return cachedSite('visitors', () => visitorsList(env.DB, siteId, period, {
         path: q.get('path'),
         verdict: q.get('verdict'),
         limit: parseInt(q.get('limit') ?? '50', 10),
       }));
     }
     if (resource === 'visitors' && subId && subResource === 'profile') {
-      return json(await visitorProfile(env.DB, siteId, subId, period));
+      return cachedSite('visitor_profile', () => visitorProfile(env.DB, siteId, subId, period));
     }
     // latest stored AI report + whether generation is available
     if (resource === 'ai_report') {

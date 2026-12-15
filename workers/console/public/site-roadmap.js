@@ -2116,7 +2116,9 @@
         syncRailBodyState();
       });
     }
-    fetchRoadmap(false);
+    // Deferred: site.html triggers PVRoadmap.load() once above-the-fold overview
+    // settles (or immediately when opening #roadmap) so the right rail never
+    // competes with the initial KPI/chart load.
   }
 
   async function load() {

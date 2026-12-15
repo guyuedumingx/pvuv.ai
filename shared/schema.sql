@@ -177,10 +177,13 @@ CREATE TABLE visitor_profiles (
   first_seen INTEGER, last_seen INTEGER,
   PRIMARY KEY (site_id, visitor_id)
 );
--- NOTE: visitor_profiles is only ever read by its primary key. Indexes on
+-- NOTE: visitor_profiles is mostly read by its primary key. Indexes on
 -- fp_hash / ip24_hash were dropped in migration 0020 — the cluster analysis
 -- groups those columns over the EVENTS tables, so the indexes only cost a
--- write on every event. Re-add one if a query ever looks a profile up by hash.
+-- write on every event. Migration 0033 adds a partial index on last_seen for
+-- rows with interval_n > 0 so cron batch CV recomputation avoids full scans
+-- without adding write overhead to single-event consumer upserts.
+CREATE INDEX idx_vp_interval_last_seen ON visitor_profiles(last_seen) WHERE interval_n > 0;
 
 -- daily rollups (with clean bucket)
 CREATE TABLE rollup_page_daily (
@@ -224,10 +227,20 @@ CREATE TABLE rollup_site_daily (
   cls_sum REAL DEFAULT 0, cls_n INTEGER DEFAULT 0,
   inp_sum REAL DEFAULT 0, inp_n INTEGER DEFAULT 0,
   rollup_version INTEGER DEFAULT 0,
+  -- v3 overload-fix columns: today settled-hour watermark & exact session sums (added by 0033)
+  hourly_settled_until_ts INTEGER NOT NULL DEFAULT 0,
+  sess_total INTEGER NOT NULL DEFAULT 0,
+  sess_clean INTEGER NOT NULL DEFAULT 0,
+  sess_bounces INTEGER NOT NULL DEFAULT 0,
+  sess_bounces_single INTEGER NOT NULL DEFAULT 0,
+  sess_clean_bounces INTEGER NOT NULL DEFAULT 0,
+  sess_dur_ms INTEGER NOT NULL DEFAULT 0,
+  sess_visit_dur_ms INTEGER NOT NULL DEFAULT 0,
+  sess_clean_dur_ms INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (site_id, day)
 );
 
--- hourly per-site rollup for fast multi-day street/town 24h distributions (added by 0032)
+-- hourly per-site rollup for fast multi-day street/town 24h distributions & settled-today goals (added by 0032, revenue_usd by 0033)
 CREATE TABLE rollup_site_hourly (
   site_id     TEXT NOT NULL,
   day         TEXT NOT NULL,
@@ -236,9 +249,36 @@ CREATE TABLE rollup_site_hourly (
   pageviews   INTEGER NOT NULL DEFAULT 0,
   conversions INTEGER NOT NULL DEFAULT 0,
   bots        INTEGER NOT NULL DEFAULT 0,
+  revenue_usd REAL NOT NULL DEFAULT 0,
   PRIMARY KEY (site_id, day, hour)
 );
 CREATE INDEX idx_rsh_day ON rollup_site_hourly(day, site_id);
+
+-- daily custom-event (goal) rollup for fast 7d/30d goal breakdowns (added by 0033)
+CREATE TABLE rollup_goal_daily (
+  site_id     TEXT NOT NULL,
+  day         TEXT NOT NULL,
+  event       TEXT NOT NULL,
+  count       INTEGER NOT NULL DEFAULT 0,
+  uv          INTEGER NOT NULL DEFAULT 0,
+  count_clean INTEGER NOT NULL DEFAULT 0,
+  revenue_usd REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (site_id, day, event)
+);
+CREATE INDEX idx_rgd_day ON rollup_goal_daily(day, site_id);
+
+-- daily low-cardinality pageview dimension rollup (added by 0033)
+CREATE TABLE rollup_dim_daily (
+  site_id  TEXT NOT NULL,
+  day      TEXT NOT NULL,
+  dim      TEXT NOT NULL,
+  value    TEXT NOT NULL,
+  pv       INTEGER NOT NULL DEFAULT 0,
+  uv       INTEGER NOT NULL DEFAULT 0,
+  pv_clean INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (site_id, day, dim, value)
+);
+CREATE INDEX idx_rdd_day ON rollup_dim_daily(day, site_id, dim);
 
 -- Cloudflare edge request counts (optional; added by 0015_edge_requests.sql).
 -- Populated by the daily cron ONLY when the deployer has supplied a read-only

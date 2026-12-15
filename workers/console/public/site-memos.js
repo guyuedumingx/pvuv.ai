@@ -1359,7 +1359,8 @@
 
   function init(ctx) {
     C = ctx;
-    refreshBadge();
+    // Deferred: site.html triggers PVMemos.refreshBadge() after above-the-fold
+    // overview settles so badge fetches don't compete with initial load.
   }
 
   async function load() {
