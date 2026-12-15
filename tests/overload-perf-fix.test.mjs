@@ -2116,3 +2116,470 @@ test('17. PR #15 P1-3: ensurePartitionSchema creates idx_ev202612_conv with 6h f
   assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM visitor_daily WHERE site_id = 'a' AND conversions = 1").get().n, 0, 'targeted backfill must not touch other sites');
   assert.equal(db.sqlite.prepare("SELECT value FROM instance_settings WHERE key = 'vd_conv_backfilled_v1'").get(), undefined, 'targeted backfill must not mutate global flag');
 });
+
+// ============================================================================
+// 18. PR #16 Fix 1: growth(30d) hybrid crawler rollup + zero rolled-up scan +
+//     hole/closed/>31d partial-v3 guard + 70-col pre/post-ANALYZE EXPLAIN
+// ============================================================================
+test('18. PR #16 Fix 1: growth(30d) crawlers use v3 rollup_dim_daily + indexed 2-arm live tail with 100% raw parity and 0 rolled-up scans', async () => {
+  mod.resetPartitionCacheForTests();
+  const db = createD1(['202610', '202611', '202612']);
+  const siteId = 'growCr';
+  const now = Date.parse('2026-12-16T12:00:00Z');
+  db.sqlite.prepare(
+    "INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES (?, 'admin', 'Growth Crawler', '[\"gc.example\"]', 'UTC', 'active', ?)",
+  ).run(siteId, Date.parse('2026-12-01T00:00:00Z'));
+
+  const insEv = db.sqlite.prepare(`
+    INSERT INTO events_202612
+      (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict, bot_category, ts, created_at)
+    VALUES (?, ?, ?, ?, ?, 'https://gc.example/', 'gc.example', '/', ?, ?, ?, ?)
+  `);
+  const insSess = db.sqlite.prepare(`
+    INSERT INTO sessions
+      (session_id, site_id, visitor_id, entry_page, source, pageviews, duration_ms, is_bounce, channel, verdict, started_at, last_active_at)
+    VALUES (?, ?, ?, '/', 'google.com', 1, 12000, 0, 'organic_search', 'clean', ?, ?)
+  `);
+
+  // Seed clean traffic across Dec 1..16 + diverse crawler pageviews:
+  //   - ai_scraper (bot_category != '' with verdict='bot'): Dec 2 (x2), Dec 8 (x1), Dec 10 (x3), Dec 16 (x2) -> total 8, first_day 2026-12-02
+  //   - search (bot_category='search' AND verdict='crawler' overlap test!): Dec 3 (x1), Dec 10 (x2), Dec 16 (x1) -> total 4, first_day 2026-12-03
+  //   - crawler (verdict='crawler' with NULL/'' bot_category): Dec 5 (x2), Dec 16 (x1) -> total 3, first_day 2026-12-05
+  //   - non-pageview page_leave with verdict='crawler' on Dec 16 -> excluded so live & rollup_dim_daily match 100%
+  let seq = 1;
+  for (let d = 1; d <= 16; d++) {
+    const day = `2026-12-${String(d).padStart(2, '0')}`;
+    const ts = Date.parse(`${day}T09:00:00Z`);
+    insEv.run(`pv_${seq++}`, siteId, 'pageview', `v_${d}`, `s_${d}`, 'clean', null, ts, ts);
+    insSess.run(`s_${d}`, siteId, `v_${d}`, ts, ts + 12000);
+  }
+  const addCrawler = (day, count, verdict, botCat, event = 'pageview') => {
+    for (let i = 0; i < count; i++) {
+      const ts = Date.parse(`${day}T10:${String(i).padStart(2, '0')}:00Z`);
+      insEv.run(`cr_${seq++}`, siteId, event, `bot_${seq}`, `bs_${seq}`, verdict, botCat, ts, ts);
+    }
+  };
+  addCrawler('2026-12-02', 2, 'bot', 'ai_scraper');
+  addCrawler('2026-12-08', 1, 'bot', 'ai_scraper');
+  addCrawler('2026-12-10', 3, 'bot', 'ai_scraper');
+  addCrawler('2026-12-16', 2, 'bot', 'ai_scraper');
+  addCrawler('2026-12-03', 1, 'crawler', 'search');
+  addCrawler('2026-12-10', 2, 'crawler', 'search'); // both bot_category AND verdict='crawler' -> must NOT double-count!
+  addCrawler('2026-12-16', 1, 'crawler', 'search');
+  addCrawler('2026-12-05', 2, 'crawler', null);
+  addCrawler('2026-12-16', 1, 'crawler', '');
+  addCrawler('2026-12-16', 4, 'crawler', null, 'page_leave'); // non-pageview ignored
+
+  // Also seed an edge-agent crawler row to verify rollup_edge_agent_daily merge stays intact
+  db.sqlite.prepare(
+    "INSERT INTO rollup_edge_agent_daily (site_id, day, user_agent, requests) VALUES (?, '2026-12-04', 'Mozilla/5.0 AppleWebKit/537.36 (compatible; GPTBot/1.2)', 7)",
+  ).run(siteId);
+
+  // 18a. Raw baseline before rollups exist
+  const p30 = mod.parsePeriod('30d', 'UTC', now);
+  db.executedCalls.length = 0;
+  const rawRes = await mod.growth(db, siteId, p30, { range: 'period', metric: 'uv', mode: 'daily' });
+  const rawCrawlers = rawRes.crawlers;
+  assert.deepEqual(
+    rawCrawlers.map((c) => [c.name, c.first_day, c.hits]),
+    [
+      ['ai_scraper', '2026-12-02', 8],
+      ['search', '2026-12-03', 4],
+      ['GPTBot', '2026-12-04', 7],
+      ['crawler', '2026-12-05', 3],
+    ],
+    'raw indexed 2-arm baseline must match exact crawler counts and first_day without Arm1/Arm2 double-counting',
+  );
+
+  // 18b. Backfill v3 rollups for Dec 1..15 and run hybrid growth(30d)
+  const pastDays = Array.from({ length: 15 }, (_, i) => `2026-12-${String(i + 1).padStart(2, '0')}`);
+  await mod.backfillRollups(db, { days: pastDays, siteIds: [siteId], now });
+
+  db.executedCalls.length = 0;
+  const hybRes = await mod.growth(db, siteId, p30, { range: 'period', metric: 'uv', mode: 'daily' });
+  assert.deepEqual(hybRes.crawlers, rawCrawlers, 'hybrid growth(30d) crawlers must match raw baseline 100%');
+  assert.deepEqual(hybRes.order_of_arrival, rawRes.order_of_arrival, 'hybrid order_of_arrival must match raw baseline 100%');
+
+  const dec1Start = Date.parse('2026-12-01T00:00:00Z');
+  const dec15End = Date.parse('2026-12-16T00:00:00Z');
+  const ev12Calls = db.executedCalls.filter((c) => /FROM events_202612\b/i.test(c.sql));
+  assert.equal(ev12Calls.length, 1, `hybrid growth(30d) should query events_202612 once (for today Dec 16 only), got ${ev12Calls.length}`);
+  assert.equal(ev12Calls[0].params.length, 6, '2-arm crawler query must bind exactly 6 params');
+  assert.ok(ev12Calls[0].params[1] >= dec15End, `events_202612 crawler scan must NOT touch rolled-up Dec 1..15 (got startTs=${new Date(ev12Calls[0].params[1]).toISOString()})`);
+  for (const call of db.executedCalls) {
+    assert.ok(call.params.length <= 100, `D1 100-bind cap exceeded: ${call.params.length}`);
+    assert.ok(maxCompoundSelectTerms(call.sql) <= 5, `D1 5-term compound cap exceeded: ${maxCompoundSelectTerms(call.sql)}`);
+  }
+
+  // 18c. Closed historical range (Dec 1..15, excluding today): ZERO events_202612 queries!
+  const pClosed = mod.parsePeriod('2026-12-01..2026-12-15', 'UTC', now);
+  db.executedCalls.length = 0;
+  const closedRes = await mod.growth(db, siteId, pClosed, { range: 'period', metric: 'uv', mode: 'daily' });
+  const closedEv12 = db.executedCalls.filter((c) => /FROM events_202612\b/i.test(c.sql));
+  assert.equal(closedEv12.length, 0, 'closed v3 historical growth range must execute 0 events_202612 queries');
+  assert.deepEqual(
+    closedRes.crawlers.map((c) => [c.name, c.first_day, c.hits]),
+    [
+      ['ai_scraper', '2026-12-02', 6],
+      ['search', '2026-12-03', 3],
+      ['GPTBot', '2026-12-04', 7],
+      ['crawler', '2026-12-05', 2],
+    ],
+  );
+
+  // 18d. Mid-range unrolled hole (Dec 10 missing from rollup_site_daily & rollup_dim_daily):
+  //      must scan ONLY Dec 10 and Dec 16 (never bridging Dec 11..15) and preserve 100% parity!
+  db.sqlite.prepare("DELETE FROM rollup_site_daily WHERE site_id = ? AND day = '2026-12-10'").run(siteId);
+  db.sqlite.prepare("DELETE FROM rollup_dim_daily WHERE site_id = ? AND day = '2026-12-10'").run(siteId);
+  db.executedCalls.length = 0;
+  const holeRes = await mod.growth(db, siteId, p30, { range: 'period', metric: 'uv', mode: 'daily' });
+  assert.deepEqual(holeRes.crawlers, rawCrawlers, 'mid-range unrolled hole must still match raw baseline 100%');
+  const holeEv12 = db.executedCalls.filter((c) => /FROM events_202612\b/i.test(c.sql));
+  assert.equal(holeEv12.length, 2, 'mid-range hole must split into 2 separate contiguous runs (Dec 10 and Dec 16)');
+  const dec11Start = Date.parse('2026-12-11T00:00:00Z');
+  for (const call of holeEv12) {
+    const sTs = call.params[1];
+    const eTs = call.params[2];
+    const overlapsDec11To15 = sTs < dec15End && eTs > dec11Start;
+    assert.equal(overlapsDec11To15, false, `live crawler run must NEVER bridge rolled-up Dec 11..15 (got ${new Date(sTs).toISOString()}..${new Date(eTs).toISOString()})`);
+    const overlapsDec1To9 = sTs < Date.parse('2026-12-10T00:00:00Z') && eTs > dec1Start;
+    assert.equal(overlapsDec1To9, false, `live crawler run must NEVER scan rolled-up Dec 1..9`);
+  }
+
+  // Restore Dec 10 rollup, then test 18e: >31d partial-v3 rollout guard (90d with an old v2 day on 2026-10-15)
+  await mod.backfillRollups(db, { days: ['2026-12-10'], siteIds: [siteId], now });
+  const oct15Ts = Date.parse('2026-10-15T08:00:00Z');
+  db.sqlite.prepare(`
+    INSERT INTO events_202610
+      (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict, bot_category, ts, created_at)
+    VALUES ('oct_cr_1', ?, 'pageview', 'bot_oct', 'bs_oct', 'https://gc.example/', 'gc.example', '/', 'bot', 'ai_scraper', ?, ?)
+  `).run(siteId, oct15Ts, oct15Ts);
+  db.sqlite.prepare(
+    "INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions, clean_count, rollup_version) VALUES (?, '2026-10-15', 1, 1, 1, 0, 2)",
+  ).run(siteId);
+  const p90 = mod.parsePeriod('90d', 'UTC', now);
+  const res90 = await mod.growth(db, siteId, p90, { range: 'period', metric: 'uv', mode: 'daily' });
+  const aiScraper90 = res90.crawlers.find((c) => c.name === 'ai_scraper');
+  assert.ok(aiScraper90, '90d partial-v3 fallback must preserve Oct 15 crawler');
+  assert.equal(aiScraper90.first_day, '2026-10-15', '90d partial-v3 fallback must preserve first_day from old v2 day');
+  assert.equal(aiScraper90.hits, 9, '90d partial-v3 fallback must include Oct 15 + Dec hits without dropping v2 history');
+
+  // 18f. Real 70-col schema EXPLAIN QUERY PLAN BEFORE & AFTER ANALYZE
+  const expDb = createD1(['202612']);
+  const bulk = expDb.sqlite.prepare(
+    'INSERT INTO events_202612 (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict, bot_category, ts, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+  );
+  expDb.sqlite.exec('BEGIN');
+  for (let i = 0; i < 6000; i++) {
+    const ev = i % 10 < 5 ? 'ai_judge_use' : i % 10 < 7 ? 'pageview' : 'page_leave';
+    const verdict = i % 100 === 0 ? 'crawler' : i % 50 === 0 ? 'bot' : 'clean';
+    const botCat = i % 80 === 0 ? 'ai_scraper' : null;
+    const ts = dec1Start + i * 100_000;
+    bulk.run(`b${i}`, siteId, ev, `v${i % 300}`, `s${i % 400}`, 'https://gc.example/', 'gc.example', '/', verdict, botCat, ts, ts);
+  }
+  expDb.sqlite.exec('COMMIT');
+
+  const groupedSql = `
+    SELECT CASE WHEN ts >= 1765843200000 AND ts < 1765929600000 THEN '2026-12-16' ELSE NULL END AS local_day, cat, COUNT(*) AS n
+    FROM (
+      SELECT bot_category AS cat, ts FROM events_202612
+      WHERE site_id = '${siteId}' AND bot_category > '' AND +ts >= 1765843200000 AND +ts < 1765929600000 AND +event = 'pageview'
+      UNION ALL
+      SELECT 'crawler' AS cat, ts FROM events_202612
+      WHERE site_id = '${siteId}' AND verdict = 'crawler' AND ts >= 1765843200000 AND ts < 1765929600000 AND +event = 'pageview'
+        AND (bot_category IS NULL OR bot_category = '')
+    ) GROUP BY local_day, cat
+  `;
+  const spanSql = `
+    SELECT cat, MIN(ts) AS first_ts, COUNT(*) AS n
+    FROM (
+      SELECT bot_category AS cat, ts FROM events_202612
+      WHERE site_id = '${siteId}' AND bot_category > '' AND +ts >= 1764547200000 AND +ts < 1765929600000 AND +event = 'pageview'
+      UNION ALL
+      SELECT 'crawler' AS cat, ts FROM events_202612
+      WHERE site_id = '${siteId}' AND verdict = 'crawler' AND ts >= 1764547200000 AND ts < 1765929600000 AND +event = 'pageview'
+        AND (bot_category IS NULL OR bot_category = '')
+    ) GROUP BY cat
+  `;
+  for (const stage of ['BEFORE ANALYZE', 'AFTER ANALYZE']) {
+    if (stage === 'AFTER ANALYZE') expDb.sqlite.exec('ANALYZE');
+    for (const [label, sql] of [['grouped', groupedSql], ['span', spanSql]]) {
+      const plan = expDb.sqlite.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map((r) => r.detail).join(' | ');
+      assert.match(plan, /SEARCH events_202612 USING INDEX idx_ev202612_botcat/i, `${stage} ${label}: Arm 1 must hit idx_ev202612_botcat, got: ${plan}`);
+      assert.match(plan, /SEARCH events_202612 USING INDEX idx_ev202612_verdict/i, `${stage} ${label}: Arm 2 must hit idx_ev202612_verdict, got: ${plan}`);
+      assert.doesNotMatch(plan, /\bSCAN events_202612\b/i, `${stage} ${label}: must NEVER SCAN events_202612`);
+      assert.doesNotMatch(plan, /idx_ev202612_site_ts|idx_ev202612_pv_agg/i, `${stage} ${label}: must NEVER regress to wide site_ts/pv_agg scan, got: ${plan}`);
+    }
+  }
+
+  // 18g. Asia/Shanghai cross-month boundary (2026-11-30T18:00:00Z = 2026-12-01 02:00 CST in events_202611):
+  //      verify hybrid growth(30d) matches raw baseline across both rolled-up and live-hole cross-month days!
+  const cnSite = 'growCrCn';
+  const cnNow = Date.parse('2026-12-16T06:00:00Z'); // 2026-12-16 14:00 CST
+  db.sqlite.prepare(
+    "INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES (?, 'admin', 'Growth CN', '[\"gcn.example\"]', 'Asia/Shanghai', 'active', ?)",
+  ).run(cnSite, Date.parse('2026-12-01T00:00:00+08:00'));
+  const cmTs = Date.parse('2026-11-30T18:00:00Z'); // 2026-12-01 02:00 CST -> events_202611
+  const dec16CnTs = Date.parse('2026-12-16T02:00:00Z'); // 2026-12-16 10:00 CST -> events_202612
+  db.sqlite.prepare(
+    "INSERT INTO events_202611 (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict, bot_category, ts, created_at) VALUES ('cn_cm1', ?, 'pageview', 'vb1', 'sb1', 'https://gcn.example/', 'gcn.example', '/', 'bot', 'ai_scraper', ?, ?)",
+  ).run(cnSite, cmTs, cmTs);
+  db.sqlite.prepare(
+    "INSERT INTO events_202612 (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict, bot_category, ts, created_at) VALUES ('cn_d16', ?, 'pageview', 'vb2', 'sb2', 'https://gcn.example/', 'gcn.example', '/', 'bot', 'ai_scraper', ?, ?)",
+  ).run(cnSite, dec16CnTs, dec16CnTs);
+  const p30Cn = mod.parsePeriod('30d', 'Asia/Shanghai', cnNow);
+  const rawCn = await mod.growth(db, cnSite, p30Cn, { range: 'period', metric: 'uv', mode: 'daily' });
+  assert.deepEqual(rawCn.crawlers.map((c) => [c.name, c.first_day, c.hits]), [['ai_scraper', '2026-12-01', 2]]);
+  await mod.backfillRollups(db, { days: ['2026-12-01'], siteIds: [cnSite], now: cnNow });
+  const hybCn = await mod.growth(db, cnSite, p30Cn, { range: 'period', metric: 'uv', mode: 'daily' });
+  assert.deepEqual(hybCn.crawlers, rawCn.crawlers, 'Asia/Shanghai cross-month hybrid growth(30d) crawlers must match raw 100%');
+});
+
+// ============================================================================
+// 19. PR #16 Fix 2: briefing(30d) full parity with frictionDiagnostics,
+//     Asia/Shanghai cross-month, all periods, bounded D1 concurrency (<= 3),
+//     revenue Wave-2 skip, cache TTL, and 70-col pre/post-ANALYZE EXPLAIN
+// ============================================================================
+test('19. PR #16 Fix 2: briefing(30d) preserves exact SiteBriefingResponse parity, caps peak D1 concurrency <= 3, handles Asia/Shanghai cross-month & all periods', async () => {
+  mod.resetPartitionCacheForTests();
+  const db = createD1(['202611', '202612']);
+  const siteId = 'brCn';
+  const siteMeta = { site_id: siteId, name: 'Briefing CN', allowed_domains: '["br.example"]' };
+  // 2026-12-16 14:00 Asia/Shanghai = 2026-12-16T06:00:00Z
+  const now = Date.parse('2026-12-16T06:00:00Z');
+  db.sqlite.prepare(
+    "INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES (?, 'admin', 'Briefing CN', '[\"br.example\"]', 'Asia/Shanghai', 'active', ?)",
+  ).run(siteId, Date.parse('2026-12-01T00:00:00+08:00'));
+
+  const insEv = (table) => db.sqlite.prepare(`
+    INSERT INTO ${table}
+      (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict,
+       duration_ms, lcp_ms, cls, inp_ms, ttfb_ms, rage_count, dead_count, err_count, quick_back_count,
+       http_status, props, ts, created_at)
+    VALUES (?, ?, ?, ?, ?, ?, 'br.example', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  const insEv11 = insEv('events_202611');
+  const insEv12 = insEv('events_202612');
+  const insSess = db.sqlite.prepare(`
+    INSERT INTO sessions
+      (session_id, site_id, visitor_id, entry_page, source, pageviews, duration_ms, is_bounce, channel, verdict, started_at, last_active_at)
+    VALUES (?, ?, ?, ?, ?, 2, 24000, 0, 'organic_search', 'clean', ?, ?)
+  `);
+
+  // Cross-month CST event: 2026-12-01 02:00 CST = 2026-11-30T18:00:00Z (lives in events_202611!)
+  const crossTs = Date.parse('2026-11-30T18:00:00Z');
+  insEv11.run('cm_pv1', siteId, 'pageview', 'v_cm', 's_cm', 'https://br.example/', '/', 'clean', null, null, null, null, null, null, null, null, null, 200, null, crossTs, crossTs);
+  insEv11.run('cm_lv1', siteId, 'page_leave', 'v_cm', 's_cm', 'https://br.example/', '/', 'clean', 1500, 1900, 0.04, 110, 320, 0, 0, 0, 0, null, null, crossTs + 1500, crossTs + 1500); // inferred <3s quick_back
+  insSess.run('s_cm', siteId, 'v_cm', '/', 'google.com', crossTs, crossTs + 1500);
+
+  // Seed Dec 2..16 in events_202612 with multiple pages, sources, goals, vitals, 404s, and multi-page friction
+  let eid = 1;
+  for (let d = 2; d <= 16; d++) {
+    const day = `2026-12-${String(d).padStart(2, '0')}`;
+    const ts = Date.parse(`${day}T10:00:00+08:00`);
+    const page = d % 3 === 0 ? '/pricing' : '/';
+    const src = d % 2 === 0 ? 'google.com' : 'chatgpt.com';
+    insEv12.run(`e${eid++}`, siteId, 'pageview', `v_${d}`, `s_${d}`, `https://br.example${page}`, page, 'clean', null, null, null, null, null, null, null, null, null, 200, null, ts, ts);
+    insEv12.run(`e${eid++}`, siteId, 'ai_judge_use', `v_${d}`, `s_${d}`, `https://br.example${page}`, page, 'clean', null, null, null, null, null, null, null, null, null, null, null, ts + 500, ts + 500);
+    insSess.run(`s_${d}`, siteId, `v_${d}`, page, src, ts, ts + 24000);
+  }
+  // Multi-page friction (exercises pageMap.size > 1 denominator ranking parity!):
+  //   /pricing has 2 JS errors + 3 rage clicks; / has 1 dead click + 1 explicit quick_back + 1 inferred <3s quick_back (from Nov 30 UTC / Dec 1 CST!)
+  const fTs1 = Date.parse('2026-12-06T11:00:00+08:00');
+  insEv12.run(`e${eid++}`, siteId, 'page_pulse', 'v_6', 's_6', 'https://br.example/pricing', '/pricing', 'clean', 5000, 2200, 0.05, 130, 350, 3, 0, 2, 0, null, JSON.stringify({ err: [{ m: 'TypeError: boom (app.js)', n: 2 }] }), fTs1, fTs1);
+  const fTs2 = Date.parse('2026-12-16T11:00:00+08:00');
+  insEv12.run(`e${eid++}`, siteId, 'page_leave', 'v_16', 's_16', 'https://br.example/', '/', 'clean', 9000, 2100, 0.03, 95, 290, 0, 1, 0, 1, null, null, fTs2, fTs2);
+  // 404 hit
+  insEv12.run(`e${eid++}`, siteId, 'pageview', 'v_10', 's_10', 'https://br.example/old-page', '/old-page', 'clean', null, null, null, null, null, null, null, null, null, 404, null, Date.parse('2026-12-10T11:00:00+08:00'), Date.parse('2026-12-10T11:00:00+08:00'));
+
+  const pastDays = Array.from({ length: 15 }, (_, i) => `2026-12-${String(i + 1).padStart(2, '0')}`);
+  await mod.backfillRollups(db, { days: pastDays, siteIds: [siteId], now });
+
+  // Wrap D1 with an async yield so overlapping Promise.all queries genuinely run in-flight together
+  function createConcurrencyDb(baseDb) {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const calls = [];
+    const tick = () => new Promise((resolve) => setImmediate(resolve));
+    const wrapStmt = (sql, params, stmt) => ({
+      bind(...args) { return wrapStmt(sql, args, stmt.bind(...args)); },
+      async first(col) {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        calls.push({ sql, params: [...params] });
+        try {
+          await tick();
+          return await stmt.first(col);
+        } finally {
+          inFlight--;
+        }
+      },
+      async all() {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        calls.push({ sql, params: [...params] });
+        try {
+          await tick();
+          return await stmt.all();
+        } finally {
+          inFlight--;
+        }
+      },
+      async run() {
+        inFlight++;
+        if (inFlight > maxInFlight) maxInFlight = inFlight;
+        calls.push({ sql, params: [...params] });
+        try {
+          await tick();
+          return await stmt.run();
+        } finally {
+          inFlight--;
+        }
+      },
+    });
+    return {
+      prepare(sql) { return wrapStmt(sql, [], baseDb.prepare(sql)); },
+      get maxInFlight() { return maxInFlight; },
+      reset() { inFlight = 0; maxInFlight = 0; calls.length = 0; },
+      calls,
+    };
+  }
+
+  // 19a. Exact parity between new standalone siteBriefing(30d) and reference full frictionDiagnostics(30d)
+  const p30 = mod.parsePeriod('30d', 'Asia/Shanghai', now);
+  const fullFr = await mod.frictionDiagnostics(db, siteId, p30, []);
+  const refBriefing = await mod.siteBriefing(db, siteMeta, p30, { fr: fullFr });
+
+  const cDb = createConcurrencyDb(db);
+  const actualBriefing = await mod.siteBriefing(cDb, siteMeta, p30);
+  assert.deepEqual(actualBriefing, refBriefing, 'siteBriefing(30d) with briefingFrictionSummary must match full frictionDiagnostics 100%');
+  assert.equal(actualBriefing.friction_summary.errors, 2);
+  assert.equal(actualBriefing.friction_summary.rage, 3);
+  assert.equal(actualBriefing.friction_summary.dead, 1);
+  assert.equal(actualBriefing.friction_summary.quick_backs, 2, 'must include 1 explicit quick_back + 1 inferred <3s cross-month quick_back');
+  assert.equal(actualBriefing.friction_summary.hits_404, 1);
+  assert.equal(actualBriefing.friction_summary.top_page, '/pricing');
+  assert.equal(actualBriefing.friction_summary.top_issue, 'rage_click');
+  assert.equal(actualBriefing.friction_summary.top_404_path, '/old-page');
+
+  // 19b. Concurrency & query hygiene assertions
+  assert.ok(cDb.maxInFlight <= 3, `siteBriefing(30d) peak concurrent D1 queries must be <= 3 (never 6+ burst!), got ${cDb.maxInFlight}`);
+  assert.equal(
+    cDb.calls.filter((c) => /props IS NOT NULL/i.test(c.sql)).length,
+    0,
+    'siteBriefing(30d) must NOT run frictionDiagnostics props LIMIT 4000 scan',
+  );
+  assert.equal(
+    cDb.calls.filter((c) => /webhook_secret IS NOT NULL/i.test(c.sql)).length,
+    1,
+    'overview(compare=true) must query webhook_secret once (skipping prevP)',
+  );
+  for (const call of cDb.calls) {
+    assert.ok(call.params.length <= 100, `D1 100-bind cap exceeded: ${call.params.length}`);
+    assert.ok(maxCompoundSelectTerms(call.sql) <= 5, `D1 5-term compound cap exceeded: ${maxCompoundSelectTerms(call.sql)}`);
+  }
+
+  // 19c. All periods (today, 24h, 7d, 30d, 90d) succeed with bounded concurrency <= 3 & valid schema
+  for (const tok of ['today', '24h', '7d', '30d', '90d']) {
+    cDb.reset();
+    const p = mod.parsePeriod(tok, 'Asia/Shanghai', now);
+    const br = await mod.siteBriefing(cDb, siteMeta, p);
+    assert.equal(br.site_id, siteId, `briefing(${tok}) must return site_id`);
+    assert.ok(br.business_grade && typeof br.grade_score === 'number', `briefing(${tok}) must return grade`);
+    assert.ok(br.bullets?.highlight && br.bullets?.priority_fix && br.bullets?.period_delta, `briefing(${tok}) must include all 3 bullets`);
+    assert.ok(cDb.maxInFlight <= 3, `briefing(${tok}) peak D1 concurrency must be <= 3, got ${cDb.maxInFlight}`);
+    for (const call of cDb.calls) {
+      assert.ok(call.params.length <= 100, `briefing(${tok}) exceeded 100 binds`);
+      assert.ok(maxCompoundSelectTerms(call.sql) <= 5, `briefing(${tok}) exceeded 5 compound terms`);
+    }
+  }
+
+  // 19d. When revenue > 0, Wave 2 (breakdown source + timeseries) is skipped cleanly while highlight is 'revenue'
+  db.sqlite.prepare(
+    "INSERT INTO revenue_events (site_id, order_id, visitor_id, amount, amount_usd, currency, source, ts, created_at) VALUES (?, 'ord_br', 'v_10', 49, 49, 'USD', 'stripe', ?, ?)",
+  ).run(siteId, Date.parse('2026-12-10T12:00:00+08:00'), Date.parse('2026-12-10T12:00:00+08:00'));
+  cDb.reset();
+  const revBr = await mod.siteBriefing(cDb, siteMeta, p30);
+  assert.equal(revBr.bullets.highlight.kind, 'revenue');
+  assert.equal(revBr.revenue_total, 49);
+  assert.equal(
+    cDb.calls.filter((c) => /FROM rollup_source_daily\b/i.test(c.sql)).length,
+    0,
+    'when revenue > 0, siteBriefing must skip redundant Wave-2 source breakdown',
+  );
+
+  // 19e. Cache TTL tiers for briefing
+  assert.deepEqual(mod.ttlForAnalytics('briefing', '30d', now), { freshMs: 60_000, staleMs: 600_000 });
+  assert.deepEqual(mod.ttlForAnalytics('briefing', 'today', now), { freshMs: 30_000, staleMs: 300_000 });
+  assert.deepEqual(mod.ttlForAnalytics('briefing', 'yesterday', now), { freshMs: 300_000, staleMs: 1_800_000 });
+
+  // 19f. Real 70-col schema EXPLAIN QUERY PLAN BEFORE & AFTER ANALYZE for briefing subqueries
+  const expDb = createD1(['202612']);
+  const bulk = expDb.sqlite.prepare(
+    'INSERT INTO events_202612 (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict, duration_ms, lcp_ms, rage_count, http_status, ts, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',
+  );
+  const baseTs = Date.parse('2026-12-01T00:00:00Z');
+  expDb.sqlite.exec('BEGIN');
+  for (let i = 0; i < 6000; i++) {
+    const ev = i % 10 < 5 ? 'ai_judge_use' : i % 10 < 7 ? 'pageview' : i % 10 < 9 ? 'page_leave' : 'page_pulse';
+    const lcp = ev === 'page_leave' && i % 20 === 0 ? 1800 : null;
+    const rage = ev === 'page_pulse' && i % 150 === 0 ? 1 : null;
+    const dur = ev === 'page_leave' ? (i % 40 === 0 ? 1200 : 15000) : null;
+    const st = ev === 'pageview' && i % 300 === 0 ? 404 : 200;
+    const ts = baseTs + i * 100_000;
+    bulk.run(`x${i}`, siteId, ev, `v${i % 300}`, `s${i % 400}`, 'https://br.example/p', 'br.example', `/p${i % 10}`, 'clean', dur, lcp, rage, st, ts, ts);
+  }
+  expDb.sqlite.exec('COMMIT');
+
+  const frLightSql = `
+    SELECT COALESCE(NULLIF(path, ''), '/') AS path,
+           COALESCE(SUM(COALESCE(rage_count, 0)), 0) AS rage,
+           COALESCE(SUM(COALESCE(dead_count, 0)), 0) AS dead,
+           COALESCE(SUM(COALESCE(err_count, 0)), 0) AS errors,
+           COALESCE(SUM(COALESCE(quick_back_count, 0)), 0) AS quick_backs
+    FROM (SELECT path, rage_count, dead_count, err_count, quick_back_count FROM events_202612
+      WHERE site_id = '${siteId}' AND ts >= ${baseTs} AND ts < ${baseTs + 16 * 86_400_000}
+        AND event IN ('page_leave','page_pulse')
+        AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0)
+        AND verdict NOT IN ('bot','crawler'))
+    GROUP BY 1
+  `;
+  const qbLightSql = `
+    SELECT COALESCE(NULLIF(path, ''), '/') AS path, COUNT(*) AS qb
+    FROM (SELECT path FROM events_202612
+      WHERE site_id = '${siteId}' AND ts >= ${baseTs} AND ts < ${baseTs + 16 * 86_400_000}
+        AND event = 'page_leave' AND COALESCE(quick_back_count, 0) = 0 AND duration_ms > 0 AND duration_ms < 3000
+        AND verdict NOT IN ('bot','crawler'))
+    GROUP BY 1
+  `;
+  const vitalsSql = `
+    SELECT hostname, path, lcp_ms, cls, inp_ms, fcp_ms, ttfb_ms
+    FROM (SELECT ts, hostname, path, lcp_ms, cls, inp_ms, fcp_ms, ttfb_ms FROM events_202612
+      WHERE site_id = '${siteId}' AND ts >= ${baseTs} AND ts < ${baseTs + 16 * 86_400_000}
+        AND event IN ('page_leave','page_pulse')
+        AND (lcp_ms IS NOT NULL OR cls IS NOT NULL OR inp_ms IS NOT NULL OR fcp_ms IS NOT NULL OR ttfb_ms IS NOT NULL)
+        AND verdict NOT IN ('bot','crawler'))
+    ORDER BY ts DESC LIMIT 5000
+  `;
+  const p404Sql = `
+    SELECT path, hostname, COUNT(*) AS pv, COUNT(DISTINCT visitor_id) AS uv
+    FROM (SELECT hostname, path, visitor_id, verdict, referrer FROM events_202612
+      WHERE site_id = '${siteId}' AND ts >= ${baseTs} AND ts < ${baseTs + 16 * 86_400_000}
+        AND (http_status = 404 OR event = '404'))
+    GROUP BY hostname, path ORDER BY pv DESC LIMIT 5
+  `;
+  for (const stage of ['BEFORE ANALYZE', 'AFTER ANALYZE']) {
+    if (stage === 'AFTER ANALYZE') expDb.sqlite.exec('ANALYZE');
+    const frPlan = expDb.sqlite.prepare(`EXPLAIN QUERY PLAN ${frLightSql}`).all().map((r) => r.detail).join(' | ');
+    assert.match(frPlan, /COVERING INDEX idx_ev202612_friction/i, `${stage}: frLight must hit COVERING INDEX idx_ev202612_friction, got: ${frPlan}`);
+    const qbPlan = expDb.sqlite.prepare(`EXPLAIN QUERY PLAN ${qbLightSql}`).all().map((r) => r.detail).join(' | ');
+    assert.match(qbPlan, /SEARCH events_202612 USING INDEX idx_ev202612_site_ev_ts/i, `${stage}: qbLight must hit idx_ev202612_site_ev_ts, got: ${qbPlan}`);
+    const vtPlan = expDb.sqlite.prepare(`EXPLAIN QUERY PLAN ${vitalsSql}`).all().map((r) => r.detail).join(' | ');
+    assert.match(vtPlan, /COVERING INDEX idx_ev202612_vitals/i, `${stage}: vitals must hit COVERING INDEX idx_ev202612_vitals, got: ${vtPlan}`);
+    const p404Plan = expDb.sqlite.prepare(`EXPLAIN QUERY PLAN ${p404Sql}`).all().map((r) => r.detail).join(' | ');
+    assert.match(p404Plan, /COVERING INDEX idx_ev202612_404/i, `${stage}: page_404 must hit COVERING INDEX idx_ev202612_404, got: ${p404Plan}`);
+    for (const [n, p] of [['fr', frPlan], ['qb', qbPlan], ['vt', vtPlan], ['404', p404Plan]]) {
+      assert.doesNotMatch(p, /\bSCAN events_202612\b/i, `${stage} ${n}: must NEVER SCAN events_202612`);
+    }
+  }
+});

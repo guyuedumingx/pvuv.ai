@@ -105,6 +105,12 @@ export function ttlForAnalytics(resource: string, periodToken: string | null | u
   if (resource === 'street-summary' || resource === 'sites-summary' || resource === 'ranking') {
     return { freshMs: 25_000, staleMs: 5 * 60_000 };
   }
+  if (resource === 'briefing') {
+    const p = (periodToken ?? '30d').trim().toLowerCase();
+    if (p !== 'today' && p !== '24h') {
+      return { freshMs: 60_000, staleMs: 10 * 60_000 };
+    }
+  }
   return { freshMs: 30_000, staleMs: 5 * 60_000 };
 }
 
