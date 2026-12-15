@@ -18,7 +18,7 @@ import {
   localYMD, localMidnightUtc, localDaySpan, localDaySpansInRange,
   addDays, weekdayMon0, dayStr, tzOffsetMs, safeTimezone, type LocalDaySpan,
 } from '../../../shared/tz';
-import { monthSuffix, ensureEventColumns, RESERVED_EVENTS_SQL } from '../../../shared/events';
+import { monthSuffix, ensureEventColumns, RESERVED_EVENTS_SQL, unionAllBalanced } from '../../../shared/events';
 import { sessionEngagedDurationSql, sessionVisitDurationSql } from '../../../shared/ids';
 import { CONFIG } from '../../../shared/config.gen';
 import { canonicalSource } from '../../../shared/source';
@@ -233,7 +233,7 @@ export async function eventTables(db: D1Database, startTs: number, endTs: number
 export function unionOver(tables: string[], cols: string, siteId: string, startTs: number, endTs: number, extra = '', extraBinds: unknown[] = []):
   { sql: string; binds: unknown[] } {
   const parts = tables.map((t) => `SELECT ${cols} FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ?${extra ? ` AND ${extra}` : ''}`);
-  return { sql: parts.join(' UNION ALL '), binds: tables.flatMap(() => [siteId, startTs, endTs, ...extraBinds]) };
+  return { sql: unionAllBalanced(parts), binds: tables.flatMap(() => [siteId, startTs, endTs, ...extraBinds]) };
 }
 
 // ---------------------------------------------------------------------------
@@ -954,7 +954,7 @@ export async function sitesSummary(
                 COALESCE(SUM(verdict = 'suspect'), 0) AS suspect_count,
                 COALESCE(SUM(verdict = 'bot'), 0) AS bot_count,
                 COALESCE(SUM(verdict = 'crawler'), 0) AS crawler_count
-              FROM (${unionParts.join(' UNION ALL ')})
+              FROM (${unionAllBalanced(unionParts)})
               GROUP BY site_id
             `).bind(...unionBinds).all<SiteSummary>();
             for (const r of rows.results) addSummary(out, r);
@@ -999,7 +999,7 @@ export async function sitesSummary(
                 COALESCE(SUM(verdict = 'suspect'), 0) AS suspect_count,
                 COALESCE(SUM(verdict = 'bot'), 0) AS bot_count,
                 COALESCE(SUM(verdict = 'crawler'), 0) AS crawler_count
-              FROM (${unionParts.join(' UNION ALL ')})
+              FROM (${unionAllBalanced(unionParts)})
               GROUP BY site_id, local_day
             `).bind(...unionBinds).all<SiteSummary & { local_day: string | null }>();
             for (const r of rows.results) {
@@ -3145,7 +3145,7 @@ export async function conversionTiming(db: D1Database, siteId: string, period: P
       AND e.ts >= s.started_at`);
   const binds = tables.flatMap(() => [siteId, period.startTs, period.endTs]);
   const res = await db.prepare(`
-    SELECT delta FROM (${parts.join(' UNION ALL ')})
+    SELECT delta FROM (${unionAllBalanced(parts)})
     ORDER BY ts DESC LIMIT ?
   `).bind(...binds, CTIT_SAMPLE_LIMIT).all<{ delta: number }>();
 
@@ -3379,7 +3379,7 @@ export async function visitorsList(
       MAX(country) AS country, MAX(device_type) AS device_type,
       MAX(browser) AS browser, MAX(os) AS os,
       COALESCE(SUM(event NOT IN ('pageview','page_leave','page_pulse','outbound_click','identify')), 0) AS goals
-    FROM (${parts.join(' UNION ALL ')})
+    FROM (${unionAllBalanced(parts)})
     GROUP BY visitor_id
     HAVING pv > 0${verdictCond}
     ORDER BY last_ts DESC LIMIT ?
@@ -3710,7 +3710,7 @@ export async function ranking(
                 COALESCE(SUM(verdict NOT IN ('bot','crawler')), 0) AS clean_pv,
                 COALESCE(SUM(verdict IN ('bot','crawler')), 0) AS invalid_pv,
                 COUNT(DISTINCT session_id) AS sessions
-              FROM (${unionParts.join(' UNION ALL ')})
+              FROM (${unionAllBalanced(unionParts)})
               GROUP BY site_id, local_day
             `).bind(...unionBinds).all<{
               site_id: string; local_day: string | null; pv: number; clean_pv: number; invalid_pv: number; sessions: number;

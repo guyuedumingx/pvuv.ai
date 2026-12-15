@@ -33,7 +33,7 @@
 import type { Env } from './index';
 import { CONFIG } from '../../../shared/config.gen';
 import { FLAG } from '../../../shared/flags';
-import { monthSuffix, eventsTableName } from '../../../shared/events';
+import { monthSuffix, eventsTableName, unionAllBalanced } from '../../../shared/events';
 import { localYMD, localDaySpan, addDays, safeTimezone } from '../../../shared/tz';
 import { SESSION_IDLE_MS } from '../../../shared/ids';
 import { existingEventTables, rollupSiteDay } from './rollup';
@@ -266,7 +266,7 @@ function unionOver(tables: string[], cols: string, startTs: number, endTs: numbe
   // window once per site instead.
   const parts = tables.map((t) =>
     `SELECT ${cols} FROM ${t} WHERE site_id IN (SELECT site_id FROM sites) AND ts > ? AND ts <= ?${extra ? ` AND ${extra}` : ''}`);
-  return { sql: `(${parts.join(' UNION ALL ')})`, binds: tables.flatMap(() => [startTs, endTs]) };
+  return { sql: `(${unionAllBalanced(parts)})`, binds: tables.flatMap(() => [startTs, endTs]) };
 }
 
 async function readWm(db: D1Database, key: string): Promise<number | null> {

@@ -24,7 +24,7 @@
  *  9. Hard row cap (`LIMIT <= 200`), SQL length cap (4,000 chars), and execution timeout.
  */
 
-import { ensureEventColumns } from '../../../shared/events';
+import { ensureEventColumns, unionAllBalanced } from '../../../shared/events';
 import { ApiError } from './queries';
 
 const MAX_SQL_LEN = 4000;
@@ -450,9 +450,9 @@ export function buildScopedReadonlySql(
           binds: [],
         });
       } else {
-        const unionSql = activePartitions
-          .map((pt) => `SELECT ${CANONICAL_EVENT_COLUMNS} FROM ${pt} WHERE site_id = ?`)
-          .join(' UNION ALL ');
+        const unionSql = unionAllBalanced(
+          activePartitions.map((pt) => `SELECT ${CANONICAL_EVENT_COLUMNS} FROM ${pt} WHERE site_id = ?`),
+        );
         replacements.set(tokIdx, {
           sql: `(${unionSql})${aliasSuffix}`,
           binds: activePartitions.map(() => siteId),

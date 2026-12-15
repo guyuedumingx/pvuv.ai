@@ -386,3 +386,28 @@ export function eventInsertSQL(suffix: string): string {
 export function eventRowValues(row: EventRow): unknown[] {
   return EVENT_COLUMNS.map((c) => row[c] ?? null);
 }
+
+/**
+ * Cloudflare D1 compiles SQLite with SQLITE_MAX_COMPOUND_SELECT = 5
+ * (empirically verified: 5 UNION ALL arms succeed; >= 6 fail with code 7500
+ * "too many terms in compound SELECT").
+ *
+ * Joins `parts` with `UNION ALL` in a balanced subquery tree so no single
+ * compound SELECT ever exceeds `maxTerms` arms while preserving column names
+ * and left-to-right `?` bind order. For `parts.length <= maxTerms` (the
+ * common 1–5 partition case), emits the exact flat `parts.join(' UNION ALL ')`
+ * with zero extra subquery overhead.
+ */
+export const D1_MAX_COMPOUND_SELECT = 5;
+
+export function unionAllBalanced(parts: readonly string[], maxTerms = D1_MAX_COMPOUND_SELECT): string {
+  if (parts.length === 0) throw new Error('unionAllBalanced requires at least 1 SELECT part');
+  const cap = Math.max(2, Math.floor(maxTerms));
+  if (parts.length <= cap) return parts.join(' UNION ALL ');
+  const next: string[] = [];
+  for (let i = 0; i < parts.length; i += cap) {
+    const chunk = parts.slice(i, i + cap);
+    next.push(chunk.length === 1 ? chunk[0] : `SELECT * FROM (${chunk.join(' UNION ALL ')})`);
+  }
+  return unionAllBalanced(next, cap);
+}
