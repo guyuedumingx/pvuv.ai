@@ -4002,8 +4002,9 @@ export async function growth(
     const y = localYMD(minSess.ts, tz);
     candidates.push(dayStr(y.y, y.m0, y.d));
   }
-  if (!candidates.length && siteRow?.created_at) {
-    const y = localYMD(siteRow.created_at, tz);
+  const createdMs = parseCreatedAtMs(siteRow?.created_at);
+  if (!candidates.length && createdMs != null) {
+    const y = localYMD(createdMs, tz);
     candidates.push(dayStr(y.y, y.m0, y.d));
   }
   candidates.sort();
@@ -4073,42 +4074,52 @@ export async function growth(
     c.pv[idx] += r.pv;
   }
 
-  // Live sessions fallback for today AND any days in range not yet present in rollup_source_daily
-  const missingDays = days.filter((d) => d === todayStr || !rollupDays.has(d));
-  if (missingDays.length > 0) {
-    const mStart = parseDay(missingDays[0]);
-    const mEnd = parseDay(missingDays[missingDays.length - 1]);
-    const mEndNext = addDays(mEnd.y, mEnd.m0, mEnd.d, 1);
-    const liveStart = localMidnightUtc(tz, mStart.y, mStart.m0, mStart.d);
-    const liveEnd = localMidnightUtc(tz, mEndNext.y, mEndNext.m0, mEndNext.d);
-    const missingSet = new Set(missingDays);
+  // Live sessions fallback for today AND any past days not yet present in
+  // rollup_source_daily: prune pre-creation empty days, split into tight
+  // contiguous runs (never bridging across already rolled-up days!), and
+  // aggregate in SQL by (local_day, source) so high-volume sites never hit a
+  // raw LIMIT truncation that drops today's data to 0.
+  const missingPastSpans: LocalDaySpan[] = [];
+  let todaySpan: LocalDaySpan | null = null;
+  for (const d of days) {
+    if (d === todayStr) {
+      todaySpan = localDaySpan(tz, todayYmd.y, todayYmd.m0, todayYmd.d);
+    } else if (!rollupDays.has(d)) {
+      const pd = parseDay(d);
+      missingPastSpans.push(localDaySpan(tz, pd.y, pd.m0, pd.d));
+    }
+  }
+  const liveRuns = await resolveContiguousLiveRuns(db, siteId, missingPastSpans, todaySpan);
+  const GROWTH_RUN_SPAN_CHUNK = 60;
+  for (const run of liveRuns) {
+    for (let i = 0; i < run.spans.length; i += GROWTH_RUN_SPAN_CHUNK) {
+      const chunkSpans = run.spans.slice(i, i + GROWTH_RUN_SPAN_CHUNK);
+      const chunkStart = chunkSpans[0].startTs;
+      const chunkEnd = chunkSpans[chunkSpans.length - 1].endTs;
+      const dayCase = buildLocalDayCaseSql(chunkSpans, 'started_at');
+      const liveRows = await db.prepare(`
+        SELECT ${dayCase} AS local_day,
+               COALESCE(source, '(direct)') AS source,
+               COUNT(DISTINCT visitor_id) AS uv,
+               COALESCE(SUM(CASE WHEN COALESCE(pageviews, 0) > 0 THEN pageviews ELSE 1 END), 0) AS pv,
+               MIN(started_at) AS first_ts
+        FROM sessions
+        WHERE site_id = ? AND started_at >= ? AND started_at < ? AND verdict NOT IN ('bot','crawler')
+        GROUP BY local_day, COALESCE(source, '(direct)')
+      `).bind(siteId, chunkStart, chunkEnd).all<{
+        local_day: string | null; source: string; uv: number; pv: number; first_ts: number | null;
+      }>();
 
-    const sessRows = await db.prepare(`
-      SELECT source, visitor_id, pageviews, started_at
-      FROM sessions
-      WHERE site_id = ? AND started_at >= ? AND started_at < ? AND verdict NOT IN ('bot','crawler')
-      ORDER BY started_at ASC
-      LIMIT 25000
-    `).bind(siteId, liveStart, liveEnd).all<{ source: string | null; visitor_id: string; pageviews: number; started_at: number }>();
-
-    // Track distinct visitors per (day, canonical source)
-    const seen = new Map<string, Set<string>>();
-    for (const s of sessRows.results) {
-      const y = localYMD(s.started_at, tz);
-      const d = dayStr(y.y, y.m0, y.d);
-      if (!missingSet.has(d)) continue;
-      const idx = dayIndex.get(d);
-      if (idx === undefined) continue;
-      const key = normSource(s.source);
-      const c = ensureChan(key);
-      if (c.firstTs == null || s.started_at < c.firstTs) c.firstTs = s.started_at;
-      c.pv[idx] += Math.max(s.pageviews || 0, 1);
-      const dk = `${d}\0${key}`;
-      let set = seen.get(dk);
-      if (!set) { set = new Set(); seen.set(dk, set); }
-      if (!set.has(s.visitor_id)) {
-        set.add(s.visitor_id);
-        c.uv[idx] += 1;
+      for (const r of liveRows.results) {
+        if (!r.local_day) continue;
+        if (r.local_day !== todayStr && rollupDays.has(r.local_day)) continue;
+        const idx = dayIndex.get(r.local_day);
+        if (idx === undefined) continue;
+        const key = normSource(r.source);
+        const c = ensureChan(key);
+        if (r.first_ts != null && (c.firstTs == null || r.first_ts < c.firstTs)) c.firstTs = r.first_ts;
+        c.pv[idx] += r.pv || 0;
+        c.uv[idx] += r.uv || 0;
       }
     }
   }

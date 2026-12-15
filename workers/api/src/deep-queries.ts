@@ -665,15 +665,25 @@ function coalesceCalendarDays(sortedDays: readonly string[]): Array<{ start: str
   return ranges;
 }
 
+const ISO_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_CONV_CTE_BINDS = 65; // leaves >=35 binds below D1's 100-bind hard limit for vis_win/rev_v/filters
+
+function isMissingRevenueTableErr(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err ?? '');
+  return /no such table\b.*revenue_events/i.test(msg);
+}
+
 /**
  * Hybrid `conv_v` CTE for `retentionCohorts`:
  * Reads completed conversion-verified past days from compact `visitor_daily`
  * (where `SUM(visitor_daily.conversions) === rollup_site_daily.conversions`)
  * and scans `events_YYYYMM` ONLY for today and any unverified contiguous runs
  * (using partial covering index `idx_evYYYYMM_conv` and `unionAllBalanced`).
- * Eliminates 1M+ wide-row 30d event scans while staying 100% semantically
- * identical to raw `events_YYYYMM` (including midnight-crossing conversions and
- * >31d partial-backfill safety).
+ *
+ * Uses ALL verified days (including verified 0-conversion days) when collapsing
+ * calendar ranges AND inlines strictly validated YYYY-MM-DD literals so sparse
+ * 90d/this_year/730d queries fold into 1 range with only 1 bind (never exceeding
+ * D1's 100-variable cap).
  */
 async function buildRetentionConvCte(
   db: D1Database,
@@ -685,8 +695,13 @@ async function buildRetentionConvCte(
     if (tables.length === 0) {
       return { cteSql: 'conv_v AS (SELECT NULL AS visitor_id, 0 AS cv WHERE 0),', binds: [] };
     }
-    const arms = tables.map(
-      (t) => `SELECT visitor_id FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`,
+    const inlineTs = tables.length * 3 > MAX_CONV_CTE_BINDS;
+    const lo = Math.trunc(period.startTs);
+    const hi = Math.trunc(period.endTs);
+    const arms = tables.map((t) =>
+      inlineTs
+        ? `SELECT visitor_id FROM ${t} WHERE site_id = ? AND ts >= ${lo} AND ts < ${hi} AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`
+        : `SELECT visitor_id FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`,
     );
     return {
       cteSql: `conv_v AS (
@@ -694,7 +709,9 @@ async function buildRetentionConvCte(
         FROM (${unionAllBalanced(arms)})
         GROUP BY visitor_id
       ),`,
-      binds: tables.flatMap(() => [siteId, period.startTs, period.endTs]),
+      binds: inlineTs
+        ? tables.map(() => siteId)
+        : tables.flatMap(() => [siteId, period.startTs, period.endTs]),
     };
   };
 
@@ -723,13 +740,14 @@ async function buildRetentionConvCte(
 
   const vdSumByDay = new Map(vdRows.map((r) => [r.day, r.conversions || 0]));
   const verifiedDays = new Set<string>();
-  const vdPositiveDays: string[] = [];
+  let hasVerifiedPositive = false;
   for (const r of rollRows) {
+    if (!ISO_DAY_RE.test(r.day)) continue;
     const expected = r.conversions || 0;
     const actual = vdSumByDay.get(r.day) ?? 0;
     if (actual === expected) {
       verifiedDays.add(r.day);
-      if (expected > 0) vdPositiveDays.push(r.day);
+      if (expected > 0) hasVerifiedPositive = true;
     }
   }
 
@@ -742,35 +760,61 @@ async function buildRetentionConvCte(
   const convArms: string[] = [];
   const convBinds: unknown[] = [];
 
-  if (vdPositiveDays.length > 0) {
-    vdPositiveDays.sort();
-    const ranges = coalesceCalendarDays(vdPositiveDays);
+  if (hasVerifiedPositive) {
+    // Collapse ALL verified days (including verified 0-conversion days, which
+    // hold 0 rows with conversions > 0 in visitor_daily) so sparse 90d/this_year
+    // conversion calendars fold into 1 contiguous range with strictly 1 bind.
+    const sortedVerified = [...verifiedDays].sort();
+    const ranges = coalesceCalendarDays(sortedVerified);
     const minDay = ranges[0].start;
     const maxDay = ranges[ranges.length - 1].end;
     if (ranges.length === 1) {
       convArms.push(
-        'SELECT visitor_id, SUM(conversions) AS cv FROM visitor_daily WHERE site_id = ? AND day >= ? AND day <= ? AND conversions > 0 GROUP BY visitor_id',
+        `SELECT visitor_id, SUM(conversions) AS cv FROM visitor_daily WHERE site_id = ? AND day >= '${minDay}' AND day <= '${maxDay}' AND conversions > 0 GROUP BY visitor_id`,
       );
-      convBinds.push(siteId, minDay, maxDay);
+      convBinds.push(siteId);
     } else {
-      const orClause = ranges.map(() => '(day >= ? AND day <= ?)').join(' OR ');
+      const orClause = ranges.map((rg) => `(day >= '${rg.start}' AND day <= '${rg.end}')`).join(' OR ');
       convArms.push(
-        `SELECT visitor_id, SUM(conversions) AS cv FROM visitor_daily WHERE site_id = ? AND day >= ? AND day <= ? AND conversions > 0 AND (${orClause}) GROUP BY visitor_id`,
+        `SELECT visitor_id, SUM(conversions) AS cv FROM visitor_daily WHERE site_id = ? AND day >= '${minDay}' AND day <= '${maxDay}' AND conversions > 0 AND (${orClause}) GROUP BY visitor_id`,
       );
-      convBinds.push(siteId, minDay, maxDay, ...ranges.flatMap((rg) => [rg.start, rg.end]));
+      convBinds.push(siteId);
     }
   }
 
   const missingPast = recentPastSpans(period, split.pastStart, split.pastEnd)
     .filter((sp) => !verifiedDays.has(sp.day));
   const liveRuns = await resolveContiguousLiveRuns(db, siteId, missingPast, split.today);
+  const livePairs: Array<{ table: string; startTs: number; endTs: number }> = [];
   for (const run of liveRuns) {
     const runTables = await eventTables(db, run.startTs, run.endTs);
     for (const t of runTables) {
+      livePairs.push({ table: t, startTs: run.startTs, endTs: run.endTs });
+    }
+  }
+
+  // Hard D1 bind-budget guard: if shattered live runs would exceed our safe
+  // bind budget (65, leaving >=35 binds below D1's 100-bind hard limit), fall
+  // back cleanly to bounded rawFallback (or inline integer timestamps if needed).
+  if (convBinds.length + livePairs.length * 3 > MAX_CONV_CTE_BINDS) {
+    if (convBinds.length + livePairs.length <= MAX_CONV_CTE_BINDS) {
+      for (const lp of livePairs) {
+        const lo = Math.trunc(lp.startTs);
+        const hi = Math.trunc(lp.endTs);
+        convArms.push(
+          `SELECT visitor_id, COUNT(*) AS cv FROM ${lp.table} WHERE site_id = ? AND ts >= ${lo} AND ts < ${hi} AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL}) GROUP BY visitor_id`,
+        );
+        convBinds.push(siteId);
+      }
+    } else {
+      return rawFallback();
+    }
+  } else {
+    for (const lp of livePairs) {
       convArms.push(
-        `SELECT visitor_id, COUNT(*) AS cv FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL}) GROUP BY visitor_id`,
+        `SELECT visitor_id, COUNT(*) AS cv FROM ${lp.table} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL}) GROUP BY visitor_id`,
       );
-      convBinds.push(siteId, run.startTs, run.endTs);
+      convBinds.push(siteId, lp.startTs, lp.endTs);
     }
   }
 
@@ -993,7 +1037,8 @@ export async function retentionCohorts(
       .bind(...baseSegBinds, siteId, period.startTs, period.endTs, period.startTs, siteId, ...filterBinds)
       .all<SegRow>();
     segRows = res.results;
-  } catch {
+  } catch (err) {
+    if (!isMissingRevenueTableErr(err)) throw err;
     const res = await db.prepare(buildSegSql(false))
       .bind(...baseSegBinds, period.startTs, siteId, ...filterBinds)
       .all<SegRow>();

@@ -624,23 +624,29 @@ test('7. P1-1/P1-2/P2-3/P2-1 regressions: sequential DDL, consumer existing-tabl
     },
   };
 
-  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']));
+  const t0 = Date.parse('2026-12-15T12:00:00Z');
+  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']), { now: t0 });
   assert.equal(batchCalls, 0, 'ensurePartitionSchema must NOT batch CREATE INDEX statements');
   assert.equal(createIdxCalls, 5, 'first run attempts only the 5 missing indexes');
   const after1 = new Set(db.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events_202612'").all().map((r) => r.name));
   assert.equal(after1.has('idx_ev202612_pv_agg'), true, 'succeeding indexes commit independently');
   assert.equal(after1.has('idx_ev202612_pv_flags'), false, 'failed index stayed absent until next run');
 
-  // Second run creates ONLY the 1 remaining missing index
+  // Within 6h cooldown: throttled (0 CREATE INDEX attempts so hourly :05 ticks don't thrash)
   createIdxCalls = 0;
-  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']));
-  assert.equal(createIdxCalls, 1, 'second run creates only the 1 still-missing index');
+  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']), { now: t0 + 3_600_000 });
+  assert.equal(createIdxCalls, 0, 'within 6h cooldown, ensurePartitionSchema skips retrying failed partition');
+
+  // After 6h cooldown expires: creates ONLY the 1 remaining missing index
+  createIdxCalls = 0;
+  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']), { now: t0 + 6 * 3_600_000 + 1000 });
+  assert.equal(createIdxCalls, 1, 'post-cooldown run creates only the 1 still-missing index');
   const after2 = new Set(db.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='events_202612'").all().map((r) => r.name));
   assert.equal(after2.has('idx_ev202612_pv_flags'), true);
 
   // Third run is a 0-DDL no-op
   createIdxCalls = 0;
-  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']));
+  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']), { now: t0 + 7 * 3_600_000 });
   assert.equal(createIdxCalls, 0, 'already-indexed partition issues 0 CREATE INDEX statements');
 
   // --- P1-1b: ensureConsumerPartition skips bulk DDL batch on existing partition, runs full DDL on brand-new partition ---

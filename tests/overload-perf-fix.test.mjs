@@ -38,7 +38,8 @@ export { default as apiWorker } from ${JSON.stringify(path.resolve('workers/api/
 export { default as consoleWorker } from ${JSON.stringify(path.resolve('workers/console/src/index.ts'))};
 export { default as consumerWorker, coalesceConsumerBatch } from ${JSON.stringify(path.resolve('workers/consumer/src/index.ts'))};
 export {
-  runHourlyRollup, backfillRollups, backfillV33RollupsOnce, backfillVisitorDailyConvOnce, selectRollupDaysForSite,
+  runHourlyRollup, backfillRollups, backfillV33RollupsOnce, backfillVisitorDailyConvOnce,
+  ensurePartitionSchema, INDEX_FAIL_COOLDOWN_MS, selectRollupDaysForSite,
 } from ${JSON.stringify(path.resolve('workers/cron/src/rollup.ts'))};
 export {
   runDailyBatch, isDailyBatchStale, shouldRunStaleDailyBatch, HEAL_COOLDOWN_MS,
@@ -69,10 +70,17 @@ function createD1(extraMonths = ['202612'], opts = {}) {
   }
   const executedSql = [];
   const executedCalls = [];
+  const D1_MAX_BINDS = 100;
+  function checkBinds(sql, params) {
+    if (params.length > D1_MAX_BINDS) {
+      throw new Error(`D1_ERROR: too many SQL variables (${params.length} > ${D1_MAX_BINDS}) in: ${sql.slice(0, 120)}`);
+    }
+  }
   function wrap(sql, params = []) {
     return {
       bind(...args) { return wrap(sql, args); },
       async first(col) {
+        checkBinds(sql, params);
         executedSql.push(sql);
         executedCalls.push({ sql, params: [...params] });
         const row = sqlite.prepare(sql).get(...params);
@@ -80,17 +88,20 @@ function createD1(extraMonths = ['202612'], opts = {}) {
         return col ? row[col] : row;
       },
       async all() {
+        checkBinds(sql, params);
         executedSql.push(sql);
         executedCalls.push({ sql, params: [...params] });
         return { results: sqlite.prepare(sql).all(...params), success: true };
       },
       async run() {
+        checkBinds(sql, params);
         executedSql.push(sql);
         executedCalls.push({ sql, params: [...params] });
         const r = sqlite.prepare(sql).run(...params);
         return { success: true, meta: { changes: Number(r.changes ?? 0) } };
       },
       _exec() {
+        checkBinds(sql, params);
         executedSql.push(sql);
         executedCalls.push({ sql, params: [...params] });
         const stmt = sqlite.prepare(sql);
@@ -1681,4 +1692,427 @@ test('13. PR #15 Test D: build:sdk auto-syncs workers/console/public/f.js (SHA-2
   assert.match(wranglerToml, /\[build\][\s\S]*verify:console-assets/, 'workers/console/wrangler.toml must run verify:console-assets in [build]');
   const gitignore = fs.readFileSync(path.join(repoRoot, '.gitignore'), 'utf8');
   assert.match(gitignore, /^workers\/console\/public\/f\.js$/m, '.gitignore must keep workers/console/public/f.js ignored');
+});
+
+// ============================================================================
+// 14. PR #15 P1-1: 90d / this_year sparse conversions stay <= 100 binds,
+//     preserve real revenue, and narrow catch never swallows non-table errors
+// ============================================================================
+test('14. PR #15 P1-1: 90d & this_year sparse verified conversions stay well under D1 100-bind limit, preserve revenue, and narrow catch rethrows non-table errors', async () => {
+  mod.resetPartitionCacheForTests();
+  const db = createD1(['202605', '202606', '202608', '202609', '202610', '202611', '202612']);
+  const siteId = 'sparseSite';
+  const now = Date.parse('2026-12-16T12:00:00Z');
+  db.sqlite.prepare(
+    "INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES (?, 'admin', 'Sparse SaaS', '[\"sparse.example\"]', 'UTC', 'active', ?)",
+  ).run(siteId, Date.parse('2026-01-01T00:00:00Z'));
+
+  // Seed 229 continuous verified days (2026-05-01..2026-12-15) with sparse conversions
+  // every 2nd day in the last 90d (45 non-adjacent days!) and every 3rd day across
+  // May..Sep (total >90 non-adjacent conversion days!). Previously this generated 174+
+  // SQL bind variables and crashed D1 or silently zeroed out $250 revenue!
+  const insRoll = db.sqlite.prepare(
+    'INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions, clean_count, conversions, rollup_version) VALUES (?, ?, 5, 1, 1, 5, ?, 3)',
+  );
+  const insVd = db.sqlite.prepare(
+    'INSERT INTO visitor_daily (site_id, day, visitor_id, sessions, pageviews, conversions) VALUES (?, ?, ?, 1, 1, ?)',
+  );
+  const insSess = db.sqlite.prepare(
+    "INSERT INTO sessions (session_id, site_id, visitor_id, entry_page, pageviews, duration_ms, is_bounce, channel, verdict, started_at, last_active_at) VALUES (?, ?, ?, '/', 1, 10000, 0, 'organic_search', 'clean', ?, ?)",
+  );
+
+  // Single active period visitor on Dec 14 with $250 real revenue + sparse conversions across the year
+  const dec14Ts = Date.parse('2026-12-14T10:00:00Z');
+  db.sqlite.prepare(
+    "INSERT INTO visitor_profiles (site_id, visitor_id, first_seen, last_seen, events_count, sessions_count, verdict) VALUES (?, 'v_buyer', ?, ?, 1, 1, 'clean')",
+  ).run(siteId, dec14Ts, dec14Ts);
+  insSess.run('s_buyer', siteId, 'v_buyer', dec14Ts, dec14Ts + 10000);
+  db.sqlite.prepare(
+    "INSERT INTO revenue_events (site_id, order_id, visitor_id, amount, amount_usd, currency, source, ts, created_at) VALUES (?, 'ord_250', 'v_buyer', 250, 250, 'USD', 'stripe', ?, ?)",
+  ).run(siteId, dec14Ts, dec14Ts);
+
+  const startMs = Date.parse('2026-05-01T00:00:00Z');
+  const endMs = Date.parse('2026-12-15T00:00:00Z');
+  const sep17Ms = Date.parse('2026-09-17T00:00:00Z');
+  let expected90dConv = 0;
+  let expectedYearConv = 0;
+  let dayIdx = 0;
+  for (let ms = startMs; ms <= endMs; ms += 86_400_000, dayIdx++) {
+    const day = new Date(ms).toISOString().slice(0, 10);
+    const hasConv = ms >= sep17Ms ? (dayIdx % 2 === 0) : (dayIdx % 3 === 0);
+    const conv = hasConv ? 1 : 0;
+    insRoll.run(siteId, day, conv);
+    if (conv > 0) {
+      insVd.run(siteId, day, 'v_buyer', conv);
+      expectedYearConv += conv;
+      if (ms >= sep17Ms) expected90dConv += conv;
+    }
+  }
+  assert.ok(expected90dConv >= 41, `fixture must have >=41 non-adjacent conversion days in 90d, got ${expected90dConv}`);
+  assert.ok(expectedYearConv >= 77, `fixture must have >=77 non-adjacent conversion days in this_year, got ${expectedYearConv}`);
+
+  // 14a. 90d sparse verified query under strict D1 maxBinds=100 guard
+  db.executedCalls.length = 0;
+  const ret90 = await mod.retentionCohorts(db, siteId, mod.parsePeriod('90d', 'UTC', now));
+  const seg90New = ret90.segments.find((s) => s.segment === 'new');
+  assert.equal(seg90New.conversions, expected90dConv, '90d sparse conversions must match exact verified count');
+  assert.equal(seg90New.revenue_usd, 250, '90d sparse query must NEVER silently zero $250 real revenue');
+  const maxBinds90 = Math.max(...db.executedCalls.map((c) => c.params.length));
+  assert.ok(maxBinds90 <= 25, `90d verified sparse query should collapse into 1 range with <=25 binds, got ${maxBinds90}`);
+
+  // 14b. this_year sparse verified query (77+ non-adjacent days) under strict D1 maxBinds=100 guard
+  db.executedCalls.length = 0;
+  const retYear = await mod.retentionCohorts(db, siteId, mod.parsePeriod('this_year', 'UTC', now));
+  const segYearNew = retYear.segments.find((s) => s.segment === 'new');
+  assert.equal(segYearNew.conversions, expectedYearConv, 'this_year sparse conversions must match exact verified count');
+  assert.equal(segYearNew.revenue_usd, 250, 'this_year sparse query must preserve $250 real revenue');
+  const maxBindsYear = Math.max(...db.executedCalls.map((c) => c.params.length));
+  assert.ok(maxBindsYear <= 25, `this_year verified sparse query should collapse into 1 range with <=25 binds, got ${maxBindsYear}`);
+
+  // 14c. Narrow catch in retentionCohorts: non-table error MUST be rethrown (never swallowed to $0 revenue!)
+  const overloadDb = {
+    prepare(sql) {
+      const inner = db.prepare(sql);
+      const wrap = (stmt) => ({
+        bind(...args) { return wrap(stmt.bind(...args)); },
+        first(c) { return stmt.first(c); },
+        run() { return stmt.run(); },
+        async all() {
+          if (/FROM\s+revenue_events/i.test(sql)) {
+            throw new Error('D1_ERROR: database overloaded');
+          }
+          return stmt.all();
+        },
+      });
+      return wrap(inner);
+    },
+  };
+  await assert.rejects(
+    () => mod.retentionCohorts(overloadDb, siteId, mod.parsePeriod('90d', 'UTC', now)),
+    /database overloaded/,
+    'retentionCohorts must rethrow D1 overload errors instead of swallowing them to $0 revenue',
+  );
+
+  // Genuine missing revenue_events table (pre-0023) still degrades gracefully
+  const noRevDb = createD1(['202612']);
+  noRevDb.sqlite.exec('DROP TABLE revenue_events');
+  noRevDb.sqlite.prepare(
+    "INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES ('pre23', 'admin', 'Pre23', '[\"p.example\"]', 'UTC', 'active', ?)",
+  ).run(dec14Ts - 86_400_000);
+  noRevDb.sqlite.prepare(
+    "INSERT INTO sessions (session_id, site_id, visitor_id, entry_page, pageviews, duration_ms, is_bounce, channel, verdict, started_at, last_active_at) VALUES ('sp1', 'pre23', 'vp1', '/', 1, 5000, 0, 'direct', 'clean', ?, ?)",
+  ).run(dec14Ts, dec14Ts + 5000);
+  const pre23Ret = await mod.retentionCohorts(noRevDb, 'pre23', mod.parsePeriod('7d', 'UTC', now));
+  assert.equal(pre23Ret.segments.find((s) => s.segment === 'new').visitors, 1, 'pre-0023 DB without revenue_events still succeeds');
+});
+
+// ============================================================================
+// 15. PR #15 P1-2: growth(30d) uses contiguous live runs + SQL GROUP BY
+//     (never bridges rolled Dec 1..15 and never truncates today via LIMIT 25000)
+// ============================================================================
+test('15. PR #15 P1-2: growth(30d) splits contiguous runs, aggregates in SQL without LIMIT 25000, skips rolled Dec 1..15, and preserves today', async () => {
+  mod.resetPartitionCacheForTests();
+  const db = createD1(['202611', '202612']);
+  const siteId = 'Hy9hdxr5';
+  const now = Date.parse('2026-12-16T12:00:00Z');
+  db.sqlite.prepare(
+    "INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES (?, 'admin', 'Krillion', '[\"unlimited-krillion.com\"]', 'UTC', 'active', ?)",
+  ).run(siteId, Date.parse('2026-12-01T14:38:00Z'));
+
+  const insRollSrc = db.sqlite.prepare(
+    'INSERT INTO rollup_source_daily (site_id, day, source, medium, campaign, pv, uv, sessions, pv_clean, uv_clean) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+  );
+  const insSess = db.sqlite.prepare(
+    "INSERT INTO sessions (session_id, site_id, visitor_id, entry_page, pageviews, duration_ms, is_bounce, source, channel, verdict, started_at, last_active_at) VALUES (?, ?, ?, '/', ?, 15000, 0, ?, 'organic_search', 'clean', ?, ?)",
+  );
+
+  // Seed Dec 1..Dec 15 in BOTH rollup_source_daily AND raw sessions (simulating busy site history)
+  for (let d = 1; d <= 15; d++) {
+    const day = `2026-12-${String(d).padStart(2, '0')}`;
+    const ts = Date.parse(`${day}T10:00:00Z`);
+    insRollSrc.run(siteId, day, 'google.com', '', '', 20, 10, 10, 20, 10);
+    for (let k = 0; k < 10; k++) {
+      insSess.run(`s_${d}_${k}`, siteId, `v_${d}_${k}`, 2, 'google.com', ts + k * 1000, ts + k * 1000 + 15000);
+    }
+  }
+  // Seed today (Dec 16) ONLY in raw sessions (google.com: 3 visitors / 9 pv; direct: 2 visitors / 4 pv)
+  const dec16Ts = Date.parse('2026-12-16T08:00:00Z');
+  for (let k = 0; k < 3; k++) {
+    insSess.run(`s16_g_${k}`, siteId, `v16_g_${k}`, 3, 'google.com', dec16Ts + k * 1000, dec16Ts + k * 1000 + 15000);
+  }
+  for (let k = 0; k < 2; k++) {
+    insSess.run(`s16_d_${k}`, siteId, `v16_d_${k}`, 2, null, dec16Ts + 5000 + k * 1000, dec16Ts + 20000);
+  }
+
+  const dec1Start = Date.parse('2026-12-01T00:00:00Z');
+  const dec16Start = Date.parse('2026-12-16T00:00:00Z');
+
+  // 15a. 30d period range on 16-day-old site: MUST NOT scan rolled Dec 1..15, MUST use SQL GROUP BY, MUST preserve today!
+  db.executedCalls.length = 0;
+  const g30 = await mod.growth(db, siteId, mod.parsePeriod('30d', 'UTC', now), { range: 'period' });
+  const google = g30.channels.find((c) => c.key === 'google.com');
+  const direct = g30.channels.find((c) => c.key === 'Direct');
+  assert.ok(google, 'google.com channel must be present');
+  assert.ok(direct, 'Direct channel must be present');
+  const todayIdx = g30.days.indexOf('2026-12-16');
+  assert.ok(todayIdx >= 0, 'today must be in growth days');
+  assert.equal(google.uv[todayIdx], 3, 'today google.com UV must not be truncated to 0');
+  assert.equal(google.pv[todayIdx], 9, 'today google.com PV must match exact live sessions');
+  assert.equal(direct.uv[todayIdx], 2, 'today Direct UV must match exact live sessions');
+  assert.equal(direct.pv[todayIdx], 4, 'today Direct PV must match exact live sessions');
+  assert.equal(google.total_uv, 15 * 10 + 3, 'total google.com UV must sum Dec 1..15 rollup + Dec 16 live');
+
+  // Inspect sessions queries executed by growth()
+  const sessCalls = db.executedCalls.filter((c) => /\bFROM\s+sessions\b/i.test(c.sql) && /started_at\s*>=\s*\?/i.test(c.sql));
+  assert.ok(sessCalls.length > 0, 'growth must query live sessions for today');
+  for (const c of sessCalls) {
+    assert.doesNotMatch(c.sql, /\bLIMIT\s+25000\b/i, 'growth live fallback must NOT use raw LIMIT 25000');
+    assert.match(c.sql, /\bGROUP\s+BY\b/i, 'growth live fallback must aggregate in SQL with GROUP BY');
+  }
+  for (const w of extractEventScanWindows(sessCalls, 'sessions')) {
+    assert.ok(
+      w.endTs <= dec1Start || w.startTs >= dec16Start,
+      `growth(30d) illegally scanned rolled-up Dec 1..15 in sessions: [${new Date(w.startTs).toISOString()}, ${new Date(w.endTs).toISOString()})`,
+    );
+  }
+
+  // 15b. Mid-range hole (Dec 10 missing from rollup_source_daily): scans ONLY Dec 10 and Dec 16, never Dec 1..9 or Dec 11..15
+  db.sqlite.prepare("DELETE FROM rollup_source_daily WHERE site_id = ? AND day = '2026-12-10'").run(siteId);
+  const dec10Start = Date.parse('2026-12-10T00:00:00Z');
+  const dec11Start = Date.parse('2026-12-11T00:00:00Z');
+  db.executedCalls.length = 0;
+  const gHole = await mod.growth(db, siteId, mod.parsePeriod('30d', 'UTC', now), { range: 'period' });
+  const googleHole = gHole.channels.find((c) => c.key === 'google.com');
+  assert.equal(googleHole.total_uv, 15 * 10 + 3, 'mid-hole growth(30d) must recover Dec 10 from live sessions with exact parity');
+  const holeSessCalls = db.executedCalls.filter((c) => /\bFROM\s+sessions\b/i.test(c.sql) && /started_at\s*>=\s*\?/i.test(c.sql));
+  for (const w of extractEventScanWindows(holeSessCalls, 'sessions')) {
+    assert.equal(w.startTs < dec10Start && w.endTs > dec1Start, false, 'mid-hole growth must not scan rolled Dec 1..9');
+    assert.equal(w.startTs < dec16Start && w.endTs > dec11Start, false, 'mid-hole growth must not scan rolled Dec 11..15');
+  }
+});
+
+// ============================================================================
+// 16. PR #15 P2-3: Asia/Shanghai (UTC+8) cross-month boundary parity &
+//     pure pre-creation empty liveRuns safety
+// ============================================================================
+test('16. PR #15 P2-3: Asia/Shanghai UTC+8 cross-month boundary (events_202611 + events_202612) matches raw 100% & pure pre-creation empty liveRuns is safe', async () => {
+  mod.resetPartitionCacheForTests();
+  const db = createD1(['202611', '202612']);
+  const siteId = 'shSite';
+  // 2026-12-16 09:00 UTC = 2026-12-16 17:00 Asia/Shanghai
+  const now = Date.parse('2026-12-16T09:00:00Z');
+  // Created 2026-12-01 00:00 Asia/Shanghai = 2026-11-30 16:00:00Z
+  const createdAt = Date.parse('2026-11-30T16:00:00Z');
+  db.sqlite.prepare(
+    "INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES (?, 'admin', 'Shanghai Site', '[\"sh.example\"]', 'Asia/Shanghai', 'active', ?)",
+  ).run(siteId, createdAt);
+
+  // Event 1: 2026-11-30 17:30Z = 2026-12-01 01:30 CST -> lives in events_202611!
+  const tsNov = Date.parse('2026-11-30T17:30:00Z');
+  db.sqlite.prepare(
+    "INSERT INTO events_202611 (eid, site_id, event, visitor_id, session_id, url, hostname, path, country, browser, verdict, ts, created_at) VALUES ('ev_nov_pv', ?, 'pageview', 'v_sh1', 's_sh1', 'https://sh.example/cn', 'sh.example', '/cn', 'CN', 'Chrome', 'clean', ?, ?)",
+  ).run(siteId, tsNov, tsNov);
+  db.sqlite.prepare(
+    "INSERT INTO events_202611 (eid, site_id, event, visitor_id, session_id, url, hostname, path, country, browser, verdict, revenue_usd, ts, created_at) VALUES ('ev_nov_g', ?, 'buy_pro', 'v_sh1', 's_sh1', 'https://sh.example/cn', 'sh.example', '/cn', 'CN', 'Chrome', 'clean', 12, ?, ?)",
+  ).run(siteId, tsNov + 2000, tsNov + 2000);
+  db.sqlite.prepare(
+    "INSERT INTO sessions (session_id, site_id, visitor_id, entry_host, entry_page, pageviews, duration_ms, had_interaction, had_pointer, is_bounce, source, channel, verdict, started_at, last_active_at) VALUES ('s_sh1', ?, 'v_sh1', 'sh.example', '/cn', 1, 15000, 1, 1, 0, 'baidu.com', 'organic_search', 'clean', ?, ?)",
+  ).run(siteId, tsNov, tsNov + 15000);
+  db.sqlite.prepare(
+    "INSERT INTO visitor_profiles (site_id, visitor_id, first_seen, last_seen, events_count, sessions_count, verdict) VALUES (?, 'v_sh1', ?, ?, 2, 1, 'clean')",
+  ).run(siteId, tsNov, tsNov + 2000);
+
+  // Events on Dec 1 10:00 CST (events_202612) through Dec 16 10:00 CST (events_202612)
+  for (let d = 1; d <= 16; d++) {
+    const day = `2026-12-${String(d).padStart(2, '0')}`;
+    const ts = Date.parse(`${day}T02:00:00Z`); // 10:00 CST
+    db.sqlite.prepare(
+      "INSERT INTO events_202612 (eid, site_id, event, visitor_id, session_id, url, hostname, path, country, browser, verdict, ts, created_at) VALUES (?, ?, 'pageview', ?, ?, 'https://sh.example/', 'sh.example', '/', 'CN', 'Safari', 'clean', ?, ?)",
+    ).run(`ev_dec_pv_${d}`, siteId, `v_sh_${d}`, `s_sh_${d}`, ts, ts);
+    if (d === 1 || d === 16) {
+      db.sqlite.prepare(
+        "INSERT INTO events_202612 (eid, site_id, event, visitor_id, session_id, url, hostname, path, country, browser, verdict, revenue_usd, ts, created_at) VALUES (?, ?, 'buy_pro', ?, ?, 'https://sh.example/', 'sh.example', '/', 'CN', 'Safari', 'clean', 10, ?, ?)",
+      ).run(`ev_dec_g_${d}`, siteId, `v_sh_${d}`, `s_sh_${d}`, ts + 1000, ts + 1000);
+    }
+    db.sqlite.prepare(
+      "INSERT INTO sessions (session_id, site_id, visitor_id, entry_host, entry_page, pageviews, duration_ms, had_interaction, had_pointer, is_bounce, source, channel, verdict, started_at, last_active_at) VALUES (?, ?, ?, 'sh.example', '/', 1, 10000, 1, 1, 0, 'google.com', 'organic_search', 'clean', ?, ?)",
+    ).run(`s_sh_${d}`, siteId, `v_sh_${d}`, ts, ts + 10000);
+    db.sqlite.prepare(
+      "INSERT INTO visitor_profiles (site_id, visitor_id, first_seen, last_seen, events_count, sessions_count, verdict) VALUES (?, ?, ?, ?, 1, 1, 'clean')",
+    ).run(siteId, `v_sh_${d}`, ts, ts + 10000);
+  }
+
+  const p30Sh = mod.parsePeriod('30d', 'Asia/Shanghai', now);
+  const rawGoal = await mod.breakdown(db, siteId, 'goal', p30Sh);
+  const rawCtry = await mod.breakdown(db, siteId, 'country', p30Sh);
+  const rawRet = await mod.retentionCohorts(db, siteId, p30Sh);
+
+  // Roll up Dec 1..Dec 15 in Asia/Shanghai (Dec 1 CST bridges events_202611 + events_202612!)
+  const pastDays = Array.from({ length: 15 }, (_, i) => `2026-12-${String(i + 1).padStart(2, '0')}`);
+  await mod.backfillRollups(db, { days: pastDays, siteIds: [siteId], now });
+
+  // Dec 1 CST rollup must include BOTH the 2026-11-30T17:30Z event AND the 2026-12-01T02:00Z event!
+  const dec1Roll = db.sqlite.prepare("SELECT pv, conversions FROM rollup_site_daily WHERE site_id = ? AND day = '2026-12-01'").get(siteId);
+  assert.equal(dec1Roll.pv, 2, 'Dec 1 CST rollup must include both Nov 30 17:30Z (events_202611) and Dec 1 02:00Z (events_202612)');
+  assert.equal(dec1Roll.conversions, 2, 'Dec 1 CST conversions must include both cross-month events');
+
+  const dec1CstStart = Date.parse('2026-11-30T16:00:00Z');
+  const dec16CstStart = Date.parse('2026-12-15T16:00:00Z');
+  db.executedCalls.length = 0;
+  const hybGoal = await mod.breakdown(db, siteId, 'goal', p30Sh);
+  const hybCtry = await mod.breakdown(db, siteId, 'country', p30Sh);
+  const hybRet = await mod.retentionCohorts(db, siteId, p30Sh);
+
+  assert.deepEqual(normBreakdown(hybGoal), normBreakdown(rawGoal), 'Asia/Shanghai 30d goal breakdown must match raw 100% across month boundary');
+  assert.deepEqual(normBreakdown(hybCtry), normBreakdown(rawCtry), 'Asia/Shanghai 30d country breakdown must match raw 100% across month boundary');
+  assert.deepEqual(hybRet, rawRet, 'Asia/Shanghai 30d retentionCohorts must match raw 100% across month boundary');
+
+  for (const w of extractEventScanWindows(db.executedCalls, 'events_202612')) {
+    assert.ok(
+      w.endTs <= dec1CstStart || w.startTs >= dec16CstStart,
+      `Asia/Shanghai 30d must never scan rolled Dec 1..15 CST in events_202612: [${new Date(w.startTs).toISOString()}, ${new Date(w.endTs).toISOString()})`,
+    );
+  }
+
+  // Pure pre-creation window (Nov 10..Nov 20 for a site created Dec 1): liveRuns pruned to [] -> clean empty results, 0 errors!
+  const pPre = mod.parsePeriod('2026-11-10..2026-11-20', 'Asia/Shanghai', now);
+  db.executedCalls.length = 0;
+  const preRuns = await mod.resolveContiguousLiveRuns(db, siteId, mod.recentPastSpans(pPre, pPre.start, pPre.end), null);
+  assert.equal(preRuns.length, 0, 'pure pre-creation window must prune to empty liveRuns []');
+  const prePage = await mod.breakdown(db, siteId, 'page', pPre);
+  const preGoal = await mod.breakdown(db, siteId, 'goal', pPre);
+  const preTs = await mod.timeseries(db, siteId, 'pv', pPre, 'day');
+  const preGrowth = await mod.growth(db, siteId, pPre, { range: 'period' });
+  const preRet = await mod.retentionCohorts(db, siteId, pPre);
+  assert.equal(prePage.rows.length, 0);
+  assert.equal(preGoal.rows.length, 0);
+  assert.ok(Array.isArray(preTs.points) && preTs.points.every((pt) => (pt.value ?? 0) === 0));
+  assert.equal(preGrowth.channels.length, 0);
+  assert.equal(preRet.cohorts.length, 0);
+  assert.equal(extractEventScanWindows(db.executedCalls, 'events_202612').length, 0, 'pure pre-creation window must never scan events_202612');
+});
+
+// ============================================================================
+// 17. PR #15 P1-3: ensurePartitionSchema idempotent idx_ev202612_conv + 6h fail
+//     cooldown & backfillVisitorDailyConvOnce DESC order + 2-column tuple cursor
+// ============================================================================
+test('17. PR #15 P1-3: ensurePartitionSchema creates idx_ev202612_conv with 6h fail cooldown & backfillVisitorDailyConvOnce backfills newest days first with strict tuple cursor', async () => {
+  mod.resetPartitionCacheForTests();
+  const db = createD1(['202610', '202611', '202612']);
+
+  // 17a. Pre-PR #15 partition missing idx_ev202612_conv -> ensurePartitionSchema creates it idempotently
+  db.sqlite.exec('DROP INDEX IF EXISTS idx_ev202612_conv');
+  assert.equal(
+    db.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_ev202612_conv'").get(),
+    undefined,
+  );
+  const t0 = Date.parse('2026-12-15T12:00:00Z');
+  await mod.ensurePartitionSchema({ DB: db }, new Set(['events_202612']), { now: t0 });
+  assert.equal(
+    db.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_ev202612_conv'").get()?.name,
+    'idx_ev202612_conv',
+    'ensurePartitionSchema must idempotently create idx_ev202612_conv on existing partitions',
+  );
+
+  // 17b. Failure cooldown: timeout on idx_ev202612_conv triggers 6h per-partition cooldown, then succeeds after 6h
+  db.sqlite.exec('DROP INDEX IF EXISTS idx_ev202612_conv');
+  let failConvOnce = true;
+  let createCalls = 0;
+  const wrappedDb = {
+    prepare(sql) {
+      const inner = db.prepare(sql);
+      const wrap = (stmt) => ({
+        bind(...args) { return wrap(stmt.bind(...args)); },
+        all() { return stmt.all(); },
+        first(c) { return stmt.first(c); },
+        async run() {
+          if (/CREATE\s+(?:UNIQUE\s+)?INDEX/i.test(sql) && sql.includes('idx_ev202612_conv')) {
+            createCalls++;
+            if (failConvOnce) {
+              failConvOnce = false;
+              throw new Error('simulated D1 timeout building idx_ev202612_conv');
+            }
+          }
+          return stmt.run();
+        },
+      });
+      return wrap(inner);
+    },
+  };
+  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']), { now: t0 });
+  assert.equal(createCalls, 1);
+  // 1 hour later: still inside 6h cooldown -> 0 attempts!
+  createCalls = 0;
+  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']), { now: t0 + 3_600_000 });
+  assert.equal(createCalls, 0, 'within 6h cooldown, ensurePartitionSchema must skip retrying failed partition');
+  // 6h + 1s later: cooldown expired -> retries and succeeds!
+  await mod.ensurePartitionSchema({ DB: wrappedDb }, new Set(['events_202612']), { now: t0 + mod.INDEX_FAIL_COOLDOWN_MS + 1000 });
+  assert.equal(createCalls, 1, 'after 6h cooldown expires, ensurePartitionSchema retries and creates idx_ev202612_conv');
+  assert.equal(
+    db.sqlite.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name='idx_ev202612_conv'").get()?.name,
+    'idx_ev202612_conv',
+  );
+
+  // 17c. backfillVisitorDailyConvOnce: newest-day-first DESC order + strict 2-col tuple cursor for variable-length site_ids
+  const sites = [
+    { id: 'a', name: 'Short A' },
+    { id: 'a_long', name: 'Long A' },
+    { id: 'Hy9hdxr5', name: 'Krillion' },
+  ];
+  for (const s of sites) {
+    db.sqlite.prepare(
+      "INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES (?, 'admin', ?, '[\"x.example\"]', 'UTC', 'active', ?)",
+    ).run(s.id, s.name, Date.parse('2026-10-01T00:00:00Z'));
+  }
+
+  const testDays = ['2026-10-05', '2026-11-05', '2026-12-14', '2026-12-15'];
+  for (const s of sites) {
+    for (const day of testDays) {
+      const m = day.slice(0, 4) + day.slice(5, 7);
+      const ts = Date.parse(`${day}T10:00:00Z`);
+      db.sqlite.prepare(
+        `INSERT INTO events_${m} (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict, ts, created_at) VALUES (?, ?, 'goal_x', ?, ?, 'https://x.example/', 'x.example', '/', 'clean', ?, ?)`,
+      ).run(`ev_${s.id}_${day}`, s.id, `v_${s.id}_${day}`, `s_${s.id}_${day}`, ts, ts);
+      db.sqlite.prepare(
+        'INSERT INTO rollup_site_daily (site_id, day, pv, uv, sessions, clean_count, conversions, rollup_version) VALUES (?, ?, 1, 1, 1, 1, 1, 3)',
+      ).run(s.id, day);
+    }
+  }
+
+  // Batch 1 (budget=3): MUST process newest day 2026-12-15 across all 3 sites FIRST (Hy9hdxr5 NOT starved behind 'a' 2026-10-05!)
+  const r1 = await mod.backfillVisitorDailyConvOnce({ DB: db, BLOCKLIST: makeKv() }, { maxDays: 3 });
+  assert.equal(r1.processed, 3);
+  assert.equal(r1.done, false);
+  const doneAfter1 = db.sqlite.prepare('SELECT day, site_id FROM visitor_daily WHERE conversions > 0 ORDER BY day DESC, site_id ASC').all();
+  assert.deepEqual(
+    doneAfter1.map((r) => `${r.day}|${r.site_id}`),
+    ['2026-12-15|Hy9hdxr5', '2026-12-15|a', '2026-12-15|a_long'],
+    'first backfill batch must prioritize newest day (2026-12-15) including Hy9hdxr5',
+  );
+  const curRow = db.sqlite.prepare("SELECT value FROM instance_settings WHERE key = 'vd_conv_cursor_v1'").get();
+  assert.deepEqual(JSON.parse(curRow.value), { day: '2026-12-15', site_id: 'a_long' }, 'cursor must be strict 2-col JSON tuple');
+
+  // Drain remaining batches (total 12 site-days across 3 variable-length site_ids): 0 skipped, completes cleanly
+  let guard = 0;
+  let lastRes = r1;
+  while (!lastRes.done && guard < 10) {
+    lastRes = await mod.backfillVisitorDailyConvOnce({ DB: db, BLOCKLIST: makeKv() }, { maxDays: 3 });
+    guard++;
+  }
+  assert.equal(lastRes.done, true, 'backfillVisitorDailyConvOnce must finish cleanly without infinite loop');
+  const totalVdConv = db.sqlite.prepare('SELECT COUNT(*) AS n FROM visitor_daily WHERE conversions = 1').get().n;
+  assert.equal(totalVdConv, 12, 'all 12 (site_id, day) rows across variable-length site_ids must be backfilled');
+  assert.equal(
+    db.sqlite.prepare("SELECT value FROM instance_settings WHERE key = 'vd_conv_backfilled_v1'").get()?.value,
+    '1',
+  );
+
+  // Targeted single-site backfill (opts.siteId) backfills ONLY Hy9hdxr5 without altering global flag
+  db.sqlite.prepare("UPDATE visitor_daily SET conversions = 0 WHERE site_id IN ('Hy9hdxr5', 'a')").run();
+  db.sqlite.prepare("DELETE FROM instance_settings WHERE key IN ('vd_conv_backfilled_v1', 'vd_conv_cursor_v1')").run();
+  const targeted = await mod.backfillVisitorDailyConvOnce({ DB: db, BLOCKLIST: makeKv() }, { siteId: 'Hy9hdxr5', maxDays: 10 });
+  assert.equal(targeted.processed, 4, 'targeted backfill must fill all 4 Hy9hdxr5 days');
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM visitor_daily WHERE site_id = 'Hy9hdxr5' AND conversions = 1").get().n, 4);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM visitor_daily WHERE site_id = 'a' AND conversions = 1").get().n, 0, 'targeted backfill must not touch other sites');
+  assert.equal(db.sqlite.prepare("SELECT value FROM instance_settings WHERE key = 'vd_conv_backfilled_v1'").get(), undefined, 'targeted backfill must not mutate global flag');
 });
