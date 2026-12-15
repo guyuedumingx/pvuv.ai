@@ -363,6 +363,264 @@ function splitErrorMessage(raw: string): ParsedErrorInfo {
   return { message: s, filename: '' };
 }
 
+const FRICTION_EVENT_PRED =
+  "event IN ('page_leave','page_pulse') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0) AND verdict NOT IN ('bot','crawler')";
+const QUICK_BACK_INFERRED_PRED =
+  "event = 'page_leave' AND COALESCE(quick_back_count, 0) = 0 AND duration_ms > 0 AND duration_ms < 3000 AND verdict NOT IN ('bot','crawler')";
+
+function scoreFrictionPage(p: {
+  pv: number; uv: number; rage: number; dead: number; quick_backs: number; errors: number;
+}): { friction_score: number; top_issue: string } {
+  const denom = Math.max(p.pv, p.uv, 1);
+  const weighted = p.errors * 3.5 + p.rage * 2.5 + p.dead * 1.5 + p.quick_backs * 1.0;
+  const friction_score = weighted > 0
+    ? Math.min(100, Math.round((weighted / denom) * 45 + Math.min(35, Math.log1p(weighted) * 12)))
+    : 0;
+  const issues: Array<[string, number]> = [
+    ['js_error', p.errors * 3],
+    ['rage_click', p.rage * 2.5],
+    ['dead_click', p.dead * 1.5],
+    ['quick_back', p.quick_backs],
+  ];
+  issues.sort((a, b) => b[1] - a[1]);
+  return { friction_score, top_issue: issues[0][1] > 0 ? issues[0][0] : 'none' };
+}
+
+export interface BriefingFrictionResult {
+  summary: {
+    total_rage: number;
+    total_dead: number;
+    total_quick_backs: number;
+    total_errors: number;
+  };
+  pages: Array<{
+    path: string;
+    rage: number;
+    dead: number;
+    quick_backs: number;
+    errors: number;
+    friction_score: number;
+    top_issue: string;
+  }>;
+  errors: Array<{ pages?: string[] }>;
+}
+
+/**
+ * Lightweight friction summary tailored to `siteBriefing()`.
+ *
+ * Computes the exact same `total_rage`, `total_dead`, `total_quick_backs`,
+ * `total_errors`, and ranked `top_page` / `top_issue` as `frictionDiagnostics()`,
+ * while running strictly sequentially (max 1 concurrent D1 query) and skipping
+ * four heavy scans that `siteBriefing()` never displays:
+ *   - duplicate `pvSiteRow` (30d pageview DISTINCT scan)
+ *   - duplicate `frSiteRow` (friction DISTINCT scan)
+ *   - full `breakdown('page')` (`sessions` bounce/exit + `revenue_events` + `page_leave`/`page_pulse`)
+ *   - `propsRows LIMIT 4000` (4,000 wide heap JSON reads)
+ */
+export async function briefingFrictionSummary(
+  db: D1Database,
+  siteId: string,
+  period: Period,
+): Promise<BriefingFrictionResult> {
+  const empty: BriefingFrictionResult = {
+    summary: { total_rage: 0, total_dead: 0, total_quick_backs: 0, total_errors: 0 },
+    pages: [],
+    errors: [],
+  };
+  const tables = await eventTables(db, period.startTs, period.endTs);
+  if (tables.length === 0) return empty;
+
+  const frU = unionOver(
+    tables,
+    'path, rage_count, dead_count, err_count, quick_back_count',
+    siteId,
+    period.startTs,
+    period.endTs,
+    FRICTION_EVENT_PRED,
+  );
+  const frPageRows = await db.prepare(`
+    SELECT COALESCE(NULLIF(path, ''), '/') AS path,
+           COALESCE(SUM(COALESCE(rage_count, 0)), 0) AS rage,
+           COALESCE(SUM(COALESCE(dead_count, 0)), 0) AS dead,
+           COALESCE(SUM(COALESCE(err_count, 0)), 0) AS errors,
+           COALESCE(SUM(COALESCE(quick_back_count, 0)), 0) AS quick_backs
+    FROM (${frU.sql})
+    GROUP BY 1
+  `).bind(...frU.binds).all<{
+    path: string; rage: number; dead: number; errors: number; quick_backs: number;
+  }>();
+
+  const qbU = unionOver(tables, 'path', siteId, period.startTs, period.endTs, QUICK_BACK_INFERRED_PRED);
+  const qbPageRows = await db.prepare(`
+    SELECT COALESCE(NULLIF(path, ''), '/') AS path,
+           COUNT(*) AS qb
+    FROM (${qbU.sql})
+    GROUP BY 1
+  `).bind(...qbU.binds).all<{ path: string; qb: number }>();
+
+  type BriefingPageAcc = {
+    path: string; pv: number; uv: number;
+    rage: number; dead: number; quick_backs: number; errors: number;
+  };
+  const pageMap = new Map<string, BriefingPageAcc>();
+  const getPage = (p: string): BriefingPageAcc => {
+    let acc = pageMap.get(p);
+    if (!acc) {
+      acc = { path: p, pv: 0, uv: 0, rage: 0, dead: 0, quick_backs: 0, errors: 0 };
+      pageMap.set(p, acc);
+    }
+    return acc;
+  };
+
+  let totalRage = 0, totalDead = 0, totalQb = 0, totalErr = 0;
+  for (const r of frPageRows.results) {
+    const rage = r.rage || 0;
+    const dead = r.dead || 0;
+    const errors = r.errors || 0;
+    const quickBacks = r.quick_backs || 0;
+    if (rage + dead + errors + quickBacks <= 0) continue;
+    const pg = getPage(r.path);
+    pg.rage += rage;
+    pg.dead += dead;
+    pg.errors += errors;
+    pg.quick_backs += quickBacks;
+    totalRage += rage;
+    totalDead += dead;
+    totalErr += errors;
+    totalQb += quickBacks;
+  }
+  for (const r of qbPageRows.results) {
+    const qb = r.qb || 0;
+    if (qb <= 0) continue;
+    const pg = getPage(r.path);
+    pg.quick_backs += qb;
+    totalQb += qb;
+  }
+
+  // Only fetch lightweight page PV/UV denominators when >= 2 friction pages compete
+  // for `top_page` ranking — uses rollup_page_daily + contiguous live pageviews only
+  // (never touches sessions, revenue_events, page_leave, or props).
+  if (pageMap.size > 1) {
+    const split = hybridSplit(period);
+    let populatedFromHybrid = false;
+    if (!period.subDay && split.hasPast) {
+      const rolledRes = await db.prepare(
+        'SELECT day FROM rollup_site_daily WHERE site_id = ? AND day BETWEEN ? AND ?',
+      ).bind(siteId, split.pastStart, split.pastEnd).all<{ day: string }>();
+      const rolledDays = new Set(rolledRes.results.map((r) => r.day));
+      if (rolledDays.size > 0) {
+        populatedFromHybrid = true;
+        const rpRows = await db.prepare(`
+          SELECT day, COALESCE(NULLIF(path, ''), '/') AS path,
+                 COALESCE(SUM(pv_clean), 0) AS pv,
+                 COALESCE(SUM(uv_clean), 0) AS uv
+          FROM rollup_page_daily
+          WHERE site_id = ? AND day BETWEEN ? AND ?
+          GROUP BY day, COALESCE(NULLIF(path, ''), '/')
+        `).bind(siteId, split.pastStart, split.pastEnd).all<{
+          day: string; path: string; pv: number; uv: number;
+        }>();
+        for (const r of rpRows.results) {
+          if (!rolledDays.has(r.day)) continue;
+          const pg = pageMap.get(r.path);
+          if (pg) {
+            pg.pv += r.pv || 0;
+            pg.uv += r.uv || 0;
+          }
+        }
+        const missingPast = recentPastSpans(period, split.pastStart, split.pastEnd)
+          .filter((sp) => !rolledDays.has(sp.day));
+        const liveRuns = await resolveContiguousLiveRuns(db, siteId, missingPast, split.today);
+        for (const run of liveRuns) {
+          for (let i = 0; i < run.spans.length; i += 60) {
+            const chunkSpans = run.spans.slice(i, i + 60);
+            const chunkStart = chunkSpans[0].startTs;
+            const chunkEnd = chunkSpans[chunkSpans.length - 1].endTs;
+            const liveTables = await eventTables(db, chunkStart, chunkEnd);
+            if (liveTables.length === 0) continue;
+            const dayCase = buildLocalDayCaseSql(chunkSpans, 'ts');
+            const pvU = unionOver(
+              liveTables,
+              'ts, path, visitor_id',
+              siteId,
+              chunkStart,
+              chunkEnd,
+              "event = 'pageview' AND verdict NOT IN ('bot','crawler')",
+            );
+            const liveRows = await db.prepare(`
+              SELECT ${dayCase} AS local_day,
+                     COALESCE(NULLIF(path, ''), '/') AS path,
+                     COUNT(*) AS pv,
+                     COUNT(DISTINCT visitor_id) AS uv
+              FROM (${pvU.sql})
+              GROUP BY local_day, COALESCE(NULLIF(path, ''), '/')
+            `).bind(...pvU.binds).all<{ local_day: string | null; path: string; pv: number; uv: number }>();
+            for (const r of liveRows.results) {
+              if (!r.local_day || rolledDays.has(r.local_day)) continue;
+              const pg = pageMap.get(r.path);
+              if (pg) {
+                pg.pv += r.pv || 0;
+                pg.uv += r.uv || 0;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (!populatedFromHybrid) {
+      const pvU = unionOver(
+        tables,
+        'path, visitor_id',
+        siteId,
+        period.startTs,
+        period.endTs,
+        "event = 'pageview' AND verdict NOT IN ('bot','crawler')",
+      );
+      const liveRows = await db.prepare(`
+        SELECT COALESCE(NULLIF(path, ''), '/') AS path,
+               COUNT(*) AS pv,
+               COUNT(DISTINCT visitor_id) AS uv
+        FROM (${pvU.sql})
+        GROUP BY 1
+      `).bind(...pvU.binds).all<{ path: string; pv: number; uv: number }>();
+      for (const r of liveRows.results) {
+        const pg = pageMap.get(r.path);
+        if (pg) {
+          pg.pv += r.pv || 0;
+          pg.uv += r.uv || 0;
+        }
+      }
+    }
+  }
+
+  const pages = [...pageMap.values()]
+    .map((p) => {
+      const scored = scoreFrictionPage(p);
+      return {
+        path: p.path,
+        rage: p.rage,
+        dead: p.dead,
+        quick_backs: p.quick_backs,
+        errors: p.errors,
+        friction_score: scored.friction_score,
+        top_issue: scored.top_issue,
+      };
+    })
+    .sort((a, b) => b.friction_score - a.friction_score || (b.errors + b.rage + b.dead + b.quick_backs) - (a.errors + a.rage + a.dead + a.quick_backs))
+    .slice(0, 10);
+
+  return {
+    summary: {
+      total_rage: totalRage,
+      total_dead: totalDead,
+      total_quick_backs: totalQb,
+      total_errors: totalErr,
+    },
+    pages,
+    errors: [],
+  };
+}
+
 export async function frictionDiagnostics(
   db: D1Database, siteId: string, period: Period, filters: Filter[] = [],
 ) {
@@ -395,11 +653,11 @@ export async function frictionDiagnostics(
   // 1. Exact full-period friction totals & per-page counts via SQL over the
   //    partial covering index idx_evYYYYMM_friction (NEVER truncated by a 20k
   //    raw-row cap, eliminating 10x undercounting on busy sites!).
-  const frPred = `event IN ('page_leave','page_pulse') AND (rage_count > 0 OR dead_count > 0 OR err_count > 0 OR quick_back_count > 0) AND verdict NOT IN ('bot','crawler')${fSql}`;
+  const frPred = `${FRICTION_EVENT_PRED}${fSql}`;
   const frU = unionOver(tables, 'path, visitor_id, rage_count, dead_count, err_count, quick_back_count', siteId, period.startTs, period.endTs, frPred, ef.binds);
 
   // 2. Exact inferred <3s quick-backs on page_leave rows without explicit SDK quick_back_count
-  const qbPred = `event = 'page_leave' AND COALESCE(quick_back_count, 0) = 0 AND duration_ms > 0 AND duration_ms < 3000 AND verdict NOT IN ('bot','crawler')${fSql}`;
+  const qbPred = `${QUICK_BACK_INFERRED_PRED}${fSql}`;
   const qbU = unionOver(tables, 'path, visitor_id', siteId, period.startTs, period.endTs, qbPred, ef.binds);
 
   // 3. Clean visitor denominator via covering index idx_evYYYYMM_pv_agg +
@@ -553,16 +811,7 @@ export async function frictionDiagnostics(
   const pages = [...pageMap.values()]
     .filter((p) => p.pv > 0 || p.rage + p.dead + p.quick_backs + p.errors > 0)
     .map((p) => {
-      const denom = Math.max(p.pv, p.uv, 1);
-      const weighted = p.errors * 3.5 + p.rage * 2.5 + p.dead * 1.5 + p.quick_backs * 1.0;
-      const score = weighted > 0 ? Math.min(100, Math.round((weighted / denom) * 45 + Math.min(35, Math.log1p(weighted) * 12))) : 0;
-      const issues: Array<[string, number]> = [
-        ['js_error', p.errors * 3],
-        ['rage_click', p.rage * 2.5],
-        ['dead_click', p.dead * 1.5],
-        ['quick_back', p.quick_backs],
-      ];
-      issues.sort((a, b) => b[1] - a[1]);
+      const scored = scoreFrictionPage(p);
       return {
         path: p.path,
         pv: p.pv,
@@ -572,8 +821,8 @@ export async function frictionDiagnostics(
         quick_backs: p.quick_backs,
         errors: p.errors,
         affected_visitors: p.affected_visitors,
-        friction_score: score,
-        top_issue: issues[0][1] > 0 ? issues[0][0] : 'none',
+        friction_score: scored.friction_score,
+        top_issue: scored.top_issue,
       };
     })
     .sort((a, b) => b.friction_score - a.friction_score || (b.errors + b.rage + b.dead + b.quick_backs) - (a.errors + a.rage + a.dead + a.quick_backs))

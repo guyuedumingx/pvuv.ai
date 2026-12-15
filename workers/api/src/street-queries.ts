@@ -18,7 +18,7 @@ import {
   type BuildingArchetype, type BusinessGradeLetter, type GradeSubScores, type LevelInfo,
 } from '../../../shared/tycoon';
 import { parsePeriod, eventTables, buildLocalDayCaseSql, groupMissingSpansBySiteSet, resolveSiteCreatedAt, roundRate, overview, vitals, breakdown, timeseries, type Period } from './queries';
-import { frictionDiagnostics } from './deep-queries';
+import { briefingFrictionSummary, type BriefingFrictionResult } from './deep-queries';
 import { normalizeSiteLifecycle, type SiteLifecycleStatus } from './site-lifecycle';
 
 export interface StreetSiteMeta {
@@ -1304,7 +1304,7 @@ function fmtUsdCompact(v: number): string {
 
 export interface SiteBriefingPrecomputed {
   ov?: Awaited<ReturnType<typeof overview>>;
-  fr?: Awaited<ReturnType<typeof frictionDiagnostics>>;
+  fr?: BriefingFrictionResult;
   vt?: Awaited<ReturnType<typeof vitals>>;
   p404Bd?: Awaited<ReturnType<typeof breakdown>>;
 }
@@ -1316,18 +1316,37 @@ export async function siteBriefing(
   precomputed?: SiteBriefingPrecomputed,
 ): Promise<SiteBriefingResponse> {
   const isSingleDay = period.start === period.end || !!period.subDay;
-  // Stage into two gentle waves of 3 queries instead of 6 concurrent heavy scans
-  // so a standalone /briefing call stays well within D1's concurrency budget.
-  const [ov, srcBd, tsSeries] = await Promise.all([
-    precomputed?.ov ? Promise.resolve(precomputed.ov) : overview(db, site.site_id, period, [], true),
-    breakdown(db, site.site_id, 'source', period, 8, null, []),
-    timeseries(db, site.site_id, 'uv_clean', period, isSingleDay ? 'hour' : 'day', [], false),
-  ]);
-  const [fr, vt, p404Bd] = await Promise.all([
-    precomputed?.fr ? Promise.resolve(precomputed.fr) : frictionDiagnostics(db, site.site_id, period, []),
+  // Stage into gentle, bounded-concurrency waves (<= 2 logical sub-calls, <= 3
+  // raw D1 queries in-flight) so standalone 30d/90d /briefing never floods
+  // single-threaded Cloudflare D1 into a 503 overload.
+  // Wave 1 (alone): overview(compare=true) runs 2+2 staged pairs internally.
+  const ov = precomputed?.ov
+    ? precomputed.ov
+    : await overview(db, site.site_id, period, [], true);
+
+  // Wave 2 (max 2 light rollup-backed calls): only needed when revenue == 0
+  // because revenue > 0 always renders Bullet 1 as kind='revenue'.
+  let srcBd: { rows?: unknown[] } = { rows: [] };
+  let tsSeries: { points?: unknown[] } = { points: [] };
+  if ((ov.revenue || 0) <= 0) {
+    [srcBd, tsSeries] = await Promise.all([
+      breakdown(db, site.site_id, 'source', period, 8, null, []),
+      timeseries(db, site.site_id, 'uv_clean', period, isSingleDay ? 'hour' : 'day', [], false),
+    ]);
+  }
+
+  // Wave 3 (max 2 sparse partial-covering-index calls).
+  const [vt, p404Bd] = await Promise.all([
     precomputed?.vt ? Promise.resolve(precomputed.vt) : vitals(db, site.site_id, period, []),
     precomputed?.p404Bd ? Promise.resolve(precomputed.p404Bd) : breakdown(db, site.site_id, 'page_404', period, 5, null, []),
   ]);
+
+  // Wave 4 (sequential lightweight friction summary: max 1 query at a time,
+  // skipping frictionDiagnostics' duplicate pvSiteRow, frSiteRow, breakdown('page')
+  // sessions/revenue joins, and 4,000-row props JSON scan that briefing never uses).
+  const fr = precomputed?.fr
+    ? precomputed.fr
+    : await briefingFrictionSummary(db, site.site_id, period);
 
   const hits404 = (p404Bd.rows || []).reduce((acc, r) => acc + (Number((r as { pv?: number }).pv) || 0), 0);
   const top404Row = (p404Bd.rows || [])[0] as { path?: string; pv?: number } | undefined;

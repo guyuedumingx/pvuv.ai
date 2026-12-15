@@ -1281,10 +1281,14 @@ async function overviewGoalsHybrid(
   return { conversions, revenue, rollupFallbackPv: fbPv.pv > 0 ? fbPv : null };
 }
 
-async function overviewBase(db: D1Database, siteId: string, period: Period, filters: Filter[] = []) {
-  const [pvAgg, goalsRes, s, revLedger] = await Promise.all([
+async function overviewBase(db: D1Database, siteId: string, period: Period, filters: Filter[] = [], includeMeta = true) {
+  // Stage 4 queries into 2 gentle pairs (max 2 concurrent D1 queries) so heavy
+  // 30d windows and compare=true / briefing calls never saturate single-threaded D1.
+  const [pvAgg, goalsRes] = await Promise.all([
     eventsPageviewAgg(db, siteId, period.startTs, period.endTs, filters),
     overviewGoalsHybrid(db, siteId, period, filters),
+  ]);
+  const [s, revLedger] = await Promise.all([
     sessionAggHybrid(db, siteId, period, filters),
     filters.length ? Promise.resolve({ revenue: 0, orders: 0, paying_visitors: 0 }) : revenueSiteSummary(db, siteId, period.startTs, period.endTs),
   ]);
@@ -1300,10 +1304,12 @@ async function overviewBase(db: D1Database, siteId: string, period: Period, filt
   const revenueConversionRate = roundRate(payingVisitors, humanUv, 4);
 
   let hasWebhookSecret = false;
-  try {
-    const wh = await db.prepare('SELECT webhook_secret IS NOT NULL AS has_wh FROM sites WHERE site_id = ?').bind(siteId).first<{ has_wh: number }>();
-    hasWebhookSecret = !!wh?.has_wh;
-  } catch { /* pre-0023 */ }
+  if (includeMeta) {
+    try {
+      const wh = await db.prepare('SELECT webhook_secret IS NOT NULL AS has_wh FROM sites WHERE site_id = ?').bind(siteId).first<{ has_wh: number }>();
+      hasWebhookSecret = !!wh?.has_wh;
+    } catch { /* pre-0023 */ }
+  }
 
   return {
     period: { start: period.start, end: period.end },
@@ -1325,13 +1331,13 @@ async function overviewBase(db: D1Database, siteId: string, period: Period, filt
 }
 
 export async function overview(db: D1Database, siteId: string, period: Period, filters: Filter[] = [], compare = false) {
-  const base = await overviewBase(db, siteId, period, filters);
+  const base = await overviewBase(db, siteId, period, filters, true);
   if (!compare) return base;
 
   const humanUv = (base.uv_clean != null ? base.uv_clean : base.uv) || 0;
   const humanShare = base.pv ? (base.clean_count + base.suspect_count) / base.pv : null;
   const prevP = previousPeriod(period);
-  const prev = await overviewBase(db, siteId, prevP, filters);
+  const prev = await overviewBase(db, siteId, prevP, filters, false);
   const prevHumanUv = (prev.uv_clean != null ? prev.uv_clean : prev.uv) || 0;
   const prevHumanShare = prev.pv ? (prev.clean_count + prev.suspect_count) / prev.pv : null;
 
@@ -4180,11 +4186,13 @@ export async function growth(
   });
   const channels = allChannels.slice(0, 20);
 
-  // Crawler first sightings (events_YYYYMM + rollup_edge_agent_daily)
+  // Crawler first sightings (hybrid rollup_dim_daily[dim='ai_crawler'] for v3
+  // rolled-up past days + 2-arm indexed events_YYYYMM scan ONLY for today /
+  // non-v3 gaps, merged with rollup_edge_agent_daily).
   type CrawlerSighting = { name: string; category: string; first_day: string; hits: number };
   const crawlerMap = new Map<string, CrawlerSighting>();
   const noteCrawler = (name: string, category: string, day: string, hits: number) => {
-    if (!dayIndex.has(day)) return;
+    if (!dayIndex.has(day) || hits <= 0) return;
     const cur = crawlerMap.get(name);
     if (!cur) crawlerMap.set(name, { name, category, first_day: day, hits });
     else {
@@ -4192,18 +4200,121 @@ export async function growth(
       cur.hits += hits;
     }
   };
-  const tables = await eventTables(db, startTs, endTs);
-  if (tables.length > 0) {
-    const u = unionOver(tables, 'bot_category, ts', siteId, startTs, endTs,
-      "(verdict = 'crawler' OR (bot_category IS NOT NULL AND bot_category != ''))");
+
+  // Query one monthly partition via two disjoint indexed arms (idx_evYYYYMM_botcat
+  // + idx_evYYYYMM_verdict) so SQLite NEVER falls back to an unindexed OR scan over
+  // millions of wide event rows. Unary `+` prevents SQLite from choosing the wider
+  // idx_evYYYYMM_pv_agg index on the 70-col schema both before and after ANALYZE.
+  // Each statement has exactly 2 compound SELECT terms (<= D1 limit 5) and 6 binds (<= 100).
+  const queryCrawlerPartitionGrouped = async (
+    table: string,
+    spans: readonly LocalDaySpan[],
+    spanStartTs: number,
+    spanEndTs: number,
+    skipDays?: Set<string>,
+  ) => {
+    const dayCase = buildLocalDayCaseSql(spans, 'ts');
     const cRows = await db.prepare(`
-      SELECT COALESCE(NULLIF(bot_category, ''), 'crawler') AS cat, MIN(ts) AS first_ts, COUNT(*) AS n
-      FROM (${u.sql}) GROUP BY cat
-    `).bind(...u.binds).all<{ cat: string; first_ts: number; n: number }>();
+      SELECT ${dayCase} AS local_day, cat, COUNT(*) AS n
+      FROM (
+        SELECT bot_category AS cat, ts FROM ${table}
+        WHERE site_id = ? AND bot_category > '' AND +ts >= ? AND +ts < ? AND +event = 'pageview'
+        UNION ALL
+        SELECT 'crawler' AS cat, ts FROM ${table}
+        WHERE site_id = ? AND verdict = 'crawler' AND ts >= ? AND ts < ? AND +event = 'pageview'
+          AND (bot_category IS NULL OR bot_category = '')
+      )
+      GROUP BY local_day, cat
+    `).bind(siteId, spanStartTs, spanEndTs, siteId, spanStartTs, spanEndTs).all<{
+      local_day: string | null; cat: string; n: number;
+    }>();
+    for (const r of cRows.results) {
+      if (!r.local_day || (skipDays && skipDays.has(r.local_day))) continue;
+      noteCrawler(r.cat, r.cat, r.local_day, r.n || 0);
+    }
+  };
+
+  const queryCrawlerPartitionSpan = async (table: string, spanStartTs: number, spanEndTs: number) => {
+    const cRows = await db.prepare(`
+      SELECT cat, MIN(ts) AS first_ts, COUNT(*) AS n
+      FROM (
+        SELECT bot_category AS cat, ts FROM ${table}
+        WHERE site_id = ? AND bot_category > '' AND +ts >= ? AND +ts < ? AND +event = 'pageview'
+        UNION ALL
+        SELECT 'crawler' AS cat, ts FROM ${table}
+        WHERE site_id = ? AND verdict = 'crawler' AND ts >= ? AND ts < ? AND +event = 'pageview'
+          AND (bot_category IS NULL OR bot_category = '')
+      )
+      GROUP BY cat
+    `).bind(siteId, spanStartTs, spanEndTs, siteId, spanStartTs, spanEndTs).all<{
+      cat: string; first_ts: number | null; n: number;
+    }>();
     for (const r of cRows.results) {
       if (!r.first_ts) continue;
       const y = localYMD(r.first_ts, tz);
-      noteCrawler(r.cat, r.cat, dayStr(y.y, y.m0, y.d), r.n);
+      noteCrawler(r.cat, r.cat, dayStr(y.y, y.m0, y.d), r.n || 0);
+    }
+  };
+
+  const ydayYmd = addDays(todayYmd.y, todayYmd.m0, todayYmd.d, -1);
+  const ydayStr = dayStr(ydayYmd.y, ydayYmd.m0, ydayYmd.d);
+  const crawlerPastEnd = endDay < todayStr ? endDay : ydayStr;
+  const crawlerHasPast = startDay <= crawlerPastEnd;
+  const crawlerIncludesToday = startDay <= todayStr && todayStr <= endDay;
+
+  let usedHybridCrawlers = false;
+  if (crawlerHasPast) {
+    try {
+      const [allRollRes, dimRes] = await Promise.all([
+        db.prepare(
+          'SELECT day, COALESCE(rollup_version, 0) AS rollup_version FROM rollup_site_daily WHERE site_id = ? AND day BETWEEN ? AND ?',
+        ).bind(siteId, startDay, crawlerPastEnd).all<{ day: string; rollup_version: number }>(),
+        db.prepare(
+          "SELECT day, value AS cat, pv FROM rollup_dim_daily WHERE site_id = ? AND dim = 'ai_crawler' AND day BETWEEN ? AND ?",
+        ).bind(siteId, startDay, crawlerPastEnd).all<{ day: string; cat: string; pv: number }>(),
+      ]);
+      // Guard partial v3 rollout on >31d queries: never silently drop <v3 days older than 31d cap
+      const capStartTs = Math.max(startTs, endTs - MISSING_ROLLUP_FALLBACK_DAYS * 86_400_000);
+      const capYmd = localYMD(capStartTs, tz);
+      const capDay = dayStr(capYmd.y, capYmd.m0, capYmd.d);
+      const hasOldNonV3 = allRollRes.results.some((r) => r.rollup_version < 3 && r.day < capDay);
+      const v3Days = new Set(allRollRes.results.filter((r) => r.rollup_version >= 3).map((r) => r.day));
+      if (!hasOldNonV3 && v3Days.size > 0) {
+        usedHybridCrawlers = true;
+        for (const r of dimRes.results) {
+          if (v3Days.has(r.day) && r.pv > 0) noteCrawler(r.cat, r.cat, r.day, r.pv);
+        }
+        const missingCrawlerPast: LocalDaySpan[] = [];
+        for (const d of days) {
+          if (d >= capDay && d <= crawlerPastEnd && !v3Days.has(d)) {
+            const pd = parseDay(d);
+            missingCrawlerPast.push(localDaySpan(tz, pd.y, pd.m0, pd.d));
+          }
+        }
+        const crawlerTodaySpan = crawlerIncludesToday
+          ? localDaySpan(tz, todayYmd.y, todayYmd.m0, todayYmd.d)
+          : null;
+        const crawlerRuns = await resolveContiguousLiveRuns(db, siteId, missingCrawlerPast, crawlerTodaySpan);
+        for (const run of crawlerRuns) {
+          for (let i = 0; i < run.spans.length; i += GROWTH_RUN_SPAN_CHUNK) {
+            const chunkSpans = run.spans.slice(i, i + GROWTH_RUN_SPAN_CHUNK);
+            const chunkStart = chunkSpans[0].startTs;
+            const chunkEnd = chunkSpans[chunkSpans.length - 1].endTs;
+            const tables = await eventTables(db, chunkStart, chunkEnd);
+            for (const table of tables) {
+              await queryCrawlerPartitionGrouped(table, chunkSpans, chunkStart, chunkEnd, v3Days);
+            }
+          }
+        }
+      }
+    } catch {
+      /* pre-0033 schema without rollup_dim_daily → fall back to indexed 2-arm live scan */
+    }
+  }
+  if (!usedHybridCrawlers) {
+    const tables = await eventTables(db, startTs, endTs);
+    for (const table of tables) {
+      await queryCrawlerPartitionSpan(table, startTs, endTs);
     }
   }
   try {
