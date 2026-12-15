@@ -15,7 +15,7 @@
 
 import { CONFIG } from '../../../shared/config.gen';
 import { localYMD, localDaySpan, addDays, dayStr } from '../../../shared/tz';
-import { monthSuffix, eventsTableName } from '../../../shared/events';
+import { monthSuffix, eventsTableName, unionAllBalanced } from '../../../shared/events';
 import { existingEventTables } from './rollup';
 
 const ANOMALY_DEFAULTS = {
@@ -171,7 +171,7 @@ async function deviceTop(
     `SELECT ${sig} AS sig FROM ${t} WHERE site_id = ? AND event = 'pageview' AND verdict = 'clean' AND ts >= ? AND ts < ?`);
   const binds = tables.flatMap(() => [siteId, startTs, endTs]);
   return db.prepare(`
-    WITH e AS (${parts.join(' UNION ALL ')}), g AS (SELECT sig, COUNT(*) AS c FROM e GROUP BY sig)
+    WITH e AS (${unionAllBalanced(parts)}), g AS (SELECT sig, COUNT(*) AS c FROM e GROUP BY sig)
     SELECT sig AS top_sig, c AS top, (SELECT SUM(c) FROM g) AS total FROM g ORDER BY c DESC LIMIT 1
   `).bind(...binds).first<TopRow>();
 }

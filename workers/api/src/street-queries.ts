@@ -10,7 +10,7 @@
  */
 
 import { localYMD, localDaySpan, localDaySpansInRange, addDays, dayStr, tzOffsetMs, safeTimezone } from '../../../shared/tz';
-import { RESERVED_EVENTS_SQL } from '../../../shared/events';
+import { RESERVED_EVENTS_SQL, unionAllBalanced } from '../../../shared/events';
 import { sessionEngagedDurationSql } from '../../../shared/ids';
 import { canonicalSource } from '../../../shared/source';
 import {
@@ -769,7 +769,7 @@ export async function sitesStreetSummary(
                   COALESCE(SUM(verdict = 'suspect'), 0) AS live_suspect,
                   COALESCE(SUM(verdict = 'bot'), 0) AS live_bot,
                   COALESCE(SUM(verdict = 'crawler'), 0) AS live_crawler
-                FROM (${pvUnion.join(' UNION ALL ')})
+                FROM (${unionAllBalanced(pvUnion)})
                 GROUP BY site_id, local_day
               `).bind(...pvBinds).all<{
                 site_id: string; local_day: string | null;
@@ -802,7 +802,7 @@ export async function sitesStreetSummary(
                   ${hourExpr} AS hour_slot,
                   COALESCE(SUM(CASE WHEN event NOT IN (${RESERVED_EVENTS_SQL}) THEN 1 ELSE 0 END), 0) AS live_goals,
                   COALESCE(SUM(COALESCE(revenue_usd, 0)), 0) AS live_rev
-                FROM (${goalUnion.join(' UNION ALL ')})
+                FROM (${unionAllBalanced(goalUnion)})
                 GROUP BY site_id, local_day, hour_slot
               `).bind(...goalBinds).all<{
                 site_id: string; local_day: string | null; hour_slot: number; live_goals: number; live_rev: number;

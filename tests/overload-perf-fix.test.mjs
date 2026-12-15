@@ -29,6 +29,7 @@ export * from ${JSON.stringify(path.resolve('workers/api/src/queries.ts'))};
 export * from ${JSON.stringify(path.resolve('workers/api/src/street-queries.ts'))};
 export * from ${JSON.stringify(path.resolve('workers/api/src/deep-queries.ts'))};
 export * from ${JSON.stringify(path.resolve('workers/api/src/site-roadmaps.ts'))};
+export * from ${JSON.stringify(path.resolve('workers/api/src/sql-sandbox.ts'))};
 export * from ${JSON.stringify(path.resolve('workers/api/src/auth.ts'))};
 export * from ${JSON.stringify(path.resolve('workers/api/src/response-cache.ts'))};
 export { default as apiWorker } from ${JSON.stringify(path.resolve('workers/api/src/index.ts'))};
@@ -1008,4 +1009,114 @@ test('8. Partial v3 rollout preserves >31d v2 history (overview, breakdown, stre
   db.sqlite.prepare("INSERT INTO rollup_site_daily (site_id, day, pv, uv, uv_clean, sessions, clean_count, suspect_count, rollup_version) VALUES (?, '2026-12-14', 50, 50, 0, 50, 0, 50, 2)").run(botSite);
   const rmBot = await mod.getSiteRoadmap(db, botSite, {}, now);
   assert.equal(rmBot.cadence.effect_7d.uv_clean_7d, 0, 'P2-4: rollup_version >= 2 must trust uv_clean=0 directly');
+});
+
+// ============================================================================
+// 9. Cloudflare D1 SQLITE_MAX_COMPOUND_SELECT = 5 Guard Across Rollups & Queries
+// ============================================================================
+function maxCompoundSelectTerms(sql) {
+  // Strip SQL comments and single-quoted string literals so only real syntax tokens remain
+  const cleaned = sql
+    .replace(/--[^\n]*/g, ' ')
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/'(?:''|[^'])*'/g, "''");
+  const stack = [0]; // number of compound operators at each parenthesis nesting level
+  let maxTerms = 1;
+  const tokenRe = /\(|\)|\bUNION(?:\s+ALL)?\b|\bINTERSECT\b|\bEXCEPT\b/gi;
+  let m;
+  while ((m = tokenRe.exec(cleaned)) !== null) {
+    const tok = m[0];
+    if (tok === '(') {
+      stack.push(0);
+    } else if (tok === ')') {
+      const ops = stack.pop() ?? 0;
+      if (ops + 1 > maxTerms) maxTerms = ops + 1;
+      if (stack.length === 0) stack.push(0);
+    } else {
+      stack[stack.length - 1] += 1;
+      if (stack[stack.length - 1] + 1 > maxTerms) maxTerms = stack[stack.length - 1] + 1;
+    }
+  }
+  for (const ops of stack) {
+    if (ops + 1 > maxTerms) maxTerms = ops + 1;
+  }
+  return maxTerms;
+}
+
+test('9. Every rollup, backfill, query, and sql-sandbox SQL stays strictly <= 5 compound SELECT terms (Cloudflare D1 limit)', async () => {
+  mod.resetPartitionCacheForTests();
+  assert.equal(mod.D1_MAX_COMPOUND_SELECT, 5);
+
+  // 9a. unionAllBalanced preserves exact rows & <= 5 compound arms for 1, 5, 6, 7, 12, 26 parts
+  const mem = new DatabaseSync(':memory:');
+  for (const n of [1, 5, 6, 7, 12, 26]) {
+    const parts = Array.from({ length: n }, (_, i) => `SELECT ${i + 1} AS id`);
+    const u = mod.unionAllBalanced(parts);
+    const terms = maxCompoundSelectTerms(u);
+    assert.ok(terms <= 5, `unionAllBalanced(${n}) exceeded D1 max 5 compound terms (got ${terms}): ${u}`);
+    const row = mem.prepare(`SELECT COUNT(*) AS c, COUNT(DISTINCT id) AS d FROM (${u})`).get();
+    assert.equal(row.c, n, `unionAllBalanced(${n}) count mismatch`);
+    assert.equal(row.d, n, `unionAllBalanced(${n}) distinct mismatch`);
+  }
+
+  // 9b. sql-sandbox virtual `events` view with 6 partitions stays <= 5 compound terms
+  const sandboxPlan = mod.buildScopedReadonlySql(
+    'SELECT COUNT(*) AS n FROM events',
+    'Hy9hdxr5',
+    ['events_202612', 'events_202611', 'events_202610', 'events_202609', 'events_202608', 'events_202607'],
+  );
+  assert.ok(
+    maxCompoundSelectTerms(sandboxPlan.scopedSql) <= 5,
+    `sql-sandbox 6-partition events view must stay <= 5 compound terms, got ${maxCompoundSelectTerms(sandboxPlan.scopedSql)}`,
+  );
+
+  // 9c. Full rollup + v33 backfill + 7-month cross-partition queries all stay <= 5 compound terms
+  const months = ['202606', '202607', '202608', '202609', '202610', '202611', '202612'];
+  const db = createD1(months);
+  const now = Date.parse('2026-12-15T12:00:00Z');
+  db.sqlite.prepare("INSERT INTO sites (site_id, owner_id, name, allowed_domains, timezone, status, created_at) VALUES ('d1Cap', 'admin', 'D1 Cap', '[\"d1cap.example\"]', 'UTC', 'active', ?)").run(Date.parse('2026-06-01T00:00:00Z'));
+
+  // Seed one pageview + one goal in each of the 7 months (including bot_category on yesterday)
+  for (const m of months) {
+    const y = m.slice(0, 4);
+    const mo = m.slice(4, 6);
+    const ts = Date.parse(`${y}-${mo}-14T10:00:00Z`);
+    db.sqlite.prepare(`
+      INSERT INTO events_${m} (eid, site_id, event, visitor_id, session_id, url, hostname, path, country, device_type, browser, os, screen_w, verdict, bot_category, ts, created_at)
+      VALUES ('pv_${m}', 'd1Cap', 'pageview', 'v_${m}', 's_${m}', 'https://d1cap.example/', 'd1cap.example', '/', 'US', 'desktop', 'Chrome', 'Windows', 1920, 'clean', 'search', ?, ?)
+    `).run(ts, ts);
+    db.sqlite.prepare(`
+      INSERT INTO events_${m} (eid, site_id, event, visitor_id, session_id, url, hostname, path, verdict, revenue_usd, ts, created_at)
+      VALUES ('g_${m}', 'd1Cap', 'signup', 'v_${m}', 's_${m}', 'https://d1cap.example/', 'd1cap.example', '/', 'clean', 5, ?, ?)
+    `).run(ts + 1000, ts + 1000);
+    db.sqlite.prepare(`
+      INSERT INTO sessions (session_id, site_id, visitor_id, started_at, last_active_at, pageviews, duration_ms, is_bounce, verdict, source, country)
+      VALUES ('s_${m}', 'd1Cap', 'v_${m}', ?, ?, 1, 15000, 0, 'clean', 'google.com', 'US')
+    `).run(ts, ts + 15000);
+  }
+
+  // First run 7-month raw `this_year` overview + breakdown BEFORE rollups exist so
+  // unionAllBalanced(7 partitions) executes across all 7 events_YYYYMM tables!
+  db.executedSql.length = 0;
+  const pYear = mod.parsePeriod('this_year', 'UTC', now);
+  const ovYear = await mod.overview(db, 'd1Cap', pYear);
+  assert.equal(ovYear.pv, 7, '7-month balanced UNION ALL overview counts all 7 pageviews');
+  const goalYear = await mod.breakdown(db, 'd1Cap', 'goal', pYear);
+  assert.equal(goalYear.rows[0]?.pv, 7, '7-month balanced UNION ALL goal breakdown counts all 7 goals');
+
+  // Now run hourly rollup + demote yesterday to v2 + backfillV33RollupsOnce
+  await mod.runHourlyRollup({ DB: db, BLOCKLIST: makeKv() }, now);
+  db.sqlite.prepare("UPDATE rollup_site_daily SET rollup_version = 2 WHERE site_id='d1Cap' AND day='2026-12-14'").run();
+  db.sqlite.prepare("DELETE FROM instance_settings WHERE key LIKE 'rollup_v33_%'").run();
+  await mod.backfillV33RollupsOnce({ DB: db, BLOCKLIST: makeKv() });
+
+  // Assert ALL 7 rollup_dim_daily dimensions were populated for 2026-12-14 despite 4+3 split!
+  const dims = db.sqlite.prepare("SELECT DISTINCT dim FROM rollup_dim_daily WHERE site_id='d1Cap' AND day='2026-12-14' ORDER BY dim").all().map((r) => r.dim);
+  assert.deepEqual(dims, ['ai_crawler', 'bot_category', 'browser', 'country', 'device', 'os', 'size'], '4+3 split must populate all 7 rollup_dim_daily dimensions');
+
+  // Every single executed SQL statement across rollup, backfill, and 7-month queries must obey <= 5 compound terms!
+  for (const sql of db.executedSql) {
+    const terms = maxCompoundSelectTerms(sql);
+    assert.ok(terms <= 5, `SQL exceeded Cloudflare D1 max 5 compound SELECT terms (got ${terms}):\n${sql.slice(0, 400)}`);
+  }
 });

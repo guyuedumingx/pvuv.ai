@@ -13,7 +13,7 @@
  */
 
 import { localYMD, localDaySpansInRange, addDays, dayStr, weekdayMon0 } from '../../../shared/tz';
-import { RESERVED_EVENTS_SQL } from '../../../shared/events';
+import { RESERVED_EVENTS_SQL, unionAllBalanced } from '../../../shared/events';
 import { canonicalSource } from '../../../shared/source';
 import {
   eventTables, unionOver, evFilter, seFilter, buildLocalDayCaseSql, roundRate, ApiError, breakdown,
@@ -790,7 +790,7 @@ export async function retentionCohorts(
   const convCte = tables.length > 0
     ? `conv_v AS (
          SELECT visitor_id, COUNT(*) AS cv
-         FROM (${tables.map((t) => `SELECT visitor_id FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`).join(' UNION ALL ')})
+         FROM (${unionAllBalanced(tables.map((t) => `SELECT visitor_id FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ? AND verdict NOT IN ('bot','crawler') AND event NOT IN (${RESERVED_EVENTS_SQL})`))})
          GROUP BY visitor_id
        ),`
     : `conv_v AS (SELECT NULL AS visitor_id, 0 AS cv WHERE 0),`;

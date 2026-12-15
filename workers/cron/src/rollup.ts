@@ -23,7 +23,7 @@ import {
 } from '../../../shared/tz';
 import { SESSION_IDLE_MS, SESSION_MAX_SPAN_MS, sessionEngagedDurationSql, sessionVisitDurationSql } from '../../../shared/ids';
 import { FLAG, FAKE_SEARCH_MASK, searchRefDomainSql } from '../../../shared/flags';
-import { monthSuffix, eventsTableName, eventsIndexDDL, ensureEventColumns, RESERVED_EVENTS_SQL } from '../../../shared/events';
+import { monthSuffix, eventsTableName, eventsIndexDDL, ensureEventColumns, RESERVED_EVENTS_SQL, unionAllBalanced } from '../../../shared/events';
 
 /**
  * Determine which local calendar days should be rolled up for a site at `now`.
@@ -314,7 +314,7 @@ async function backfillHotColumnsOnce(env: Env): Promise<void> {
         await env.DB.batch([
           env.DB.prepare(`
             UPDATE rollup_site_daily SET (dc_pv, zero_pv, fake_pv, search_ref_pv) = (
-              SELECT ${HOT_TALLY_SQL} FROM (${tallyParts.join(' UNION ALL ')})
+              SELECT ${HOT_TALLY_SQL} FROM (${unionAllBalanced(tallyParts)})
             ) WHERE site_id = ? AND day = ?
           `).bind(...tallyBinds, row.site_id, row.day),
           engagedUpdate(env.DB, tables, row.site_id, span.startTs, span.endTs, row.day),
@@ -599,7 +599,7 @@ function tablesForSpan(startTs: number, endTs: number, existing: Set<string>): s
 function eventSpan(tables: string[], cols: string, siteId: string, startTs: number, endTs: number):
   { sql: string; binds: unknown[] } {
   const parts = tables.map((t) => `SELECT ${cols} FROM ${t} WHERE site_id = ? AND ts >= ? AND ts < ?`);
-  return { sql: `(${parts.join(' UNION ALL ')})`, binds: tables.flatMap(() => [siteId, startTs, endTs]) };
+  return { sql: `(${unionAllBalanced(parts)})`, binds: tables.flatMap(() => [siteId, startTs, endTs]) };
 }
 
 // Hot flag-tally SUM expressions over pageview rows (dc_pv, zero_pv, fake_pv,
@@ -662,7 +662,7 @@ function hourlyRollupStmts(
           COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0),
           COALESCE(SUM(CASE WHEN event NOT IN (${RESERVED_EVENTS_SQL}) AND verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0),
           COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict IN ('bot','crawler') THEN 1 ELSE 0 END), 0)
-        FROM (${parts.join(' UNION ALL ')})
+        FROM (${unionAllBalanced(parts)})
         GROUP BY site_id, hour
       `).bind(day, startTs, ...binds),
     ];
@@ -679,7 +679,7 @@ function hourlyRollupStmts(
         COALESCE(SUM(CASE WHEN event NOT IN (${RESERVED_EVENTS_SQL}) AND verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0),
         COALESCE(SUM(CASE WHEN event = 'pageview' AND verdict IN ('bot','crawler') THEN 1 ELSE 0 END), 0),
         COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') AND (event NOT IN (${RESERVED_EVENTS_SQL}) OR revenue_usd IS NOT NULL) THEN COALESCE(revenue_usd, 0) ELSE 0 END), 0)
-      FROM (${parts.join(' UNION ALL ')})
+      FROM (${unionAllBalanced(parts)})
       GROUP BY site_id, hour
     `).bind(day, startTs, ...binds),
   ];
@@ -716,6 +716,8 @@ function goalAndDimRollupStmts(
     WHEN screen_w < 1440 THEN 'Laptop (992–1439px)'
     ELSE 'Desktop (≥ 1440px)' END`;
 
+  const pvUnionSql = unionAllBalanced(pvParts);
+
   return [
     db.prepare('DELETE FROM rollup_goal_daily WHERE site_id = ? AND day = ?').bind(siteId, day),
     db.prepare(`
@@ -726,12 +728,14 @@ function goalAndDimRollupStmts(
         COUNT(DISTINCT visitor_id),
         COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0),
         COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN COALESCE(revenue_usd, 0) ELSE 0 END), 0)
-      FROM (${goalParts.join(' UNION ALL ')})
+      FROM (${unionAllBalanced(goalParts)})
       GROUP BY event
     `).bind(siteId, day, ...goalBinds),
     db.prepare('DELETE FROM rollup_dim_daily WHERE site_id = ? AND day = ?').bind(siteId, day),
+    // Split 7 dimensions into 4 + 3 arms so every compound SELECT stays strictly
+    // within Cloudflare D1's SQLITE_MAX_COMPOUND_SELECT = 5 compile-time limit.
     db.prepare(`
-      WITH pv AS MATERIALIZED (${pvParts.join(' UNION ALL ')})
+      WITH pv AS MATERIALIZED (${pvUnionSql})
       INSERT OR REPLACE INTO rollup_dim_daily (site_id, day, dim, value, pv, uv, pv_clean)
       SELECT ?, ?, 'country', COALESCE(NULLIF(country, ''), '(unknown)'),
         COUNT(*), COUNT(DISTINCT visitor_id),
@@ -752,7 +756,16 @@ function goalAndDimRollupStmts(
         COUNT(*), COUNT(DISTINCT visitor_id),
         COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0)
       FROM pv GROUP BY COALESCE(NULLIF(os, ''), '(unknown)')
-      UNION ALL
+    `).bind(
+      ...pvBinds,
+      siteId, day,
+      siteId, day,
+      siteId, day,
+      siteId, day,
+    ),
+    db.prepare(`
+      WITH pv AS MATERIALIZED (${pvUnionSql})
+      INSERT OR REPLACE INTO rollup_dim_daily (site_id, day, dim, value, pv, uv, pv_clean)
       SELECT ?, ?, 'size', ${sizeExpr},
         COUNT(*), COUNT(DISTINCT visitor_id),
         COALESCE(SUM(CASE WHEN verdict NOT IN ('bot','crawler') THEN 1 ELSE 0 END), 0)
@@ -770,10 +783,6 @@ function goalAndDimRollupStmts(
       GROUP BY COALESCE(NULLIF(bot_category, ''), 'crawler')
     `).bind(
       ...pvBinds,
-      siteId, day,
-      siteId, day,
-      siteId, day,
-      siteId, day,
       siteId, day,
       siteId, day,
       siteId, day,
@@ -796,7 +805,7 @@ function engagedUpdate(db: D1Database, tables: string[], siteId: string, startTs
           COALESCE(SUM(CASE WHEN e.verdict = 'suspect' THEN 1 ELSE 0 END), 0),
           COALESCE(SUM(CASE WHEN e.verdict = 'bot'     THEN 1 ELSE 0 END), 0),
           COALESCE(SUM(CASE WHEN e.verdict = 'crawler' THEN 1 ELSE 0 END), 0)
-        FROM (${parts.join(' UNION ALL ')}) e
+        FROM (${unionAllBalanced(parts)}) e
         JOIN sessions s ON s.site_id = e.site_id AND s.session_id = e.session_id
         -- pointer/keyboard, not "the page moved". had_interaction folded a
         -- programmatic scroll in with real input, which is free for a headless
@@ -867,7 +876,7 @@ export async function rollupSiteDay(
       SUM(CASE WHEN event IN ('page_leave','page_pulse') THEN COALESCE(duration_ms, 0) ELSE 0 END),
       SUM(event = 'pageview' AND verdict NOT IN ('bot','crawler')),
       COUNT(DISTINCT CASE WHEN event = 'pageview' AND verdict NOT IN ('bot','crawler') THEN visitor_id END)
-    FROM (${pageParts.join(' UNION ALL ')})
+    FROM (${unionAllBalanced(pageParts)})
     GROUP BY site_id, hostname, path
   `).bind(day, ...pageBinds));
 
